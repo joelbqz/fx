@@ -9,6 +9,7 @@ const xai_grok_permission_reviewer = @import("../gateway/xai_grok_permission_rev
 const google_gemini = @import("../gateway/google_gemini.zig");
 const google_gemini_models = @import("../gateway/google_gemini_models.zig");
 const google_gemini_permission_reviewer = @import("../gateway/google_gemini_permission_reviewer.zig");
+const claude_code = @import("../gateway/claude_code.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const chat_completions = @import("../gateway/chat_completions.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
@@ -47,6 +48,15 @@ pub const native = provider_set.Set{
         .cli_model_catalog = google_gemini_models.cli_model_catalog_provider,
         .model_catalog = google_gemini_models.model_catalog_provider,
         .permission_reviewer = google_gemini_permission_reviewer.provider,
+    },
+    .claude_code = .{
+        .capabilities = claude_code.bundle_capabilities,
+        .presentation = provider_catalog.find(.claude_code),
+        .title_model = claude_code.title_model,
+        .agent_stream = claude_code.agent_stream_provider,
+        .cli_model_catalog = claude_code.cli_model_catalog_provider,
+        .model_catalog = claude_code.model_catalog_provider,
+        .permission_reviewer = claude_code.permission_reviewer,
     },
 };
 

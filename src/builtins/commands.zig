@@ -45,6 +45,7 @@ const login_providers = inCatalogOrder(&.{
     .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
+    .{ .usage = "claude-code", .description = "Claude Code keeps its own sign-in: run `claude` and use /login there" },
 });
 
 const login_option_docs = [_]command_specs.OptionDoc{
@@ -64,6 +65,7 @@ const logout_providers = inCatalogOrder(&.{
     .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_option_docs },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
+    .{ .usage = "claude-code", .description = "Claude Code keeps its own sign-in: run `claude` and use /logout there" },
 });
 
 /// The most sessions one page of `fx sessions` returns. Its help, its parser,
@@ -515,6 +517,9 @@ const top_level_specs_src = [_]TopLevelSpec{
         .token = "provider",
         .usage = "provider <name>",
         .summary = "Choose the model provider used by fx",
+        .details = &.{
+            "claude-code runs the conversation on your Claude subscription through your installed Claude Code (`claude`). fx keeps its own tools, permissions, and sessions; Claude Code supplies the model and its own sign-in. Install Claude Code and sign in with `claude` and /login first: fx never signs in to Claude.",
+        },
     },
     .{
         .kind = .doctor,

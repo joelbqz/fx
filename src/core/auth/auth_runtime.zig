@@ -579,7 +579,11 @@ fn prepareResolvedCredential(
     };
     resolution.credential = null;
 
-    const blocked = (credential.token.len == 0 and !(provider == .configured and credential.source == .configured)) or
+    // A configured connection without auth and Claude Code, which keeps
+    // its own sign-in, hold no token.
+    const tokenless = (provider == .configured and credential.source == .configured) or
+        (provider == .claude_code and credential.source == .claude_code);
+    const blocked = (credential.token.len == 0 and !tokenless) or
         !model_provider.authorizesCredential(provider, credential.source) or
         credential.needsRefreshAt(now_ms) or
         (credential.source == .fx_login and
@@ -1722,6 +1726,9 @@ pub const ProviderPreparation = struct {
     catalog: ?model_catalog.ProviderResult = null,
     credits: ?output_contracts.CreditsSnapshot = null,
     failure: ?anyerror = null,
+    /// Set when the target can't take requests yet (`model_catalog.Readiness`);
+    /// nothing else was prepared. Static text.
+    unavailable: ?[]const u8 = null,
 
     fn start(alloc: Allocator, runtime: *const Runtime, input: ProviderPreparationInput) !*ProviderPreparation {
         const self = try alloc.create(ProviderPreparation);
@@ -1769,6 +1776,20 @@ pub const ProviderPreparation = struct {
     fn run(self: *ProviderPreparation) void {
         defer self.done.store(true, .release);
         if (self.cancel_requested.load(.seq_cst)) return;
+        if (self.input.intent == .provider) {
+            const readiness = self.input.catalog_provider.readiness(self.alloc) catch |err| {
+                self.failure = err;
+                return;
+            };
+            switch (readiness) {
+                .ready => {},
+                .unavailable => |text| {
+                    self.unavailable = text;
+                    return;
+                },
+            }
+            if (self.cancel_requested.load(.seq_cst)) return;
+        }
         if (self.input.candidate) |candidate| {
             self.credential = candidate;
             self.input.candidate = null;
@@ -2622,7 +2643,8 @@ fn connectionActions(id: model_provider.ProviderId) []const AcquisitionAction {
         .google => &.{ .google_login, .gemini_api_key },
         .codex => &.{.chatgpt_login},
         .grok => &.{.grok_login},
-        .configured => &.{},
+        // Claude Code keeps its own sign-in.
+        .claude_code, .configured => &.{},
     };
 }
 
@@ -2770,6 +2792,7 @@ pub const StatusSnapshot = struct {
             .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
             .configured => profile_paths.displayText(configured_or_mod_help),
+            .claude_code => "Claude Code is unavailable. Install `claude`, run it, and sign in with /login there; no other provider was selected.",
         };
     }
 
@@ -2881,7 +2904,8 @@ pub fn loadStatusSnapshotForProvider(
         resolved_source != .grok_subscription and
         resolved_source != .gemini_api_key and
         resolved_source != .google_subscription and
-        resolved_source != .configured;
+        resolved_source != .configured and
+        resolved_source != .claude_code;
     const gateway_probe_required = (provider != null and (provider.? == .codex or provider.? == .grok or provider.? == .google)) or
         resolved_source == .chatgpt_subscription or resolved_source == .grok_subscription or resolved_source == .gemini_api_key or resolved_source == .google_subscription;
     if (gateway_probe_required) {
@@ -6785,7 +6809,7 @@ test "setup provider and connections pickers expose Google on native builds" {
     runtime.openProviderPicker(alloc, .google);
     const providers = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.provider, providers.stage);
-    try std.testing.expectEqual(@as(usize, 4), providers.choiceCount());
+    try std.testing.expectEqual(@as(usize, 5), providers.choiceCount());
     try std.testing.expect((Choice{ .provider = .google }).eql(providers.choiceAt(1).?));
     try std.testing.expectEqualStrings("current", providers.choiceDescription(.{ .provider = .google }));
 }
@@ -8008,11 +8032,11 @@ test "reconcileAfterGoogleLogout clears active gemini_api_key credential" {
     try std.testing.expect(runtime.credentialSource() == null);
 }
 
-test "auth provider stage lists Vercel, Google, Codex, then Grok" {
+test "auth provider stage lists Vercel, Google, Codex, Grok, then Claude Code" {
     var picker: Runtime = .{};
     var view = picker.pickerView();
     view.stage = .provider;
-    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok, .claude_code };
     try std.testing.expectEqual(expected.len, view.choiceCount());
     for (expected, 0..) |id, index| {
         try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));

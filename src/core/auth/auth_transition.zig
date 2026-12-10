@@ -86,7 +86,7 @@ pub fn logoutFallbackProviders(facts: LogoutFacts) [2]?model_provider.ProviderId
             .grok => facts.available_sources.contains(.grok_subscription),
             .google => facts.available_sources.contains(.gemini_api_key) or
                 facts.available_sources.contains(.google_subscription),
-            .configured => false,
+            .claude_code, .configured => false,
         };
         if (!available) continue;
         candidates[count] = provider;
@@ -179,7 +179,7 @@ pub fn signInCompletion(
 ) SignInCompletionAction {
     return switch (provider) {
         .gateway => .vercel,
-        .configured => .{ .switch_provider = provider },
+        .configured, .claude_code => .{ .switch_provider = provider },
         .codex => if (provider_routing_supported)
             .{ .switch_provider = .codex }
         else

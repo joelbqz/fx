@@ -62,6 +62,7 @@ const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const gemini_api_key = @import("../auth/gemini_api_key.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
+const claude_code = @import("../../gateway/claude_code.zig");
 const secret = @import("../auth/secret.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
@@ -1649,7 +1650,7 @@ fn formatLoginProviderSwitchNotice(
 ) !?[]u8 {
     if (previous_provider.eql(target)) return null;
     const display_name = switch (target) {
-        .gateway, .codex, .grok, .google => provider_catalog.find(target).name,
+        .gateway, .codex, .grok, .google, .claude_code => provider_catalog.find(target).name,
         .configured => target.label(),
     };
     // The model comes from a catalog, and a configured name from the profile.
@@ -1797,6 +1798,7 @@ fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.Prov
         .codex => chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .grok => grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .google => return error.GoogleLoginUsesDedicatedRunner,
+        .claude_code => return error.ClaudeCodeSignsInItself,
         .configured => return error.ConfiguredProviderUsesEnvironmentAuth,
     };
     signed_in catch |err| return signInFailure(hangup_watch, err);
@@ -1830,6 +1832,7 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         return;
     }
     try writeProviderActivationError(alloc, deps, caller, switch (err) {
+        error.ClaudeCodeSignsInItself => "fx doesn't sign in to Claude; run `claude` and sign in with /login there, then run fx provider claude-code",
         error.ClientIdMissing => "missing FX_OAUTH_CLIENT_ID; configure the fx Vercel App client id first",
         error.AccessDenied, error.ChatGptAuthorizationFailed, error.GrokAuthorizationFailed => "authorization denied",
         error.ExpiredToken, error.LoginTimedOut, error.ChatGptLoginTimedOut, error.GrokLoginTimedOut => "authorization expired; run fx login again",
@@ -2010,6 +2013,35 @@ fn activateProviderSelectionFallible(
         if (caller == .provider_command) try writeStdout(deps, message);
         return true;
     }
+    if (target == .claude_code) {
+        // fx never signs in to Claude: the `claude` binary must already be
+        // installed and signed in, and fx only asks it.
+        var status = try claude_code.probeStatus(alloc);
+        defer status.deinit(alloc);
+        if (!status.installed) {
+            try writeProviderActivationError(alloc, deps, caller, claude_code.not_installed_message);
+            return false;
+        }
+        if (status.signed_in == false) {
+            try writeProviderActivationError(alloc, deps, caller, claude_code.not_signed_in_message);
+            return false;
+        }
+        if (caller == .provider_command) {
+            const line = if (status.signed_in == null)
+                try alloc.print("Using Claude Code {s}. fx couldn't tell whether it is signed in; if requests fail, run `claude` and sign in with /login.\n", .{
+                    status.version orelse "(unknown version)",
+                })
+            else
+                try alloc.print("Using Claude Code {s}, signed in with {s}{s}{s}.\n", .{
+                    status.version orelse "(unknown version)",
+                    status.auth_method orelse "an unknown method",
+                    if (status.subscription != null) ", plan " else "",
+                    status.subscription orelse "",
+                });
+            defer alloc.free(line);
+            try writeStdout(deps, line);
+        }
+    }
     // The watch covers every wait from here on: the sign-in refresh, the
     // model list, and the team's credits.
     var hangup_watch: StdoutHangupWatch = .{};
@@ -2036,6 +2068,7 @@ fn activateProviderSelectionFallible(
             .codex => "Codex is already selected.\n",
             .grok => "Grok is already selected.\n",
             .google => "Google is already selected.\n",
+            .claude_code => "Claude Code is already selected.\n",
             .configured => "Configured provider is already selected.\n",
         });
         return true;
@@ -2076,6 +2109,7 @@ fn activateProviderSelectionFallible(
                 .grok => "Grok credential is unavailable",
                 .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
+                .claude_code => "Claude Code is unavailable",
                 .configured => blk: {
                     configured_detail = try configuredCredentialDetail(alloc, definition);
                     break :blk configured_detail.?;
@@ -2090,6 +2124,7 @@ fn activateProviderSelectionFallible(
             .grok => "Grok model catalog is unavailable",
             .google => "Google model catalog is unavailable",
             .gateway => "Gateway model catalog is unavailable",
+            .claude_code => "Claude Code model list is unavailable",
             .configured => "Configured model catalog is unavailable",
         });
         return false;
@@ -2242,7 +2277,7 @@ fn activateProviderSelectionFallible(
     if (performed_login) |provider| switch (provider) {
         .codex => try writeStdout(deps, "Signed in with Codex.\n"),
         .grok => try writeStdout(deps, "Signed in with Grok.\n"),
-        .gateway, .google, .configured => {},
+        .gateway, .google, .claude_code, .configured => {},
     };
     if (caller == .provider_command) {
         try writeStdout(deps, switch (target) {
@@ -2250,6 +2285,7 @@ fn activateProviderSelectionFallible(
             .codex => "Provider set to Codex.\n",
             .grok => "Provider set to Grok.\n",
             .google => "Provider set to Google.\n",
+            .claude_code => "Provider set to Claude Code.\n",
             .configured => "Provider set to configured connection.\n",
         });
     }
@@ -2526,7 +2562,7 @@ fn runNonInteractiveWithDeps(
                 },
                 .codex => try writeStdout(deps, "Signed in with Codex.\n"),
                 .grok => try writeStdout(deps, "Signed in with Grok.\n"),
-                .google => unreachable,
+                .google, .claude_code => unreachable,
                 .configured => try writeStdout(deps, configuredLoginNotice()),
             }
             try switch_notice.write(deps);
@@ -2558,6 +2594,10 @@ fn runNonInteractiveWithDeps(
             var revocation_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
+            if (login_provider == .claude_code) {
+                try writeStdout(deps, credentials.claude_code_logout_message ++ "\n");
+                return .handled_success;
+            }
             if (login_provider == .codex) {
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex };
                 const outcome = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
@@ -2825,6 +2865,18 @@ fn runNonInteractiveWithDeps(
             const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
             defer if (fx_home) |path| alloc.free(path);
             snapshot.fx_home = fx_home;
+            var claude_status: claude_code.Status = .{};
+            defer claude_status.deinit(alloc);
+            if (startup.provider == .claude_code) {
+                claude_status = try claude_code.probeStatus(alloc);
+                snapshot.claude_code = .{
+                    .installed = claude_status.installed,
+                    .version = claude_status.version,
+                    .signed_in = claude_status.signed_in,
+                    .auth_method = claude_status.auth_method,
+                    .subscription = claude_status.subscription,
+                };
+            }
             // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
             var hooks_arena = std.heap.ArenaAllocator.init(alloc);
             defer hooks_arena.deinit();
@@ -2949,6 +3001,7 @@ fn runNonInteractiveWithDeps(
                     .codex => "fx models: Codex model catalog is unavailable\n",
                     .grok => "fx models: Grok model catalog is unavailable\n",
                     .google => "fx models: Google model catalog is unavailable\n",
+                    .claude_code => "fx models: Claude Code model list is unavailable\n",
                     .configured => "fx models: Configured model catalog is unavailable\n",
                 });
                 return .handled_failure;
@@ -6642,6 +6695,9 @@ const DoctorProbes = struct {
         // The terminal hung up while a sign-in refresh waited: doctor starts
         // no check.
         if (self.hangup_watch.hungUp()) return error.TerminalHungUp;
+        // Claude Code's model list is built in, so fetching it confirms
+        // nothing; the auth check asks `claude` itself instead.
+        if (startup.provider == .claude_code) return;
         var available = cfg.provider_set;
         available.definitions = startup.configured_providers.definitions;
         const catalog = available.select(startup.provider).cli_model_catalog orelse return;
@@ -6758,7 +6814,7 @@ fn retryKeptSignOuts(
         .grok => .{ .grok, "Grok", LogoutWaitLine.grok_kept, grok_oauth.retryKeptSignOuts },
         .google => .{ .google, "Google", LogoutWaitLine.google_kept, google_oauth.retryKeptSignOuts },
         .gateway => .{ .fx_login, "Vercel", LogoutWaitLine.fx_login_kept, login_flow.retryKeptSignOuts },
-        .configured => return,
+        .claude_code, .configured => return,
     };
     var transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = wait_text };

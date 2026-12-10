@@ -34,11 +34,16 @@ test "a route key tells providers that name the same model apart" {
     try std.testing.expectEqual(max_route_key_bytes, widest.len);
 }
 
+/// The model the Claude Code provider uses until one is chosen. Claude Code
+/// resolves the id itself.
+pub const claude_code_default_model = "claude-opus-5-5";
+
 pub const ProviderId = union(enum) {
     gateway,
     codex,
     grok,
     google,
+    claude_code,
     configured: struct {
         bytes: [configured_provider.max_id_bytes]u8 = @splat(0),
         len: u8,
@@ -52,6 +57,7 @@ pub const ProviderId = union(enum) {
             .codex => "codex",
             .grok => "grok",
             .google => "google",
+            .claude_code => "claude-code",
             .configured => |*value| value.bytes[0..value.len],
         };
     }
@@ -140,11 +146,11 @@ pub const ProviderSelection = struct {
 };
 
 /// Whether fx has a model of its own for `provider` when nothing names one:
-/// AI Gateway's default and Google's. Codex, Grok, and custom connections
-/// need a model from the settings, a flag, or `FX_MODEL`.
+/// AI Gateway's default, Google's, and Claude Code's. Codex, Grok, and custom
+/// connections need a model from the settings, a flag, or `FX_MODEL`.
 pub fn hasDefaultModel(provider: ProviderId) bool {
     return switch (provider) {
-        .gateway, .google => true,
+        .gateway, .google, .claude_code => true,
         .codex, .grok, .configured => false,
     };
 }
@@ -168,6 +174,7 @@ pub fn parse(value: []const u8) ?ProviderId {
     if (std.ascii.eqlIgnoreCase(value, "codex")) return .codex;
     if (std.ascii.eqlIgnoreCase(value, "grok")) return .grok;
     if (std.ascii.eqlIgnoreCase(value, "google")) return .google;
+    if (std.ascii.eqlIgnoreCase(value, "claude-code")) return .claude_code;
     configured_provider.validate_id(value) catch return null;
     return configured_with_name(value);
 }
@@ -217,12 +224,21 @@ pub fn authorizesCredential(provider: ProviderId, source: ?types.CredentialSourc
     const selected = source orelse return false;
     if (selected == .host_managed) return true;
     return switch (provider) {
-        .gateway => selected != .chatgpt_subscription and selected != .grok_subscription and selected != .gemini_api_key and selected != .google_subscription and selected != .configured,
+        .gateway => selected != .chatgpt_subscription and selected != .grok_subscription and selected != .gemini_api_key and selected != .google_subscription and selected != .configured and selected != .claude_code,
         .configured => selected == .configured,
         .codex => selected == .chatgpt_subscription,
         .grok => selected == .grok_subscription,
         .google => selected == .gemini_api_key or selected == .google_subscription,
+        .claude_code => selected == .claude_code,
     };
+}
+
+test "Claude Code authorizes only its own credential origin" {
+    try std.testing.expect(authorizesCredential(.claude_code, .claude_code));
+    try std.testing.expect(!authorizesCredential(.claude_code, .ai_gateway_api_key));
+    try std.testing.expect(!authorizesCredential(.gateway, .claude_code));
+    try std.testing.expectEqual(ProviderId.claude_code, parse("claude-code").?);
+    try std.testing.expectEqualStrings("claude-code", ProviderId.label(&.claude_code));
 }
 
 test "explicit providers authorize only their own credential origins" {

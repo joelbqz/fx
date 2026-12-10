@@ -269,6 +269,7 @@ pub fn routeForCredential(source: ?types.CredentialSource) ?Route {
         .chatgpt_subscription,
         .grok_subscription,
         .configured,
+        .claude_code,
         => null,
     };
 }

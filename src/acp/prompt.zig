@@ -2766,7 +2766,8 @@ fn maybeStartAcpTitleTask(
     const agent_stream = bundle.agent_stream orelse return;
     const excerpt = session_title_generation.promptExcerpt(prompt_text) orelse return;
     // A custom connection may need no key; its adapter checks the one it gets.
-    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) return;
+    // Claude Code keeps its own sign-in, so its credential holds no key.
+    if (session.credential_source != .host_managed and session.credential_source != .configured and session.credential_source != .claude_code and session.api_key.len == 0) return;
     const task = session_title_generation.Task.create(.{
         .observer = observer,
         .session_id = session_id,

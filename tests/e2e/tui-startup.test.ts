@@ -1205,8 +1205,8 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       );
       expect(picker).not.toContain("Connections");
       expect(picker).not.toContain("Credential source");
-      const providerRows = [...picker.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
-      expect(providerRows).toEqual(["vercel", "google", "codex", "grok"]);
+      const providerRows = [...picker.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok|claude-code)\b/gm)].map((match) => match[1]);
+      expect(providerRows).toEqual(["vercel", "google", "codex", "grok", "claude-code"]);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => pane.includes("oauth") && pane.includes("api-key"),

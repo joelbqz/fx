@@ -644,6 +644,7 @@ pub fn missingCredentialMessage(provider: model_provider.ProviderId) []const u8 
         .codex => credentials.missing_chatgpt_credential_message,
         .grok => credentials.missing_grok_credential_message,
         .google => credentials.missing_google_credential_message,
+        .claude_code => credentials.claude_code_unavailable_message,
         .configured => "Configured provider authentication is unavailable",
     };
 }
@@ -654,7 +655,8 @@ fn credentialReadyAt(
     refresh_after_ms: ?i64,
     now_ms: i64,
 ) bool {
-    if (source == null or (token.len == 0 and source != .configured)) return false;
+    // A custom connection may need no key, and Claude Code keeps its own sign-in.
+    if (source == null or (token.len == 0 and source != .configured and source != .claude_code)) return false;
     if (credentials.sourceRefreshable(source.?) and
         refresh_after_ms != null and refresh_after_ms.? <= now_ms)
     {
@@ -4380,7 +4382,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             break :routed &routed_credential.?;
         };
         if (found) |credential| {
-            if (credential.token.len == 0 and credential.source != .configured) {
+            if (credential.token.len == 0 and credential.source != .configured and credential.source != .claude_code) {
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = missingCredentialMessage(state.provider),
@@ -4582,7 +4584,7 @@ fn takeEndedStartupRead(state: *ServerState) void {
         return;
     };
     defer credential.deinit(state.alloc);
-    if (credential.token.len == 0 and credential.source != .configured) {
+    if (credential.token.len == 0 and credential.source != .configured and credential.source != .claude_code) {
         pending.failure = error.StartupCredentialMissing;
         return;
     }
@@ -4616,7 +4618,7 @@ pub fn settleStartupCredential(state: *ServerState) !void {
         pending.preferred,
     )) orelse return error.StartupCredentialMissing;
     defer credential.deinit(state.alloc);
-    if (credential.token.len == 0 and credential.source != .configured) return error.StartupCredentialMissing;
+    if (credential.token.len == 0 and credential.source != .configured and credential.source != .claude_code) return error.StartupCredentialMissing;
     adoptStartupCredential(state, &credential);
 }
 

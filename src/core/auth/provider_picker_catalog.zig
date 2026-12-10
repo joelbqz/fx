@@ -115,9 +115,10 @@ pub fn parseMethod(value: []const u8) ?Method {
     return null;
 }
 
-/// The WASM runtime cannot sign in to Grok or Google, so its lists leave them out.
+/// The WASM runtime cannot sign in to Grok or Google, nor start Claude Code,
+/// so its lists leave them out.
 fn providerVisible(id: model_provider.ProviderId) bool {
-    if (comptime host_target.is_wasm) return id != .grok and id != .google;
+    if (comptime host_target.is_wasm) return id != .grok and id != .google and id != .claude_code;
     return true;
 }
 
@@ -142,7 +143,7 @@ pub fn providerMethods(id: model_provider.ProviderId) []const Method {
     return switch (id) {
         .gateway => &.{ .oauth, .api_key },
         .google => &.{ .plan, .api_key },
-        .codex, .grok, .configured => &.{},
+        .codex, .grok, .claude_code, .configured => &.{},
     };
 }
 
@@ -238,7 +239,7 @@ test "provider options follow the catalog order" {
     const expected = if (comptime host_target.is_wasm)
         &[_][]const u8{ "vercel", "codex" }
     else
-        &[_][]const u8{ "vercel", "google", "codex", "grok" };
+        &[_][]const u8{ "vercel", "google", "codex", "grok", "claude-code" };
     try std.testing.expectEqual(expected.len, count);
     for (expected, buf[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
 }

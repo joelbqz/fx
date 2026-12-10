@@ -562,6 +562,7 @@ pub fn Runtime(comptime App: type) type {
                             .codex => credentials.missing_chatgpt_interactive_credential_message,
                             .grok => credentials.missing_grok_interactive_credential_message,
                             .google => "Google authentication is unavailable.",
+                            .claude_code => credentials.claude_code_unavailable_message,
                             .configured => blk: {
                                 configured_body = try configuredMissingText(app, provider);
                                 break :blk configured_body.?;
@@ -2449,6 +2450,11 @@ pub fn Runtime(comptime App: type) type {
             const request = task.input.intent.provider;
             const target = request.target;
             const intent = request.origin;
+            if (task.unavailable) |text| {
+                debug_trace.logf("provider", "target not ready target={t}", .{target});
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = text }, true);
+                return false;
+            }
             if (task.failure) |err| {
                 debug_trace.logf("provider", "preparation failed target={t} err={s}", .{ target, @errorName(err) });
                 if (task.credential == null and !hostManagesAuth(app)) {
@@ -2476,7 +2482,7 @@ pub fn Runtime(comptime App: type) type {
                             prepareApiKeyInputBoundary(app);
                             app.auth.openGoogleApiKeyPicker(app.alloc);
                         },
-                        .gateway, .configured => {},
+                        .gateway, .claude_code, .configured => {},
                     }
                 }
                 if (target == .gateway or !request.allow_login) {
@@ -3366,6 +3372,7 @@ pub fn Runtime(comptime App: type) type {
                 .gemini_api_key,
                 .host_managed,
                 .configured,
+                .claude_code,
                 => {},
             }
         }
@@ -3426,7 +3433,7 @@ pub fn Runtime(comptime App: type) type {
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
-                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .claude_code => {},
             }
         }
 
@@ -3962,7 +3969,7 @@ test "interactive subscription sign-in rejects active and queued work before OAu
                 .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
                 .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
                 .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
-                .gateway, .configured => unreachable,
+                .gateway, .claude_code, .configured => unreachable,
             }
 
             try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);

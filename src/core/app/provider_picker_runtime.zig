@@ -1400,19 +1400,19 @@ test "provider picker loading preserves query and selection instead of exposing 
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
     app.auth.inventory_refresh_active = true;
-    try app.input_runtime.textReplacementState().replace(alloc, "/provider co");
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider dex");
     app.input_runtime.picker.provider_column_index = 2;
 
-    const pending = columnFor(&app, .provider, "co");
+    const pending = columnFor(&app, .provider, "dex");
     try std.testing.expectEqual(@as(usize, 1), pending.count);
     try std.testing.expectEqualStrings("checking credentials...", pending.labels[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
     Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
-    try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/provider dex", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.provider_column_index);
 
     app.auth.inventory_refresh_active = false;
-    const ready = columnFor(&app, .provider, "co");
+    const ready = columnFor(&app, .provider, "dex");
     try std.testing.expectEqual(@as(usize, 1), ready.count);
     try std.testing.expectEqualStrings("codex", ready.labels[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
@@ -1512,24 +1512,24 @@ test "provider column lists configured connections after built-ins with source a
 
     var column: ColumnBuffer = .{};
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqual(@as(usize, 6), column.count);
+    try std.testing.expectEqual(@as(usize, 7), column.count);
     try std.testing.expectEqualStrings("vercel", column.labels[0]);
-    try std.testing.expectEqualStrings("local", column.labels[4]);
-    try std.testing.expectEqualStrings("settings", column.annotations[4]);
-    try std.testing.expectEqualStrings("gw-demo", column.labels[5]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+    try std.testing.expectEqualStrings("local", column.labels[5]);
+    try std.testing.expectEqualStrings("settings", column.annotations[5]);
+    try std.testing.expectEqualStrings("gw-demo", column.labels[6]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[6]);
 
     const demo_id = try model_provider.parse("gw-demo").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(demo_id, "openai/gpt-4.1-mini");
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqualStrings("settings", column.annotations[4]);
-    try std.testing.expectEqualStrings("mod demo-kit \u{00b7} current", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings", column.annotations[5]);
+    try std.testing.expectEqualStrings("mod demo-kit \u{00b7} current", column.annotations[6]);
 
     const local_id = try model_provider.parse("local").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(local_id, "local-model");
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[4]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[5]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[6]);
 
     fillColumn(&app, .provider, "gw-", &column);
     try std.testing.expectEqual(@as(usize, 1), column.count);
@@ -1559,7 +1559,7 @@ test "provider column fits all built-ins plus max configured connections" {
 
     var column: ColumnBuffer = .{};
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqual(@as(usize, 4 + configured_provider.max_providers), column.count);
+    try std.testing.expectEqual(@as(usize, provider_catalog.entries.len + configured_provider.max_providers), column.count);
     try std.testing.expectEqualStrings("conn-31", column.labels[column.count - 1]);
     try std.testing.expectEqualStrings("mod pack", column.annotations[column.count - 1]);
 }
@@ -1591,12 +1591,12 @@ test "configured rows keep their kind when a connection shares a built-in's name
 
     var column: ColumnBuffer = .{};
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqual(@as(usize, 6), column.count);
+    try std.testing.expectEqual(@as(usize, 7), column.count);
     try std.testing.expectEqual(ProviderRow{ .builtin = .gateway }, column.provider_rows[0]);
-    try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[4]);
-    try std.testing.expectEqualStrings("ai-gateway", column.labels[4]);
-    try std.testing.expectEqual(ProviderRow{ .configured = 1 }, column.provider_rows[5]);
-    try std.testing.expectEqualStrings("vercel", column.labels[5]);
+    try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[5]);
+    try std.testing.expectEqualStrings("ai-gateway", column.labels[5]);
+    try std.testing.expectEqual(ProviderRow{ .configured = 1 }, column.provider_rows[6]);
+    try std.testing.expectEqualStrings("vercel", column.labels[6]);
 
     // A filter keeps each connection's row with its own label and annotation.
     fillColumn(&app, .provider, "ai-gate", &column);

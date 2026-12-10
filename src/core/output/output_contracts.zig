@@ -2258,7 +2258,8 @@ fn gatewayProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
         source != .grok_subscription and
         source != .gemini_api_key and
         source != .google_subscription and
-        source != .configured);
+        source != .configured and
+        source != .claude_code);
 }
 
 fn chatGptProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
@@ -2985,6 +2986,38 @@ pub const StatusSnapshot = struct {
     ultrafast_requested: bool = false,
     /// The hooks in this workspace. `fx status` fills it; the `/status` panel leaves it `.not_checked`.
     hooks: HooksStatus = .not_checked,
+    /// What the `claude` binary reports, when Claude Code is the provider.
+    claude_code: ?ClaudeCodeStatus = null,
+
+    /// Claude Code's own state, as `claude --version` and `claude auth
+    /// status` print it. Borrowed.
+    pub const ClaudeCodeStatus = struct {
+        installed: bool,
+        version: ?[]const u8 = null,
+        signed_in: ?bool = null,
+        auth_method: ?[]const u8 = null,
+        subscription: ?[]const u8 = null,
+
+        fn writeText(self: ClaudeCodeStatus, w: *std.Io.Writer, alloc: Allocator) !void {
+            try w.print("[status] claude_code_installed={}\n", .{self.installed});
+            if (self.version) |version| {
+                try w.writeAll("[status] claude_code_version=");
+                try writeTerminalSafe(w, alloc, version);
+                try w.writeByte('\n');
+            }
+            if (self.signed_in) |signed_in| try w.print("[status] claude_code_signed_in={}\n", .{signed_in});
+            if (self.auth_method) |method| {
+                try w.writeAll("[status] claude_code_auth=");
+                try writeTerminalSafe(w, alloc, method);
+                try w.writeByte('\n');
+            }
+            if (self.subscription) |plan| {
+                try w.writeAll("[status] claude_code_plan=");
+                try writeTerminalSafe(w, alloc, plan);
+                try w.writeByte('\n');
+            }
+        }
+    };
 
     pub const SessionModes = struct {
         current: []const u8,
@@ -3132,6 +3165,7 @@ pub const StatusSnapshot = struct {
             .agent_step_limit = self.agent_step_limit,
             .ultrafast_requested = self.ultrafast_requested,
         });
+        if (self.claude_code) |claude| try claude.writeText(w, alloc);
         if (self.mcp) |mcp| try mcp.writeText(w, alloc, "status");
         return try out.toOwnedSlice();
     }
@@ -3229,6 +3263,10 @@ pub const StatusSnapshot = struct {
             .agent_step_limit = self.agent_step_limit,
             .ultrafast_requested = self.ultrafast_requested,
         });
+        if (self.claude_code) |claude| {
+            try j.key("claude_code");
+            try std.json.Stringify.value(claude, .{ .emit_null_optional_fields = false }, j.w);
+        }
         if (self.mcp) |mcp| {
             try j.key("mcp");
             try mcp.writeJson(j.w);
@@ -3581,6 +3619,7 @@ pub const ModelListSnapshot = struct {
             .codex => provider_catalog.label(.codex),
             .grok => provider_catalog.label(.grok),
             .google => provider_catalog.label(.google),
+            .claude_code => provider_catalog.label(.claude_code),
             .configured => "configured provider",
         };
     }

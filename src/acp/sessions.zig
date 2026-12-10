@@ -2890,6 +2890,7 @@ test "provider option lists the catalog providers in order, then configured conn
             .{ "google", "Google" },
             .{ "codex", "Codex subscription" },
             .{ "grok", "Grok subscription" },
+            .{ "claude-code", "Claude Code" },
             .{ "remote", "remote" },
         };
     const options = parsed.value.object.get("options").?.array.items;

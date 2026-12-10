@@ -151,7 +151,14 @@ fn stopEveryProcess() void {
     const left = process_group.stopEvery(process_group.stop_every_wait_ms);
     // Each command's supervisor stops it once fx is gone.
     if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
+    if (close_hook) |hook| hook();
 }
+
+/// Runs after a close stopped every child, outside signal context, for the
+/// cleanup fx's normal exit would have done, such as removing the private
+/// folders of the processes a provider started. The composition root sets
+/// it at startup.
+pub var close_hook: ?*const fn () void = null;
 
 /// Starts the closer thread once per process, with the first host's
 /// `Finish`. Call it on the host's main thread, before the host installs

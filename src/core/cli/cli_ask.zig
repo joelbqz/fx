@@ -243,6 +243,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
                 // process group (`tests/tla/process_group/ProcessGroup.tla`
                 // `OwnerStop`).
                 process_group.stopAll();
+                // The signal ends fx, so the cleanup of its normal exit runs first.
+                if (!std_builtin.is_test) if (closer.close_hook) |hook| hook();
                 _ = std.c.raise(std.posix.SIG.INT);
                 // A test's restored handler returns and the test binary goes
                 // on, so later tests must be able to start runs again.
@@ -2870,7 +2872,8 @@ fn maybeStartAskTitleTask(
     const agent_stream = bundle.agent_stream orelse return null;
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
     // A custom connection may need no key; its adapter checks the one it gets.
-    if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
+    // Claude Code keeps its own sign-in, so its credential holds no key.
+    if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.credential_source != .claude_code and ctx.api_key.len == 0) return null;
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
         .model = title_model,

@@ -135,6 +135,7 @@ pub fn closeOnHangup(turn_running: bool) void {
         // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
         // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
         _ = process_group.stopEvery(process_group.stop_every_wait_ms);
+        if (closer.close_hook) |hook| hook();
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two

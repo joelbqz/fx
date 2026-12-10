@@ -72,6 +72,8 @@ pub const CatalogAuthenticatedSource = enum {
     grok_subscription,
     gemini_api_key,
     google_subscription,
+    /// The `claude` binary is signed in; its model list needs no token.
+    claude_code,
 
     fn credentialSource(self: CatalogAuthenticatedSource) Source {
         return switch (self) {
@@ -83,6 +85,7 @@ pub const CatalogAuthenticatedSource = enum {
             .grok_subscription => .grok_subscription,
             .gemini_api_key => .gemini_api_key,
             .google_subscription => .google_subscription,
+            .claude_code => .claude_code,
         };
     }
 };
@@ -249,6 +252,7 @@ pub fn catalogAccessForCredentialAndAccount(
         .google_subscription => .google_subscription,
         .host_managed => unreachable,
         .configured => return .{ .public_only = .no_credential },
+        .claude_code => .claude_code,
         .fx_login => blk: {
             const team = team_context orelse
                 return .{ .public_only = .fx_login_team_required };
@@ -320,6 +324,9 @@ pub const missing_google_credential_message = "fx needs a Google login or Gemini
 pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
 pub const google_session_damaged_message = "Your saved Google sign-in is damaged. Run fx login google to sign in again.";
 pub const host_managed_auth_message = "Authentication is managed by the host.";
+/// fx never signs in to Claude: Claude Code keeps its own sign-in.
+pub const claude_code_logout_message = "fx doesn't sign in to Claude, so there is nothing to sign out of here. To sign out of Claude Code, run `claude` and use /logout there.";
+pub const claude_code_unavailable_message = "Claude Code is unavailable. Install `claude`, run it, and sign in with /login there.";
 
 test "public credential guidance spells fx lowercase" {
     try std.testing.expect(std.mem.startsWith(u8, missing_credential_message, "fx needs"));
@@ -516,7 +523,7 @@ pub fn effectivePreferred(provider: model_provider.ProviderId, preferred: ?Sourc
             else => source,
         },
         .google => if (model_provider.authorizesCredential(.google, source) and source != .host_managed) source else null,
-        .codex, .grok, .configured => null,
+        .codex, .grok, .claude_code, .configured => null,
     };
 }
 
@@ -585,6 +592,7 @@ fn missingExplicitResolution(source: Source) Resolution {
         .google_subscription,
         .host_managed,
         .configured,
+        .claude_code,
         => .{},
     };
 }
@@ -601,6 +609,7 @@ fn unavailableExplicitResolution(source: Source, err: anyerror) Resolution {
         .google_subscription,
         .host_managed,
         .configured,
+        .claude_code,
         => .{},
     };
     resolution.failure = .{ .source = source, .err = err };
@@ -651,6 +660,7 @@ fn loadPreferredSource(
         .gemini_api_key,
         .host_managed,
         .configured,
+        .claude_code,
         => loadSource(alloc, transport, secret_store, source),
     };
 }
@@ -670,6 +680,8 @@ pub fn loadSource(
         .grok_subscription => loadGrokCredential(alloc, transport, .if_needed),
         .gemini_api_key => loadGeminiApiKeyCredential(alloc),
         .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
+        // Claude Code keeps its own sign-in, so its credential holds no secret.
+        .claude_code => .{ .token = try alloc.dupe(u8, ""), .source = .claude_code },
         .host_managed, .configured => null,
     };
 }
@@ -743,6 +755,7 @@ pub fn sourceExists(
                 break :blk false;
             },
         },
+        .claude_code => true,
         .host_managed, .configured => false,
     };
 }
@@ -769,6 +782,7 @@ pub fn sourcePresence(
         else
             gemini_api_key.presence(),
         .google_subscription => google_session.presence(),
+        .claude_code => .present,
         .host_managed, .configured => .missing,
     };
 }
@@ -839,6 +853,7 @@ pub fn requireSignInStorage(source: Source) error{CredentialStorageUnavailable}!
         .gemini_api_key,
         .host_managed,
         .configured,
+        .claude_code,
         => {},
     }
 }
@@ -984,7 +999,7 @@ pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
         .chatgpt_subscription => loadStoredChatGptCredential(alloc),
         .grok_subscription => loadStoredGrokCredential(alloc),
         .google_subscription => loadStoredGoogleCredential(alloc),
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => null,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .claude_code => null,
     };
 }
 
@@ -1321,6 +1336,7 @@ pub fn sourceLabel(source: Source) []const u8 {
         .google_subscription => "Google AI Ultra plan",
         .host_managed => "host managed",
         .configured => "configured provider",
+        .claude_code => "Claude Code",
     };
 }
 
@@ -1333,6 +1349,7 @@ pub fn sourceRefreshable(source: Source) bool {
         .gemini_api_key,
         .host_managed,
         .configured,
+        .claude_code,
         => false,
     };
 }

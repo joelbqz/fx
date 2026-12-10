@@ -467,6 +467,7 @@ pub fn settingsModelFor(
     return models.get(provider) orelse switch (provider) {
         .gateway => default_model,
         .google => run_model orelse google_gemini_models.default_model,
+        .claude_code => run_model orelse model_provider.claude_code_default_model,
         .codex, .grok, .configured => run_model orelse return modelNotSelectedError(provider).?,
     };
 }
@@ -496,7 +497,7 @@ pub fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectio
     return switch (provider) {
         .codex => error.CodexModelNotSelected,
         .grok => error.GrokModelNotSelected,
-        .gateway, .google, .configured => error.ConfiguredModelNotSelected,
+        .gateway, .google, .claude_code, .configured => error.ConfiguredModelNotSelected,
     };
 }
 
@@ -6004,7 +6005,7 @@ test "unknown provider names settings.json and installed mods, and FX_HOME moves
     const msg = try unknownProviderMessage(alloc, "remte");
     defer alloc.free(msg);
     try std.testing.expectEqualStrings(
-        "unknown provider remte; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.fx/settings.json or an installed mod",
+        "unknown provider remte; expected gateway, google, codex, grok, claude-code, or a name under \"providers\" in ~/.fx/settings.json or an installed mod",
         msg,
     );
     try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
@@ -6012,7 +6013,7 @@ test "unknown provider names settings.json and installed mods, and FX_HOME moves
     const moved = try unknownProviderMessage(alloc, "remte");
     defer alloc.free(moved);
     try std.testing.expectEqualStrings(
-        "unknown provider remte; expected gateway, google, codex, grok, or a name under \"providers\" in $FX_HOME/settings.json or an installed mod",
+        "unknown provider remte; expected gateway, google, codex, grok, claude-code, or a name under \"providers\" in $FX_HOME/settings.json or an installed mod",
         moved,
     );
 }

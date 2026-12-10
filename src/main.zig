@@ -104,6 +104,7 @@ const command_specs = @import("core/slash_commands/command_specs.zig");
 const builtin_context = @import("builtins/context.zig");
 const builtin_gateway = @import("builtins/gateway.zig");
 const builtin_providers = @import("builtins/providers.zig");
+const claude_code = @import("gateway/claude_code.zig");
 const gateway_provider = @import("core/gateway/gateway_provider.zig");
 const provider_set = @import("core/gateway/provider_set.zig");
 const provider_catalog = @import("core/auth/provider_catalog.zig");
@@ -3096,6 +3097,7 @@ const App = struct {
             providers.codex.permission_reviewer = null;
             providers.grok.permission_reviewer = null;
             providers.google.permission_reviewer = null;
+            providers.claude_code.permission_reviewer = null;
         }
         return providers;
     }
@@ -5044,6 +5046,10 @@ pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char)
     std.Thread.maybeAttachSignalStack();
     std.debug.maybeEnableSegfaultHandler();
     io_mod.reserveClosedStandardStreams();
+    // The process door stops the `claude` processes on every exit; this
+    // removes their private folders, here and when a close ends fx.
+    closer.close_hook = claude_code.stopAll;
+    defer claude_code.stopAll();
     mainC(c_argc, c_argv, c_envp) catch return 1;
     return 0;
 }
@@ -5071,6 +5077,18 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         // The owner's build is the session's: it names its socket and lock
         // from this binary and the environment the session gave it.
         try mcp_owner.run(processAllocator(), std.mem.sliceTo(raw_args[2], 0), build_options.app_version);
+        return;
+    }
+
+    // Claude Code runs fx again as its MCP server, which relays to the fx
+    // that started it.
+    if (claude_code.isBridgeModeRaw(raw_args)) {
+        io_mod.setRawEnviron(raw_env);
+        const process_args = argsFromRaw(raw_args);
+        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+        defer threaded.deinit();
+        io_mod.setIo(threaded.io());
+        try claude_code.runBridge(raw_args);
         return;
     }
 
@@ -5426,6 +5444,7 @@ fn writeStderrFast(text: []const u8) !void {
 }
 
 fn exitFast(code: u8) noreturn {
+    claude_code.stopAll();
     if (comptime builtin.link_libc and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
         std.c._exit(@intCast(code));
     }
@@ -7276,6 +7295,9 @@ test {
     _ = @import("gateway/google_gemini.zig");
     _ = @import("gateway/google_gemini_models.zig");
     _ = @import("gateway/google_gemini_permission_reviewer.zig");
+    _ = @import("gateway/claude_code.zig");
+    _ = @import("gateway/claude_code_session.zig");
+    _ = @import("gateway/claude_code_wire.zig");
     _ = credentials;
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/auth/dpop.zig");

@@ -532,7 +532,7 @@ Options:
   --auto                         Automatically review unresolved permission requests
   --full-access                  Disable fx permission checks
   --yolo                         Alias for --full-access
-  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session's later runs
+  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, claude-code, or a configured name), and keep it for the session's later runs
   --model <id>                   Override the model for this request, and keep it for the session's later runs
   --effort <level>               Override the reasoning effort for this request, and keep it for the session's later runs
   --fast                         Enable Fast mode for this request when the model supports it, and keep it for the session's later runs
@@ -4945,7 +4945,7 @@ describe("cli: status", () => {
         expect(schema.$id).toBe("https://fx.sh/schemas/settings.json");
         expect(schema.additionalProperties).toBe(false);
         expect(schema.properties.fast_mode).toEqual({ description: "Use faster inference when the model supports it", type: "boolean" });
-        expect(schema.properties.provider.description).toBe("The service for model requests: gateway, google, codex, grok, or a name under providers");
+        expect(schema.properties.provider.description).toBe("The service for model requests: gateway, google, codex, grok, claude-code, or a name under providers");
         expect(schema.properties.permission_mode.enum).toEqual(["ask", "auto", "full-access", "yolo"]);
         expect(schema.properties.auto_compact_percent).toMatchObject({ type: "integer", minimum: 10, maximum: 80 });
         expect(schema.properties.statusLine).toMatchObject({ description: "Older name of status_line", deprecated: true });
@@ -8031,7 +8031,7 @@ describe("cli: setup", () => {
       const r = await runFx(["--provider", "bad!", "ask", "hi"], { env: { ...NO_GATEWAY_AUTH } });
       expect(r.code).toBe(2);
       expect(r.stdout).toBe("");
-      expect(r.stderr.split("\n")[0]).toBe("fx: --provider accepts gateway, google, codex, grok, or a configured provider name");
+      expect(r.stderr.split("\n")[0]).toBe("fx: --provider accepts gateway, google, codex, grok, claude-code, or a configured provider name");
     },
     TIMEOUT,
   );
@@ -8063,7 +8063,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok|claude-code] [--api-key]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],

@@ -52,6 +52,15 @@ pub const entries = [_]Entry{
         .subscription = true,
         .login_source = .grok_subscription,
     },
+    .{
+        .id = .claude_code,
+        .slug = "claude-code",
+        .name = "Claude Code",
+        .route_name = "Claude Code",
+        .description = "Claude subscription, through your signed-in Claude Code",
+        .subscription = true,
+        .login_source = .claude_code,
+    },
 };
 
 /// The sign-in names joined with `|`, as `fx login` and `/logout` usage shows them.
@@ -122,16 +131,18 @@ test "auth provider catalog uses the model provider identity and explicit aliase
     try std.testing.expectEqualStrings("Google AI Ultra plan or Gemini API key", google.description);
     try std.testing.expect(!google.subscription);
     try std.testing.expectEqual(types.CredentialSource.gemini_api_key, google.login_source);
+    try std.testing.expectEqual(model_provider.ProviderId.claude_code, parse("claude-code").?);
+    try std.testing.expect(find(.claude_code).subscription);
 }
 
-test "catalog lists Vercel first, then Google, Codex, and Grok" {
-    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+test "catalog lists Vercel first, then Google, Codex, Grok, and Claude Code" {
+    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok, .claude_code };
     try std.testing.expectEqual(expected.len, entries.len);
     for (expected, entries) |id, entry| try std.testing.expect(entry.id.eql(id));
 }
 
 test "the catalog names its providers in its own order" {
-    try std.testing.expectEqualStrings("vercel|google|codex|grok", slug_choices);
-    try std.testing.expectEqualStrings("gateway, google, codex, grok", provider_name_list);
+    try std.testing.expectEqualStrings("vercel|google|codex|grok|claude-code", slug_choices);
+    try std.testing.expectEqualStrings("gateway, google, codex, grok, claude-code", provider_name_list);
     for (provider_names, entries) |name, entry| try std.testing.expect(model_provider.parse(name).?.eql(entry.id));
 }

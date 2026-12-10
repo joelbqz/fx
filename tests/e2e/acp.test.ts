@@ -1671,6 +1671,7 @@ test("ACP lists the providers in catalog order, Google second, then configured c
       { value: "google", name: "Google" },
       { value: "codex", name: "Codex subscription" },
       { value: "grok", name: "Grok subscription" },
+      { value: "claude-code", name: "Claude Code" },
       { value: "local", name: "local" },
       { value: "remote", name: "remote" },
     ]);

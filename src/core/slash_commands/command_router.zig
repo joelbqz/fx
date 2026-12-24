@@ -5,7 +5,7 @@ const command_specs = @import("command_specs.zig");
 const SlashKind = command_specs.SlashKind;
 const SlashRegistry = command_specs.SlashRegistry;
 
-pub const ParsedCommand = union(enum) {
+const ParsedCommand = union(enum) {
     quit,
     clear_screen,
     new_session,
@@ -33,7 +33,6 @@ pub const ParsedCommand = union(enum) {
     mcp: []const u8,
     hook: []const u8,
     trust: []const u8,
-    mods: []const u8,
     skills: []const u8,
     copy: []const u8,
     feedback,
@@ -50,6 +49,7 @@ pub const ParsedCommand = union(enum) {
     workspace: []const u8,
     shell: []const u8,
     sandbox: []const u8,
+    monitor: []const u8,
     version,
     unknown,
 };
@@ -144,7 +144,6 @@ pub const CommandHandlers = struct {
     handle_mcp: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_hook: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     trust: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    handle_mods: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_skills: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     copy_last: *const fn (ctx: *anyopaque, target: []const u8) anyerror!void,
     submit_feedback: *const fn (ctx: *anyopaque) anyerror!void,
@@ -162,18 +161,19 @@ pub const CommandHandlers = struct {
     handle_workspace: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_shell: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_sandbox: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_monitor: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_version: *const fn (ctx: *anyopaque) anyerror!void,
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
 
-/// The text after the command's name, without the blanks at its ends. `/mcp`,
-/// `/hook`, and `/mods` read it as shell words, so there a blank after a `\`
+/// The text after the command's name, without the blanks at its ends. `/mcp`
+/// and `/hook` read it as shell words, so there a blank after a `\`
 /// is part of the last word and stays: `/mcp add x -- echo a\ ` gives echo
 /// the argument `a `.
 fn command_payload(kind: SlashKind, cmd: []const u8, prefix: []const u8) []const u8 {
     const text = cmd[prefix.len..];
     return switch (kind) {
-        .mcp, .hook, .mods => command_lex.trimCommand(text),
+        .mcp, .hook => command_lex.trimCommand(text),
         else => std.mem.trim(u8, text, " \t"),
     };
 }
@@ -207,7 +207,6 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .mcp => .{ .mcp = payload },
         .hook => .{ .hook = payload },
         .trust => .{ .trust = payload },
-        .mods => .{ .mods = payload },
         .skills => .{ .skills = payload },
         .copy => .{ .copy = payload },
         .feedback => .feedback,
@@ -224,6 +223,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .workspace => .{ .workspace = payload },
         .shell => .{ .shell = payload },
         .sandbox => .{ .sandbox = payload },
+        .monitor => .{ .monitor = payload },
         .version => .version,
     };
 }
@@ -278,7 +278,6 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .mcp => |rest| try handlers.handle_mcp(handlers.ctx, rest),
         .hook => |rest| try handlers.handle_hook(handlers.ctx, rest),
         .trust => |rest| try handlers.trust(handlers.ctx, rest),
-        .mods => |rest| try handlers.handle_mods(handlers.ctx, rest),
         .skills => |rest| try handlers.handle_skills(handlers.ctx, rest),
         .copy => |target| try handlers.copy_last(handlers.ctx, target),
         .feedback => try handlers.submit_feedback(handlers.ctx),
@@ -295,6 +294,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .workspace => |rest| try handlers.handle_workspace(handlers.ctx, rest),
         .shell => |rest| try handlers.handle_shell(handlers.ctx, rest),
         .sandbox => |rest| try handlers.handle_sandbox(handlers.ctx, rest),
+        .monitor => |rest| try handlers.handle_monitor(handlers.ctx, rest),
         .version => try handlers.show_version(handlers.ctx),
         .unknown => try handlers.unknown(handlers.ctx, cmd),
     }
@@ -414,17 +414,17 @@ test "parse extracts mcp command payload" {
 test "parse keeps a blank after a backslash at the end of a payload that is read as shell words" {
     const Case = struct { text: []const u8, payload: []const u8 };
     for ([_]Case{
-        // `/mcp`, `/hook`, and `/mods` read their payload as shell words, so `a\ ` is the word `a `.
+        // `/mcp` and `/hook` read their payload as shell words, so `a\ ` is the word `a `.
         .{ .text = "/mcp add x -- echo a\\ ", .payload = "add x -- echo a\\ " },
         .{ .text = "/hook show guard\\ ", .payload = "show guard\\ " },
-        .{ .text = "/mods show m\\\t", .payload = "show m\\\t" },
+        .{ .text = "/hook show m\\\t", .payload = "show m\\\t" },
         // A blank that no `\` escapes still goes, and so does one after an escaped `\`.
         .{ .text = "/mcp list  \t", .payload = "list" },
         .{ .text = "/hooks   trust lint ", .payload = "trust lint" },
-        .{ .text = "/mods show m\\\\ ", .payload = "show m\\\\" },
+        .{ .text = "/mcp show m\\\\ ", .payload = "show m\\\\" },
     }) |case| {
         const payload = switch (parse(testSlashRegistry(), case.text)) {
-            .mcp, .hook, .mods => |rest| rest,
+            .mcp, .hook => |rest| rest,
             else => return error.TestExpectedEqual,
         };
         std.testing.expectEqualStrings(case.payload, payload) catch |err| {
@@ -671,7 +671,6 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .handle_mcp = unexpectedPayload,
         .handle_hook = unexpectedPayload,
         .trust = unexpectedPayload,
-        .handle_mods = unexpectedPayload,
         .handle_skills = unexpectedPayload,
         .copy_last = unexpectedPayload,
         .submit_feedback = unexpectedNoPayload,
@@ -689,6 +688,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .handle_workspace = unexpectedPayload,
         .handle_shell = unexpectedPayload,
         .handle_sandbox = unexpectedPayload,
+        .handle_monitor = unexpectedPayload,
         .show_version = unexpectedNoPayload,
         .unknown = unexpectedPayload,
     };

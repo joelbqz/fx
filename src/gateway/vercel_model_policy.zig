@@ -8,7 +8,28 @@ pub fn capabilitiesForModel(model: []const u8) model_capabilities.Capabilities {
         capabilities.parallel_tool_calls = true;
     }
     capabilities.context_window = contextWindowSize(model);
+    capabilities.full_window_long_decode = isLongDecodeFullWindowModel(model);
     return capabilities;
+}
+
+/// Temporary allowlist until AI Gateway exposes a separate long-decode limit or
+/// clamps `maxOutputTokens` instead of rejecting requests. AI Gateway lists
+/// `max_tokens` equal to `context_window` for these verified Gemini 4 models
+/// because outputs past 65,536 tokens use long decode; explicit catalog limits
+/// below `context_window` pass through unchanged.
+const gateway_long_decode_output_models = [_][]const u8{
+    "google/gemini-4-neon",
+    "google/gemini-4-neon-fast",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-carbon",
+    "google/gemini-4-argon",
+};
+
+fn isLongDecodeFullWindowModel(model: []const u8) bool {
+    for (gateway_long_decode_output_models) |candidate| {
+        if (std.mem.eql(u8, model, candidate)) return true;
+    }
+    return false;
 }
 
 /// The cache markers fx sends for `model`. AI Gateway's automatic caching
@@ -34,10 +55,21 @@ fn takesBedrockCachePoints(model: []const u8) bool {
 
 /// Whether `model` takes only one system message, at the start. Qwen's chat
 /// template rejects a second one once a tool call is in the history ("System
-/// message must be at the beginning").
+/// message must be at the beginning"). Gemini has one system instruction, and
+/// AI Gateway joins several messages into it with nothing between them, so the
+/// last word of one runs into the first word of the next.
 pub fn singleSystemMessage(model: []const u8) bool {
-    return std.mem.startsWith(u8, model, "alibaba/");
+    return std.mem.startsWith(u8, model, "alibaba/") or std.mem.startsWith(u8, model, "google/");
 }
+
+pub fn namesAlias(model: []const u8) bool {
+    for (alias_prefixes) |prefix| {
+        if (std.mem.startsWith(u8, model, prefix)) return true;
+    }
+    return false;
+}
+
+const alias_prefixes = [_][]const u8{ "vercel/", "vmc/", "router/" };
 
 pub const ProviderCompaction = model_capabilities.ProviderCompaction;
 
@@ -56,13 +88,27 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
     return null;
 }
 
+/// Whether turns stay unchanged after `model`'s own compaction block. GPT-6.3
+/// Astra drops the reasoning of every reply sent after its block: measured
+/// live in December 2026, its next request reported `inputTransformations`
+/// `removed` with `prefix_mismatch` and counted none of that reasoning, where
+/// GPT-6.1 Sol and Claude kept it. Strip at most one trailing `-fast` suffix
+/// so Astra's fast variant shares the same rule: its block takes everything
+/// and only the running turn's first message follows it
+/// (`tests/tla/compaction/ProviderCompaction.tla` WholeCompaction).
+pub fn keepsTurnsAfterBlock(model: []const u8) bool {
+    const base = std.mem.cutSuffix(u8, model, "-fast") orelse model;
+    return !std.mem.eql(u8, base, "openai/gpt-6.3-astra");
+}
+
 /// A reply `model` wrote keeps its reasoning only after the exact messages it
 /// was written after: Claude 4.6 and later and GPT-6 and later, whose
 /// provider writes compaction blocks. A session can hold replies that any
 /// route wrote, so every route's stream asks this for every form a route
 /// names a model in: with or without the `anthropic/` or `openai/` prefix,
 /// and in Anthropic's own `claude-opus-4-6` form, with a date or another
-/// suffix after it or not. fx's own summary keeps no such reply after it.
+/// suffix after it or not. fx's own summary keeps such a reply without its
+/// reasoning.
 pub fn bindsReasoningAnyForm(model: []const u8) bool {
     const bare = withoutVendor(model);
     if (std.mem.startsWith(u8, bare, "claude-")) {
@@ -162,6 +208,42 @@ pub fn effortUpdates(model: []const u8) bool {
 
 const first_gpt_effort_updates: ModelVersion = .{ .major = 6, .minor = 0 };
 
+/// Whether `model` sends the notes it writes for the person between tool
+/// calls as progress-update thinking blocks, which Anthropic leaves empty
+/// unless a request asks `thinking.display: "updates"`. Under that display a
+/// reasoning block with text is such a note, so it is reply text.
+pub fn writesProgressUpdates(model: []const u8) bool {
+    const prefix = "anthropic/claude-";
+    if (!std.mem.startsWith(u8, model, prefix)) return false;
+    const rest = model[prefix.len..];
+    const dash = std.mem.findScalar(u8, rest, '-') orelse return false;
+    const family = rest[0..dash];
+    const version = leadingVersion(rest[dash + 1 ..]) orelse return false;
+    for (first_progress_update_versions) |first| {
+        if (std.mem.eql(u8, family, first.family)) return version.atLeast(first.version);
+    }
+    return false;
+}
+
+/// The first version of each Claude family that writes progress updates.
+const first_progress_update_versions = [_]struct { family: []const u8, version: ModelVersion }{
+    .{ .family = "opus", .version = .{ .major = 5, .minor = 5 } },
+    .{ .family = "sonnet", .version = .{ .major = 5, .minor = 5 } },
+    .{ .family = "fable", .version = .{ .major = 5, .minor = 0 } },
+    .{ .family = "mythos", .version = .{ .major = 5, .minor = 1 } },
+};
+
+test "Claude Opus and Sonnet 5.5, Fable 5, and Mythos 5.1 and later write progress updates" {
+    for ([_][]const u8{ "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-6", "anthropic/claude-fable-5", "anthropic/claude-fable-5.1", "anthropic/claude-mythos-5.1", "anthropic/claude-opus-5.5-fast" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(writesProgressUpdates(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-5", "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "anthropic/claude-mythos-5", "anthropic/claude-haiku-5.5", "anthropic/claude-", "anthropic/claude-opus", "openai/gpt-6.1-sol", "claude-opus-5.5", "bedrock/anthropic.claude-opus-5.5" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!writesProgressUpdates(model));
+    }
+}
+
 const ModelVersion = struct {
     major: u32,
     minor: u32,
@@ -204,19 +286,179 @@ fn leadingVersion(rest: []const u8) ?ModelVersion {
 const test_later_gpt = "openai/gpt-4000000000";
 const test_long_minor_gpt = "openai/gpt-5.4000000000";
 
+test "only GPT-6.3 Astra and its fast variant keep no turn after their own compaction block" {
+    for ([_][]const u8{ "openai/gpt-6.3-astra", "openai/gpt-6.3-astra-fast" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!keepsTurnsAfterBlock(model));
+    }
+    for ([_][]const u8{
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6-luna",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-astra-fast",
+        "openai/gpt-6.3-astra-fast-fast",
+        "openai/gpt-6.3-astra-mini",
+        "openai/gpt-6.3-astra-pro",
+        "openai/gpt-6.3-astra-20270101",
+        "openai/gpt-6.3-astra-ultrafast",
+        "openai/gpt-6.3-astra-FAST",
+        "gpt-6.3-astra-fast",
+        "-fast",
+        "",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-5.5",
+    }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(keepsTurnsAfterBlock(model));
+    }
+}
+
 test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.8-fast", "anthropic/claude-haiku-5.5", "anthropic/claude-fable-5", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5-batch" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, .anthropic), providerCompaction(model));
     }
     for ([_][]const u8{ "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, .openai), providerCompaction(model));
     }
     for ([_][]const u8{ "anthropic/claude-haiku-4.5", "anthropic/claude-opus-4.5", "anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet", "anthropic/claude-", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "zai/glm-5.3", "google/gemini-4-argon", "fixture/compaction" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, null), providerCompaction(model));
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     try std.testing.expect(bindsReasoningAnyForm("anthropic/claude-opus-5.5"));
     try std.testing.expect(bindsReasoningAnyForm("openai/gpt-6.1-sol"));
+}
+
+/// Every Anthropic and OpenAI language model in the AI Gateway catalog
+/// (`/v1/models`, December 2026), with the path its provider's published
+/// support gives it. `providerCompaction` must match it, so a change to the
+/// version cutoffs, or an id the version parser reads differently, is a
+/// deliberate edit of this table.
+///
+/// Anthropic: on-demand compaction lists Claude Fable 5 to 5.2, Mythos 5 to
+/// 5.2 and Mythos Preview, Opus 4.6 to 5.5, Sonnet 4.6 to 5.5 and Haiku 5.5,
+/// and not Haiku 4.5, Opus 4.5 or Sonnet 4.5
+/// (https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand,
+/// "Availability", December 2026). Threshold compaction lists Haiku 4.5 only
+/// for Managed Agents, not the Messages API that AI Gateway calls
+/// (https://platform.claude.com/docs/en/build-with-claude/compaction-threshold,
+/// December 2026).
+///
+/// OpenAI publishes no list of the models that take `compaction_trigger`
+/// (https://developers.openai.com/api/docs/guides/compaction, December 2026;
+/// its examples use gpt-6.3-astra). GPT-6 and later write a block in fx's
+/// recorded fixtures (`tests/e2e/fixtures/provider-compaction/`). Whether
+/// GPT-5.x does is unverified, so it keeps fx's summary.
+const PublishedPath = struct { id: []const u8, compaction: ?ProviderCompaction, keeps_turns_after_block: bool = true };
+const published_paths = [_]PublishedPath{
+    .{ .id = "anthropic/claude-fable-5.2", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-fable-5.2-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-fable-5.1", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-fable-5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5.5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5.5-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-5-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.8", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.8-fast", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.7", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-opus-4.6", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-sonnet-5.5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-sonnet-5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-sonnet-4.6", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-haiku-5.5", .compaction = .anthropic },
+    .{ .id = "anthropic/claude-haiku-4.5", .compaction = null },
+    .{ .id = "anthropic/claude-opus-4.5", .compaction = null },
+    .{ .id = "anthropic/claude-sonnet-4.5", .compaction = null },
+    .{ .id = "openai/gpt-6.3-astra", .compaction = .openai, .keeps_turns_after_block = false },
+    .{ .id = "openai/gpt-6.3-astra-fast", .compaction = .openai, .keeps_turns_after_block = false },
+    .{ .id = "openai/gpt-6.2-astra", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-sol", .compaction = .openai },
+    .{ .id = "openai/gpt-6.2-sol-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-terra", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-terra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-sol", .compaction = .openai },
+    .{ .id = "openai/gpt-6.1-sol-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6-luna", .compaction = .openai },
+    .{ .id = "openai/gpt-6-luna-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6-sol", .compaction = .openai },
+    .{ .id = "openai/gpt-6-sol-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-6-astra", .compaction = .openai },
+    .{ .id = "openai/gpt-6-astra-fast", .compaction = .openai },
+    .{ .id = "openai/gpt-5.6-luna", .compaction = null },
+    .{ .id = "openai/gpt-5.6-luna-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.6-sol", .compaction = null },
+    .{ .id = "openai/gpt-5.6-sol-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.6-terra", .compaction = null },
+    .{ .id = "openai/gpt-5.6-terra-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.5", .compaction = null },
+    .{ .id = "openai/gpt-5.5-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.5-pro", .compaction = null },
+    .{ .id = "openai/gpt-5.4", .compaction = null },
+    .{ .id = "openai/gpt-5.4-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.4-pro", .compaction = null },
+    .{ .id = "openai/gpt-5.4-mini", .compaction = null },
+    .{ .id = "openai/gpt-5.4-mini-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.4-nano", .compaction = null },
+    .{ .id = "openai/gpt-5.3-codex", .compaction = null },
+    .{ .id = "openai/gpt-5.3-codex-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.2", .compaction = null },
+    .{ .id = "openai/gpt-5.2-fast", .compaction = null },
+    .{ .id = "openai/gpt-5.2-pro", .compaction = null },
+    .{ .id = "openai/gpt-5.2-codex", .compaction = null },
+    .{ .id = "openai/gpt-5.1-codex", .compaction = null },
+    .{ .id = "openai/gpt-5.1-codex-max", .compaction = null },
+    .{ .id = "openai/gpt-5.1-codex-mini", .compaction = null },
+    .{ .id = "openai/gpt-5.1-thinking", .compaction = null },
+    .{ .id = "openai/gpt-5.1-thinking-fast", .compaction = null },
+    .{ .id = "openai/gpt-5", .compaction = null },
+    .{ .id = "openai/gpt-5-codex", .compaction = null },
+    .{ .id = "openai/gpt-5-mini", .compaction = null },
+    .{ .id = "openai/gpt-5-nano", .compaction = null },
+    .{ .id = "openai/gpt-oss-120b", .compaction = null },
+    .{ .id = "openai/gpt-oss-20b", .compaction = null },
+    .{ .id = "openai/gpt-oss-safeguard-120b", .compaction = null },
+    .{ .id = "openai/gpt-oss-safeguard-20b", .compaction = null },
+    .{ .id = "openai/gpt-4.1", .compaction = null },
+    .{ .id = "openai/gpt-4.1-fast", .compaction = null },
+    .{ .id = "openai/gpt-4.1-mini", .compaction = null },
+    .{ .id = "openai/gpt-4.1-mini-fast", .compaction = null },
+    .{ .id = "openai/gpt-4.1-nano", .compaction = null },
+    .{ .id = "openai/gpt-4o", .compaction = null },
+    .{ .id = "openai/gpt-4o-fast", .compaction = null },
+    .{ .id = "openai/gpt-4o-mini", .compaction = null },
+    .{ .id = "openai/gpt-4o-mini-fast", .compaction = null },
+    .{ .id = "openai/o3-mini", .compaction = null },
+};
+
+test "every Claude and GPT model in the AI Gateway catalog compacts through its provider exactly as the provider publishes" {
+    for (published_paths) |entry| {
+        errdefer std.debug.print("failed case: {s}\n", .{entry.id});
+        try std.testing.expectEqual(entry.compaction, providerCompaction(entry.id));
+        // fx's own summary keeps no turn of a model whose provider compacts,
+        // and keeps the newest turns of any other.
+        try std.testing.expectEqual(entry.compaction != null, bindsReasoningAnyForm(entry.id));
+        try std.testing.expectEqual(entry.keeps_turns_after_block, keepsTurnsAfterBlock(entry.id));
+        if (std.mem.cutSuffix(u8, entry.id, "-fast")) |base_id| {
+            var found_base = false;
+            for (published_paths) |base_entry| {
+                if (std.mem.eql(u8, base_entry.id, base_id)) {
+                    try std.testing.expectEqual(keepsTurnsAfterBlock(base_entry.id), keepsTurnsAfterBlock(entry.id));
+                    found_base = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found_base);
+        }
+    }
+    // A published model whose id names no version reads as none, so it keeps
+    // fx's summary until the policy names it: Anthropic lists Claude Mythos
+    // Preview for on-demand compaction, and AI Gateway does not list it
+    // (December 2026).
+    try std.testing.expectEqual(@as(?ProviderCompaction, null), providerCompaction("anthropic/claude-mythos-preview"));
 }
 
 test "every OpenAI and Anthropic model is theirs, at any version and in any form a route names it" {
@@ -229,6 +471,7 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
         "anthropic.claude-opus-4-6",    "us.anthropic.claude-sonnet",    "bedrock/anthropic.claude-3",  "vertex/claude-opus-4@20260115",
         "openrouter/openai/gpt-6-luna", "azure/gpt-6.1-sol",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(fromOpenAIOrAnthropic(model));
     }
     // xai/test-model and meta/test-model are test names, not models.
@@ -237,10 +480,12 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
         "zai/glm-5.3",           "local-model",       "mistral/codestral", "oxygen-1",        "o",                    "",
         "claud",                 "gpt",               "fixture/model",     "meta/test-model",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!fromOpenAIOrAnthropic(model));
     }
     // Wider than the models whose provider compacts: older versions count too.
     for ([_][]const u8{ "anthropic/claude-sonnet-4.5", "openai/gpt-5.6-sol", "claude-3-7-sonnet-20250219", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
         try std.testing.expect(fromOpenAIOrAnthropic(model));
     }
@@ -248,22 +493,27 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
 
 test "only GPT-6 and later take effort changes as messages" {
     for ([_][]const u8{ "openai/gpt-6-luna", "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(effortUpdates(model));
     }
     for ([_][]const u8{ "openai/gpt-5.5", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "anthropic/claude-fable-5.2", "anthropic/claude-opus-4.8", "xai/gpt-6-luna" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!effortUpdates(model));
     }
 }
 
 test "a route's own model ids bind their reasoning from Claude 4.6 and GPT-6 on, in every form" {
     for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6-20260115", "claude-sonnet-4.6", "anthropic/claude-opus-4.6", "anthropic/claude-opus-4.8-fast", "claude-fable-5", "claude-haiku-5-5", "gpt-6-luna", "gpt-6.1-sol", test_later_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(bindsReasoningAnyForm(model));
     }
     for ([_][]const u8{ "claude-sonnet-4-5-20250929", "claude-opus-4-20250514", "claude-3-7-sonnet-20250219", "claude-opus-4-1", "claude-sonnet", "claude-", "gpt-5.4-mini", "gpt-5.6-luna", "gpt-oss-120b", "gpt-", "o3", "grok-4.5", "google/gemini-3-flash", "local-model" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     // Every Gateway id gets the same answer in either form.
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-haiku-5.5", "anthropic/claude-opus-5.5-batch", "anthropic/claude-sonnet-4.5", "openai/gpt-6.1-terra-fast", "openai/gpt-5.6-sol", "openai/gpt-oss-120b", "zai/glm-5.3" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
     }
 }
@@ -284,6 +534,7 @@ test "a Claude id reads the version before its suffix, and a date after the majo
         "claude-haiku-5-5[1m]",
         "claude-opus-4-6-20260115",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(bindsReasoningAnyForm(model));
     }
     for ([_][]const u8{
@@ -303,6 +554,7 @@ test "a Claude id reads the version before its suffix, and a date after the majo
         "claude-opus-4294967296.6",
         "claude-opus-4.99999999999",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     // A minor of two digits is still a minor.
@@ -312,9 +564,11 @@ test "a Claude id reads the version before its suffix, and a date after the majo
 
 test "a vendor prefix counts only before its own family" {
     for ([_][]const u8{ "openai/claude-opus-4.6", "openai/claude-opus-4-6", "anthropic/gpt-6-luna", "anthropic/gpt-6.1-sol", "google/claude-opus-4.6", "xai/gpt-6-luna" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-opus-4-6", "openai/gpt-6-luna", "openai/gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(bindsReasoningAnyForm(model));
     }
 }
@@ -338,6 +592,7 @@ test "every Gateway id binds its reasoning exactly when its provider compacts it
         "bedrock/anthropic.claude",      "fixture/compaction",          "openai/gpt-6-luna",               "openai/gpt-5.5",
         "xai/gpt-6-luna",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
     }
 }
@@ -445,7 +700,7 @@ test "every saved input of the model_reasoning_binding fuzz target starts with t
 }
 
 /// Whether `model` takes OpenAI's `promptCacheOptions`: GPT-5.6 and later.
-pub fn takesPromptCacheOptions(model: []const u8) bool {
+fn takesPromptCacheOptions(model: []const u8) bool {
     const prefix = "openai/gpt-";
     if (!std.mem.startsWith(u8, model, prefix)) return false;
     const version = model[prefix.len..];
@@ -462,17 +717,22 @@ pub fn takesPromptCacheOptions(model: []const u8) bool {
 
 test "only GPT-5.6 and later take OpenAI prompt cache options" {
     for ([_][]const u8{ "openai/gpt-5.6-luna", "openai/gpt-5.6-sol", "openai/gpt-6-sol", "openai/gpt-6.1-sol", test_long_minor_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(takesPromptCacheOptions(model));
     }
     for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.5-pro", "openai/gpt-4o", "openai/gpt-oss-120b", "anthropic/claude-sonnet-5.5", "openai/gpt-", "openai/gpt-5." }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!takesPromptCacheOptions(model));
     }
 }
 
-test "only Qwen models take their instructions as one system message" {
+test "only Qwen and Google models take their instructions as one system message" {
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.8-max"));
+    try std.testing.expect(singleSystemMessage("google/gemini-4-neon"));
+    try std.testing.expect(singleSystemMessage("google/gemma-4-31b-it"));
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.7-plus"));
-    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+    for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "gemini-4-neon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!singleSystemMessage(model));
     }
 }
@@ -482,31 +742,41 @@ test "cache markers follow the model family" {
     try std.testing.expectEqual(.openai, cacheMarkers("openai/gpt-6.1-sol"));
     try std.testing.expectEqual(.openai, cacheMarkers("openai/gpt-5.6-luna"));
     for ([_][]const u8{ "amazon/nova-micro", "amazon/nova-lite", "amazon/nova-pro", "amazon/nova-2-lite" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(.bedrock, cacheMarkers(model));
     }
     for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.5-pro", "bedrock/anthropic.claude", "anthropic", "google/gemini-3-flash", "amazon/titan-embed-text-v2", "amazon/nova", "nova-pro" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(.none, cacheMarkers(model));
     }
 }
 
-pub fn contextWindowSize(model: []const u8) ?u32 {
+const anthropic_million_context_tokens: u32 = 1_000_000;
+const anthropic_default_context_tokens: u32 = 200_000;
+const first_claude_million_context: ModelVersion = .{ .major = 4, .minor = 6 };
+const million_context_claude_families = [_][]const u8{
+    "anthropic/claude-opus-",
+    "anthropic/claude-sonnet-",
+    "anthropic/claude-fable-",
+};
+
+fn isAnthropicMillionContext(model: []const u8) bool {
+    for (million_context_claude_families) |prefix| {
+        if (!std.mem.startsWith(u8, model, prefix)) continue;
+        const rest = model[prefix.len..];
+        if (rest.len == 0 or !std.ascii.isDigit(rest[0])) return false;
+        const version = claudeVersionAnyForm(rest) orelse return false;
+        return version.atLeast(first_claude_million_context);
+    }
+    return false;
+}
+
+fn contextWindowSize(model: []const u8) ?u32 {
     if (std.mem.startsWith(u8, model, "anthropic/")) {
-        const million_context_models = [_][]const u8{
-            "anthropic/claude-fable-5",
-            "anthropic/claude-opus-4.6",
-            "anthropic/claude-opus-4-6",
-            "anthropic/claude-opus-4.7",
-            "anthropic/claude-opus-4-7",
-            "anthropic/claude-opus-4.8",
-            "anthropic/claude-opus-4-8",
-            "anthropic/claude-sonnet-5",
-            "anthropic/claude-sonnet-4.6",
-            "anthropic/claude-sonnet-4-6",
-        };
-        for (million_context_models) |candidate| {
-            if (std.mem.eql(u8, model, candidate)) return 1_000_000;
-        }
-        return 200_000;
+        return if (isAnthropicMillionContext(model))
+            anthropic_million_context_tokens
+        else
+            anthropic_default_context_tokens;
     }
     if (std.mem.startsWith(u8, model, "openai/")) {
         if (ascii_case.hasMajorVersionAtLeast(model, "gpt-", 5)) return 256_000;
@@ -529,6 +799,51 @@ test "Vercel fallback policy owns vendor model heuristics" {
     try std.testing.expectEqual(@as(?bool, true), capabilitiesForModel("xai/grok-4").parallel_tool_calls);
 }
 
+test "Vercel fallback policy marks only verified Gemini 4 models for full-window long decode" {
+    for (gateway_long_decode_output_models) |model| {
+        const fallback = capabilitiesForModel(model);
+        try std.testing.expect(fallback.full_window_long_decode);
+        try std.testing.expectEqual(@as(?u32, 1_000_000), fallback.context_window);
+
+        // Full-window catalog entry (with or without explicit context_window) gets 125,000 while keeping raw max_output_tokens.
+        for ([_]?u32{ 1_000_000, null }) |catalog_window| {
+            const merged = model_capabilities.mergeCapabilities(fallback, .{
+                .context_window = catalog_window,
+                .max_output_tokens = 1_000_000,
+            });
+            try std.testing.expectEqual(@as(?u32, 1_000_000), merged.max_output_tokens);
+            try std.testing.expectEqual(@as(?u32, 125_000), model_capabilities.requestOutputTokens(merged));
+        }
+
+        // Explicit catalog limit below context_window passes through unchanged.
+        const explicit = model_capabilities.mergeCapabilities(fallback, .{
+            .context_window = 1_000_000,
+            .max_output_tokens = 60_000,
+        });
+        try std.testing.expectEqual(@as(?u32, 60_000), model_capabilities.requestOutputTokens(explicit));
+    }
+
+    for ([_][]const u8{
+        "",
+        "amazon/nova-2-lite",
+        "stepfun/step-5-preview",
+        "deepseek/deepseek-v4-pro",
+        "google/gemini-3.5-flash",
+        "gemini-4-neon",
+        "google/gemini-4-neon-unknown",
+        "google/gemini-4-neon ",
+        "GOOGLE/GEMINI-4-NEON",
+    }) |model| {
+        const fallback = capabilitiesForModel(model);
+        try std.testing.expect(!fallback.full_window_long_decode);
+        const merged = model_capabilities.mergeCapabilities(fallback, .{
+            .context_window = 1_000_000,
+            .max_output_tokens = 1_000_000,
+        });
+        try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(merged));
+    }
+}
+
 test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word of the id" {
     try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize("openai/o3"));
     try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize("openai/o4-mini"));
@@ -538,7 +853,64 @@ test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word o
 
 test "fallback context window covers every GPT major from 5" {
     for ([_][]const u8{ "openai/gpt-5.4", "openai/gpt-6-sol", "openai/gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?u32, 256_000), contextWindowSize(model));
     }
     try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/gpt-4o"));
+}
+
+test "fallback context window gives 1M to Claude Opus, Sonnet, and Fable 4.6 and later, including variants, and 200K to older and Haiku models" {
+    for ([_][]const u8{
+        "anthropic/claude-opus-4.6",
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-opus-4.7",
+        "anthropic/claude-opus-4-7",
+        "anthropic/claude-opus-4.8",
+        "anthropic/claude-opus-4-8",
+        "anthropic/claude-opus-4.8-fast",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5-fast",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5.5-fast",
+        "anthropic/claude-opus-5.5-batch",
+        "anthropic/claude-fable-5",
+        "anthropic/claude-fable-5.1",
+        "anthropic/claude-fable-5.2",
+        "anthropic/claude-fable-5.2-fast",
+        "anthropic/claude-sonnet-4.6",
+        "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-sonnet-5.5-fast",
+    }) |model| {
+        errdefer std.debug.print("failed case: {s}, 1M context\n", .{model});
+        try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize(model));
+    }
+    for ([_][]const u8{
+        "anthropic/claude-opus-4",
+        "anthropic/claude-opus-4-20250514",
+        "anthropic/claude-opus-4.5",
+        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-4.5",
+        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-haiku-4.5",
+        "anthropic/claude-haiku-5.5",
+        "anthropic/claude-3-haiku",
+        "anthropic/claude-beta",
+        "anthropic/claude-opus-test-5.5",
+    }) |model| {
+        errdefer std.debug.print("failed case: {s}, 200K context\n", .{model});
+        try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize(model));
+    }
+}
+
+test "a Vercel-managed model, a team's virtual model and a team's router are aliases" {
+    for ([_][]const u8{ "vercel/v0-1.5-md", "vmc/team-alias", "router/coding" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(namesAlias(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.8", "openai/gpt-5", "vercel", "vmc", "router", "Vercel/v0-1.5-md", "fixture/vercel/model", "" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!namesAlias(model));
+    }
 }

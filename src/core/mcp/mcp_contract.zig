@@ -6,7 +6,6 @@ pub const default_startup_timeout_ms: u32 = 30_000;
 /// How long a request may go without an answer or progress. Tools such as
 /// browser automation run for minutes without reporting progress.
 pub const default_operation_timeout_ms: u32 = 5 * 60_000;
-pub const default_elicitation_timeout_ms: u32 = 30 * 60_000;
 pub const default_restart_limit: u8 = 1;
 
 test "MCP default startup timeout allows thirty-second cold starts" {
@@ -112,7 +111,6 @@ pub const ConfigSource = enum {
     profile,
     acp,
     workspace,
-    mod,
 };
 
 pub const ConfigScope = enum {
@@ -123,7 +121,7 @@ pub const ConfigScope = enum {
 
 pub fn sourceAllowsScope(source: ConfigSource, scope: ConfigScope) bool {
     return switch (source) {
-        .profile, .mod => scope == .profile,
+        .profile => scope == .profile,
         .acp => scope == .acp_session,
         .workspace => scope == .workspace,
     };
@@ -141,7 +139,7 @@ pub fn sourceAllowsWorkspaceAdmission(
 ) bool {
     return switch (source) {
         .workspace => admission != null,
-        .profile, .acp, .mod => admission == null,
+        .profile, .acp => admission == null,
     };
 }
 
@@ -162,7 +160,6 @@ pub const McpServerConfig = struct {
     name: []const u8,
     source: ConfigSource = .profile,
     scope: ConfigScope = .profile,
-    mod_name: ?[]const u8 = null,
     required: bool = false,
     /// Advertise this server's tool schemas on every model turn instead of
     /// offering them through toolbox.
@@ -209,7 +206,6 @@ pub const McpServerConfig = struct {
 
     pub fn deinit(self: *McpServerConfig, alloc: Allocator) void {
         alloc.free(self.name);
-        if (self.mod_name) |mod_name| alloc.free(mod_name);
         if (self.command) |command| alloc.free(command);
         freeOwnedStrings(alloc, self.args);
         if (self.cwd) |cwd| alloc.free(cwd);
@@ -267,7 +263,6 @@ test "MCP server configuration deinit owns present empty targets" {
     const alloc = std.testing.allocator;
     var config: McpServerConfig = .{
         .name = try alloc.dupe(u8, "empty-owned-targets"),
-        .mod_name = try alloc.dupe(u8, "alpha"),
         .command = try alloc.dupe(u8, ""),
         .url = try alloc.dupe(u8, ""),
     };
@@ -275,10 +270,10 @@ test "MCP server configuration deinit owns present empty targets" {
 }
 
 test "MCP configuration sources admit only their product scope" {
-    for ([_]ConfigSource{ .profile, .acp, .workspace, .mod }) |source| {
+    for ([_]ConfigSource{ .profile, .acp, .workspace }) |source| {
         for ([_]ConfigScope{ .profile, .acp_session, .workspace }) |scope| {
             const expected = switch (source) {
-                .profile, .mod => scope == .profile,
+                .profile => scope == .profile,
                 .acp => scope == .acp_session,
                 .workspace => scope == .workspace,
             };
@@ -288,7 +283,7 @@ test "MCP configuration sources admit only their product scope" {
 }
 
 test "workspace admission is present exactly for workspace source" {
-    for ([_]ConfigSource{ .profile, .acp, .workspace, .mod }) |source| {
+    for ([_]ConfigSource{ .profile, .acp, .workspace }) |source| {
         for ([_]?WorkspaceAdmission{ null, .pending, .approved, .rejected }) |admission| {
             const expected = if (source == .workspace) admission != null else admission == null;
             try std.testing.expectEqual(
@@ -314,22 +309,48 @@ pub fn freeHttpHeaderEnv(alloc: Allocator, headers: []const McpHttpHeaderEnv) vo
     alloc.free(headers);
 }
 
+/// Frees `vars`. A value can be a credential written in the config, such as
+/// an API key, so each goes back wiped (`RULES.md` R4.8).
 pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
     if (vars.len == 0) return;
     for (vars) |entry| {
         alloc.free(entry.key);
-        alloc.free(entry.value);
+        wipeAndFree(alloc, entry.value);
     }
     alloc.free(vars);
 }
 
+/// Frees `headers`. A value can be a credential written in the config, such
+/// as a bearer token, so each goes back wiped (`RULES.md` R4.8).
 pub fn freeHttpHeaders(alloc: Allocator, headers: []const McpHttpHeader) void {
     if (headers.len == 0) return;
     for (headers) |header| {
         alloc.free(header.name);
-        alloc.free(header.value);
+        wipeAndFree(alloc, header.value);
     }
     alloc.free(headers);
+}
+
+/// This module imports only `std`, so it zeroes the block itself, as
+/// `secret.zeroAndFree` does.
+fn wipeAndFree(alloc: Allocator, value: []u8) void {
+    std.crypto.secureZero(u8, @volatileCast(value));
+    alloc.free(value);
+}
+
+test "a server config gives back wiped every env value and header value, which can hold a credential" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const ReleaseScan = @import("../shared/testing_allocator.zig").ReleaseScan;
+    var scan: ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const a = scan.allocator();
+    const env = try a.alloc(McpEnvVar, 1);
+    env[0] = .{ .key = try a.dupe(u8, "API_KEY"), .value = try a.dupe(u8, "SECRET_MARK-env") };
+    const headers = try a.alloc(McpHttpHeader, 1);
+    headers[0] = .{ .name = try a.dupe(u8, "authorization"), .value = try a.dupe(u8, "Bearer SECRET_MARK-header") };
+    var config: McpServerConfig = .{ .name = try a.dupe(u8, "s"), .env = env, .headers = headers };
+    config.deinit(a);
+    try scan.expectWiped();
 }
 
 test "JSON-RPC response envelopes require version 2.0 and one payload member" {

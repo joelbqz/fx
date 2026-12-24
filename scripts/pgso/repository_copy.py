@@ -26,11 +26,13 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_file, path_error, remove_file, resolved
 from scripts.pgso.runner import display_text, emit_progress
 from scripts.zig_imports import display
@@ -57,7 +59,7 @@ def _reason(stderr: bytes) -> str:
 
 def _head(repo_root: pathlib.Path) -> str:
     try:
-        result = child_process.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root)
+        result = child_process.run(git_command(repo_root, "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root, env=clean_git_environment())
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
@@ -71,8 +73,8 @@ def require_committed(repo_root: pathlib.Path) -> None:
     `--no-optional-locks` keeps git from writing its index."""
     try:
         result = child_process.run(
-            ("git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
-            timeout_s=GIT_TIMEOUT_S, cwd=repo_root,
+            git_command(repo_root, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
+            timeout_s=GIT_TIMEOUT_S, cwd=repo_root, env=clean_git_environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
@@ -84,7 +86,7 @@ def require_committed(repo_root: pathlib.Path) -> None:
     for entry in entries:
         if len(entry) > 3:
             # A tracked name is outside text: a line break or any other
-            # control byte in it is escaped too (the deep review of #4620).
+            # control byte in it is escaped too.
             changed.append(display(os.fsdecode(entry[3:])))
             # A rename or a copy is followed by its old name, with no status.
             if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
@@ -106,7 +108,7 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
     with contextlib.ExitStack() as owned:
         try:
             archive = owned.enter_context(
-                child_process.started(("git", "archive", "--format=tar", commit), cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                child_process.started(git_command(repo_root, "archive", "--format=tar", commit), cwd=repo_root, env=clean_git_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error
@@ -255,6 +257,79 @@ def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -
     copy_file(source, destination, f"the file to place at {shown}", f"the snapshot's {shown}")
 
 
+def _restore_owner_access(root: pathlib.Path) -> None:
+    """Restore owner read/write/execute bits on `root` and every real folder
+    inside it without following symlinks, so `shutil.rmtree` can remove
+    read-only directories created during a run."""
+    folders = [root]
+    while folders:
+        current = folders.pop()
+        try:
+            mode = current.lstat().st_mode
+            if not stat.S_ISDIR(mode):
+                continue
+            if mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(current, stat.S_IMODE(mode) | stat.S_IRWXU)
+            folders.extend(current.iterdir())
+        except OSError:
+            continue
+
+
+def _chmod_owner_writable(target: pathlib.Path) -> bool:
+    try:
+        mode = target.lstat().st_mode
+    except OSError:
+        return False
+    if stat.S_ISLNK(mode):
+        return False
+    needed = stat.S_IRWXU if stat.S_ISDIR(mode) else (stat.S_IRUSR | stat.S_IWUSR)
+    if mode & needed == needed:
+        return False
+    try:
+        os.chmod(target, stat.S_IMODE(mode) | needed)
+    except OSError:
+        return False
+    return True
+
+
+def _remove_snapshot(folder: pathlib.Path) -> None:
+    """Remove the temporary snapshot `folder`, relaxing read-only permissions
+    only inside `folder` and never through symlinks."""
+    _restore_owner_access(folder)
+    root = resolved(folder, "repository snapshot")
+
+    def handle_error(func: Callable[[str], object], path: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError):
+            raise exc
+        target = pathlib.Path(path)
+        try:
+            rel = target.relative_to(folder)
+        except ValueError:
+            try:
+                rel = target.relative_to(root)
+            except ValueError:
+                raise exc from None
+        changed = False
+        if rel.parts:
+            changed |= _chmod_owner_writable(target.parent)
+        changed |= _chmod_owner_writable(target)
+        if not changed or func not in (os.unlink, os.remove, os.rmdir):
+            raise exc
+        func(path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(folder, onexc=handle_error)
+    else:
+        def handle_legacy(
+            func: Callable[[str], object],
+            path: str,
+            exc_info: tuple[object, BaseException, object],
+        ) -> None:
+            handle_error(func, path, exc_info[1])
+
+        shutil.rmtree(folder, onerror=handle_legacy)
+
+
 @contextlib.contextmanager
 def repository_copy(
     repo_root: pathlib.Path, label: str, placed: Mapping[str, pathlib.Path], linked: Sequence[str] = (),
@@ -291,8 +366,8 @@ def repository_copy(
         yield folder
     finally:
         try:
-            shutil.rmtree(folder)
-        except OSError as error:
+            _remove_snapshot(folder)
+        except (OSError, PgsoError) as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
             emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")

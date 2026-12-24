@@ -7,27 +7,34 @@
 //! report can say which subagent did what. Every agent's worker thread
 //! records here, so one mutex guards the ring.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
-pub const ring_capacity: usize = 128;
-pub const max_session_id_len: usize = 64;
+pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 128;
+const max_session_id_len: usize = 64;
+const max_name_len: usize = 64;
 pub const max_model_len: usize = 96;
-pub const max_label_len: usize = 16;
+const max_label_len: usize = 16;
 /// Bytes kept of a turn's prompt: enough to say what the subagent was asked.
-pub const max_prompt_len: usize = 240;
+const max_prompt_len: usize = 240;
 
 /// The outcome label of a turn that has not ended.
-pub const running_label = "running";
+const running_label = "running";
 
 pub const Turn = struct {
     subagent_id: u64 = 0,
+    /// The chat at the top of the subagent's tree (`diagnostics.openChat`).
+    chat: u64 = 0,
     started_at_ms: i64 = 0,
     /// Zero while the turn runs.
     ended_at_ms: i64 = 0,
     session_id_buf: [max_session_id_len]u8 = @splat(0),
     session_id_len: u8 = 0,
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     effort_buf: [max_label_len]u8 = @splat(0),
@@ -41,6 +48,11 @@ pub const Turn = struct {
     /// The subagent's session ID: the name of its folder in the session store.
     pub fn sessionId(self: *const Turn) []const u8 {
         return self.session_id_buf[0..self.session_id_len];
+    }
+
+    /// The subagent's name, or empty for a one-off or unnamed subagent.
+    pub fn name(self: *const Turn) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 
     pub fn model(self: *const Turn) []const u8 {
@@ -66,7 +78,9 @@ pub const Turn = struct {
 
 pub const Start = struct {
     subagent_id: u64,
+    chat: u64 = 0,
     session_id: []const u8,
+    name: []const u8 = "",
     model: []const u8,
     effort: []const u8,
     prompt: []const u8,
@@ -80,6 +94,13 @@ var ring: [ring_capacity]Turn = std.mem.zeroes([ring_capacity]Turn);
 var head: usize = 0;
 var stored: usize = 0;
 var total: u64 = 0;
+const ChatTurns = struct { turns: u64 = 0 };
+
+fn addTurn(counted: *ChatTurns, _: void) void {
+    counted.turns += 1;
+}
+/// The turns each open chat's subagents started, so a chat's trace counts only its own.
+var chat_turns: chat_totals.ChatTotals(ChatTurns) = .{};
 
 fn copyInto(buf: []u8, len: *u8, value: []const u8) void {
     const kept = text_utils.utf8PrefixByBytes(value, buf.len);
@@ -107,11 +128,14 @@ pub fn recordStart(start: Start) void {
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
     total += 1;
+    chat_turns.add(start.chat, addTurn, {});
     slot.subagent_id = start.subagent_id;
+    slot.chat = start.chat;
     slot.started_at_ms = start.started_at_ms;
     slot.ended_at_ms = 0;
     slot.outcome_len = 0;
     copyInto(&slot.session_id_buf, &slot.session_id_len, start.session_id);
+    copyInto(&slot.name_buf, &slot.name_len, start.name);
     copyInto(&slot.model_buf, &slot.model_len, start.model);
     copyInto(&slot.effort_buf, &slot.effort_len, start.effort);
     copyInto(&slot.prompt_buf, &slot.prompt_len, keptPrompt(start.prompt));
@@ -158,6 +182,32 @@ pub fn totalTurns() u64 {
     return total;
 }
 
+/// Starts counting the subagent turns of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_turns.open(chat);
+}
+
+/// Stops counting the subagent turns of `chat`.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_turns.close(chat);
+}
+
+/// Subagent turns `chat` started since it opened, kept or not, or null when
+/// it keeps no count (`chat_totals.capacity`).
+pub fn chatTotalTurns(chat: u64) ?u64 {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    const counted = chat_turns.get(chat) orelse return null;
+    return counted.turns;
+}
+
 pub fn reset() void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -165,6 +215,7 @@ pub fn reset() void {
     head = 0;
     stored = 0;
     total = 0;
+    chat_turns.clear();
 }
 
 const testing = std.testing;
@@ -193,9 +244,12 @@ test "a subagent turn keeps its session, model, prompt, and outcome" {
     reset();
     defer reset();
 
-    recordStart(startForTest(4, "child-cards"));
+    var start = startForTest(4, "child-cards");
+    start.name = "cards";
+    recordStart(start);
     var turns = try snapshotForTest();
     try testing.expectEqual(@as(usize, 1), turns.len);
+    try testing.expectEqualStrings("cards", turns[0].name());
     try testing.expectEqualStrings("running", turns[0].outcome());
     freeForTest(turns);
 
@@ -380,19 +434,21 @@ test "turns recorded from many threads stay bounded and each end lands on its st
             }
         }
     };
+    // The reader's buffer has one slot past the ring, so a ring that held
+    // more than its capacity shows it.
     const Reader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), out: []Turn) void {
             while (!done.load(.acquire)) {
                 const n = snapshot(out);
                 if (n > ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                for (out[0..n]) |*turn| {
+                for (out[0..@min(n, ring_capacity)]) |*turn| {
                     if (!turnIsWhole(turn)) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
-    const out = try testing.allocator.alloc(Turn, ring_capacity);
+    const out = try testing.allocator.alloc(Turn, ring_capacity + 1);
     defer testing.allocator.free(out);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);

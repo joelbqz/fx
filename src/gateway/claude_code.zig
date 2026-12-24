@@ -133,7 +133,7 @@ fn oneShotStep(alloc: Allocator, request: stream_provider.ModelRequest) !stream_
     var system: std.Io.Writer.Allocating = .init(arena);
     try joinInstructions(&system.writer, request.instructions);
     try request.admission.admit();
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     const reply = try session_runtime.oneShot(alloc, .{
         .model = request.model,
         .system_prompt = system.written(),

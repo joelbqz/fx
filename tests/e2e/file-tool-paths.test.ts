@@ -8,14 +8,16 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { gifFrameCount, pngPixelSize, solidGif, solidPng } from "./fixtures/image-encoding";
+import { gifFrameCount, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
 const MODEL = "openai/gpt-5";
@@ -330,7 +332,7 @@ async function runFirstCallToolScenario(args: {
     expect(gateway.requests[0].body).not.toContain(args.id);
     expect(gateway.requests[0].body).not.toContain("target outside workspace");
     expect(gateway.remainingResponseCount()).toBe(0);
-    expect(json.tool_calls).toEqual([{ name: args.name, status: "success" }]);
+    expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: args.name, status: "success" }]);
     const progressLines = result.stderr.split("\n").filter((line) =>
       line.length > 0 && !line.startsWith("[notice]")
     );
@@ -342,10 +344,11 @@ async function runFirstCallToolScenario(args: {
 }
 
 /// Runs one `fx ask` turn whose model calls each tool in `calls` in order,
-/// one per step, and returns each tool result's text.
+/// one per step, and returns each tool result's text. Each call must end
+/// with its `status`, success unless it says otherwise.
 async function runToolSequence(
   root: ReturnType<typeof createIsolatedRoot>,
-  calls: Array<{ name: string; input: object }>,
+  calls: Array<{ name: string; input: object; status?: "success" | "error" }>,
 ): Promise<string[]> {
   const outputs: string[] = [];
   const responses: GatewayResponse[] = calls.map((call, index) => (body: string) => {
@@ -365,7 +368,7 @@ async function runToolSequence(
     const json = parseFxJson(result);
     expect(gateway.requests).toHaveLength(calls.length + 1);
     expect(gateway.remainingResponseCount()).toBe(0);
-    expect(json.tool_calls).toEqual(calls.map((call) => ({ name: call.name, status: "success" })));
+    expect(withoutCallDetails(json.tool_calls)).toEqual(calls.map((call) => ({ name: call.name, status: call.status ?? "success" })));
     return outputs;
   } finally {
     gateway.stop();
@@ -409,7 +412,7 @@ async function runTerminalToolScenario(args: {
     for (const expected of args.expectedResultRequest) {
       expect(gateway.requests[1].body).toContain(expected);
     }
-    expect(json.tool_calls).toEqual([{ name: args.name, status: "error" }]);
+    expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: args.name, status: "error" }]);
   } finally {
     gateway.stop();
   }
@@ -463,7 +466,7 @@ describe("filesystem path handling", () => {
             },
           );
           const json = parseFxJson(result);
-          expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+          expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
           expect(gateway.requests).toHaveLength(2);
           const request = JSON.parse(gateway.requests[1].body) as {
             prompt: Array<{ content?: unknown }>;
@@ -547,7 +550,7 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("gif inspected");
-        expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
         expect(gateway.requests).toHaveLength(2);
       } finally {
         gateway.stop();
@@ -714,7 +717,7 @@ describe("filesystem path handling", () => {
         );
         expect(result.code, result.stderr).toBe(0);
         const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
         ]);
@@ -831,7 +834,7 @@ describe("filesystem path handling", () => {
           },
         );
         const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
@@ -885,7 +888,7 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
         expect(json.tool_calls).toHaveLength(21);
-        expect(json.tool_calls).toEqual(
+        expect(withoutCallDetails(json.tool_calls)).toEqual(
           Array.from({ length: 21 }, () => ({ name: "read_file", status: "success" })),
         );
         expect(gateway.requests).toHaveLength(2);
@@ -1454,7 +1457,7 @@ describe("filesystem path handling", () => {
               expect(reviewBody).toContain("deletions: 1");
               expect(reviewBody).toContain("CLASSIFIED_CONTENT");
             }
-            expect(classifiedJson.tool_calls).toEqual([
+            expect(withoutCallDetails(classifiedJson.tool_calls)).toEqual([
               { name: "write_file", status: "success" },
             ]);
             expect(classified.stderr.match(/^Writing /gm)).toHaveLength(1);
@@ -1550,7 +1553,7 @@ describe("filesystem path handling", () => {
           Buffer.byteLength(gateway.classifierRequests[0]!.body),
         ).toBeGreaterThan(16 * 1024);
         expect(gateway.remainingResponseCount()).toBe(0);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
         ]);
         expect(json.output).toContain("large reviewed write blocked");
@@ -1616,11 +1619,11 @@ describe("filesystem path handling", () => {
           "external_file_mutation",
         );
         expect(result.stdout).toContain("write safely skipped");
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
         ]);
         expect(result.stdout).not.toContain("NonInteractivePermissionRequired");
-        expect(result.stderr).not.toContain("permission required");
+        expect(result.stderr).not.toContain("fx ask can't ask you");
         expect(readFileSync(target, "utf8")).toBe("before");
       } finally {
         gateway.stop();
@@ -1683,7 +1686,7 @@ describe("filesystem path handling", () => {
           expect(gateway.requests[2]!.body).not.toContain(
             "unexpected typed file callback",
           );
-          expect(json.tool_calls).toEqual(
+          expect(withoutCallDetails(json.tool_calls)).toEqual(
             expect.arrayContaining([
               { name: "write_file", status: "success" },
               { name: "edit_file", status: "success" },
@@ -1760,7 +1763,7 @@ describe("filesystem path handling", () => {
           const json = parseFxJson(result);
 
           expect(gateway.requests).toHaveLength(3);
-          expect(json.tool_calls).toEqual([
+          expect(withoutCallDetails(json.tool_calls)).toEqual([
             { name: "edit_file", status: "error" },
             { name: "edit_file", status: "error" },
           ]);
@@ -1841,7 +1844,7 @@ describe("filesystem path handling", () => {
             name: "grep_files",
             input: scenario.input,
             expectedResultRequest: [],
-            expectedResultOutput: ["big.txt:3001", "LARGE_FILE_NEEDLE"],
+            expectedResultOutput: ["src/big.txt\n  3001: LARGE_FILE_NEEDLE"],
           });
         }
       } finally {
@@ -1899,6 +1902,181 @@ describe("filesystem path handling", () => {
         expect(inRepository).toEqual([
           "[grep] 4 files with matches for MAX_RETRIES\n - build/config.py\n - coverage/c.py\n - dist/old.py\n - src/app.py\n",
           "[glob] 4 matches for **/*.py\n - build/config.py\n - coverage/c.py\n - dist/old.py\n - src/app.py\n",
+        ]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file and grep_files never answer a misspelled or unknown count with the default page",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const rows = Array.from({ length: 300 }, (_, index) => `row-${String(index + 1).padStart(3, "0")}`);
+        writeFileSync(join(root.workspace, "rows.txt"), `${rows.join("\n")}\n`);
+        const read = { path: "rows.txt" };
+        const grep = { pattern: "row-", path: "rows.txt" };
+        const outputs = await runToolSequence(root, [
+          { name: "read_file", input: { ...read, limit: 1 } },
+          { name: "read_file", input: { ...read, line_cout: 1 }, status: "error" },
+          { name: "read_file", input: { ...read, line_count: 2, limit: 1 }, status: "error" },
+          { name: "read_file", input: { ...read, offset: 5 }, status: "error" },
+          { name: "read_file", input: { ...read, start_line: "3", line_count: "2" } },
+          { name: "read_file", input: { ...read, start_line: 0, line_count: 0 } },
+          { name: "grep_files", input: { ...grep, limit: 1 } },
+          { name: "grep_files", input: { ...grep, head_limt: 1 }, status: "error" },
+          { name: "grep_files", input: { ...grep, head_limit: 2, limit: 1 }, status: "error" },
+          { name: "grep_files", input: { ...grep, head_limit: "2", offset: "2" } },
+          { name: "grep_files", input: { ...grep, head_limit: 0 }, status: "error" },
+        ]);
+        const [
+          readAlias,
+          readTypo,
+          readConflict,
+          readOffset,
+          readQuoted,
+          readZero,
+          grepAlias,
+          grepTypo,
+          grepConflict,
+          grepQuoted,
+          grepZero,
+        ] = outputs;
+
+        // `limit` is the one count alias, read as line_count or head_limit.
+        expect(readAlias).toContain("row-001");
+        expect(readAlias).not.toContain("row-002");
+        expect(grepAlias).toContain("row-001");
+        expect(grepAlias).not.toContain("row-002");
+
+        // A typo, an alias beside its field, and an offset of unknown base
+        // are refused before anything is read, naming the field to send.
+        for (const [output, field, correct] of [
+          [readTypo, "line_cout", "line_count"],
+          [readConflict, "limit", "line_count"],
+          [readOffset, "offset", "start_line"],
+          [grepTypo, "head_limt", "head_limit"],
+          [grepConflict, "limit", "head_limit"],
+        ] as const) {
+          expect(output).toContain(`"${field}"`);
+          expect(output).toContain(correct);
+          expect(output).not.toContain("row-");
+        }
+
+        // Quoted integers, valid paging, and read's zero-as-absent stay.
+        expect(readQuoted).toContain("row-003");
+        expect(readQuoted).toContain("row-004");
+        expect(readQuoted).not.toContain("row-002");
+        expect(readQuoted).not.toContain("row-005");
+        expect(readZero).toContain("row-001");
+        expect(readZero).toContain("row-300");
+        expect(grepQuoted).toContain("row-003");
+        expect(grepQuoted).toContain("row-004");
+        expect(grepQuoted).not.toContain("row-002");
+        expect(grepQuoted).not.toContain("row-005");
+        // grep's head_limit has no zero-as-absent.
+        expect(grepZero).toContain("head_limit");
+        expect(grepZero).not.toContain("row-");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files, edit_file, and write_file refuse a field they do not take before they act",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "old old\n");
+        for (const name of ["a.py", "b.py", "c.py"]) writeFileSync(join(root.workspace, name), "\n");
+        const outputs = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
+          { name: "glob_files", input: { pattern: "*.py", mode: null } },
+        ]);
+        expect(outputs.slice(0, 3)).toEqual([
+          'glob_files has no field "head_limit"; its fields are pattern, path, mode',
+          'edit_file has no field "replace_all"; its fields are path, old_string, edit_range, new_string',
+          'write_file has no field "mode"; its fields are path, content',
+        ]);
+        // Nothing ran: the file keeps both words and no file was made.
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
+        expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
+        // A null asks for nothing, so the search still runs.
+        expect(outputs[3]).toContain("a.py");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "edit_file names every wrong field in one refusal, so one corrected call can pass",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+        const outputs = await runToolSequence(root, [
+          { name: "edit_file", input: { path: "notes.txt", old_text: "alpha", new_text: "beta" }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
+        ]);
+        expect(outputs[0]).toBe(
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, edit_range, new_string',
+        );
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read, search, and web tools name every wrong field in one refusal, so one corrected call can pass",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+        const outputs = await runToolSequence(root, [
+          { name: "read_file", input: { file: "notes.txt" }, status: "error" },
+          { name: "glob_files", input: { glob: "*.txt" }, status: "error" },
+          { name: "grep_files", input: { query: "alpha", glob: "*.txt" }, status: "error" },
+          { name: "web_fetch", input: { link: "https://example.com", format: "md" }, status: "error" },
+          { name: "web_search", input: { q: "zig", site: "ziglang.org" }, status: "error" },
+          { name: "read_file", input: { path: "notes.txt" } },
+        ]);
+        expect(outputs.slice(0, 5)).toEqual([
+          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
+          'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
+          'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
+          'web_fetch fields "link", "format" are not allowed; field "url" is required',
+          'web_search fields "q", "site" are not supported; field "query" is required',
+        ]);
+        expect(outputs[5]).toContain("alpha");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "[dev-experiment:monitor] monitor tool names every wrong field in one refusal",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const outputs = await runToolSequence(root, [
+          { name: "monitor", input: { mode: "list" }, status: "error" },
+        ]);
+        expect(outputs).toEqual([
+          'monitor has no field "mode"; requires string field "action"; its fields are action, command, every, prompt, until, label, id',
         ]);
       } finally {
         rmSync(root.root, { recursive: true, force: true });
@@ -1990,7 +2168,7 @@ describe("filesystem path handling", () => {
           expect(editGateway.requests).toHaveLength(3);
           expect(editGateway.classifierRequests).toHaveLength(0);
           expect(editGateway.remainingResponseCount()).toBe(0);
-          expect(json.tool_calls).toEqual([
+          expect(withoutCallDetails(json.tool_calls)).toEqual([
             { name: "read_file", status: "success" },
             { name: "edit_file", status: "success" },
           ]);
@@ -2131,7 +2309,7 @@ describe("filesystem path handling", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.classifierRequests).toHaveLength(1);
         expect(gateway.remainingResponseCount()).toBe(0);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           expect.objectContaining({ name: "shell", status: "success" }),
         ]);
       } finally {
@@ -2192,6 +2370,673 @@ describe("filesystem path handling", () => {
         ]);
       } finally {
         gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file suggests permitted siblings",
+    async () => {
+      const root = createIsolatedRoot();
+      mkdirSync(join(root.workspace, "src", "sub"), { recursive: true });
+      mkdirSync(join(root.workspace, "src", "esc"), { recursive: true });
+      mkdirSync(join(root.workspace, "restricted"), { recursive: true });
+      mkdirSync(join(root.workspace, "nolist"), { recursive: true });
+
+      writeFileSync(join(root.workspace, ".gitignore"), "ignored_store.rs\n");
+      writeFileSync(join(root.workspace, "src", "branch_store.rs"), "BRANCH_STORE_SENTINEL_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "memory_store.rs"), "MEMORY_STORE_SENTINEL_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "denied_store.rs"), "DENIED_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "ask_store.rs"), "ASK_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "ignored_store.rs"), "IGNORED_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", ".hidden_store.rs"), "HIDDEN_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "unrelated.rs"), "UNRELATED_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "ok.rs"), "OK_BATCH_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "sub", "deep_store.rs"), "DEEP_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "esc", "branch\"store<1>.rs"), "ESC_QUOTE_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "esc", "branch\x1bstore.rs"), "ESC_ANSI_CONTENT\n");
+      writeFileSync(join(root.workspace, "restricted", "secret_store.rs"), "RESTRICTED_SENTINEL\n");
+      writeFileSync(join(root.workspace, "nolist", "branch_store.rs"), "NOLIST_SENTINEL\n");
+      writeFileSync(join(root.external, "branch_store.rs"), "EXTERNAL_SENTINEL\n");
+      symlinkSync(
+        join(root.workspace, "src", "branch_store.rs"),
+        join(root.workspace, "src", "link_store.rs"),
+      );
+      symlinkSync(
+        join(root.workspace, "src"),
+        join(root.workspace, "link_parent"),
+      );
+
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          permission: {
+            read: {
+              "src/denied_store.rs": "deny",
+              "src/ask_store.rs": "ask",
+              "restricted/**": "deny",
+            },
+            glob: {
+              nolist: "deny",
+            },
+          },
+        }),
+      );
+
+      const externalMissing = join(root.external, "store.rs");
+      const gateway = startFakeGateway([
+        // Step 1: single read_file ENOENT beside permitted and disallowed siblings.
+        toolCall("single_miss", "read_file", { path: "src/store.rs" }),
+        // Step 2: parallel batch of read_file calls (hit, typo miss, denials, outside, symlink, escapes).
+        (body) => {
+          const singleOutput = toolResultOutput(body, "single_miss");
+          expect(singleOutput.startsWith("Path not found: src/store.rs")).toBe(true);
+          expect(singleOutput).toContain("src/branch_store.rs");
+          expect(singleOutput).toContain("src/memory_store.rs");
+          expect(singleOutput).not.toContain("BRANCH_STORE_SENTINEL_CONTENT");
+          expect(singleOutput).not.toContain("MEMORY_STORE_SENTINEL_CONTENT");
+          expect(singleOutput).not.toContain("denied_store.rs");
+          expect(singleOutput).not.toContain("ask_store.rs");
+          expect(singleOutput).not.toContain("ignored_store.rs");
+          expect(singleOutput).not.toContain(".hidden_store.rs");
+          expect(singleOutput).not.toContain("link_store.rs");
+          expect(singleOutput).not.toContain("deep_store.rs");
+          expect(singleOutput).not.toContain("unrelated.rs");
+          return sse([
+            { type: "tool-call", toolCallId: "batch_ok", toolName: "read_file", input: { path: "src/ok.rs" } },
+            { type: "tool-call", toolCallId: "batch_typo", toolName: "read_file", input: { path: "src/brach_store.rs" } },
+            { type: "tool-call", toolCallId: "batch_denied_parent", toolName: "read_file", input: { path: "restricted/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_nolist_parent", toolName: "read_file", input: { path: "nolist/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_outside_rel", toolName: "read_file", input: { path: "../external/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_outside_abs", toolName: "read_file", input: { path: externalMissing } },
+            { type: "tool-call", toolCallId: "batch_symlink_parent", toolName: "read_file", input: { path: "link_parent/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_escaped", toolName: "read_file", input: { path: "src/esc/store.rs" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        },
+        // Step 3: other file tools remain unchanged on missing paths.
+        (body) => {
+          expect(toolResultOutput(body, "batch_ok")).toContain("OK_BATCH_CONTENT");
+
+          const typoOut = toolResultOutput(body, "batch_typo");
+          expect(typoOut.startsWith("Path not found: src/brach_store.rs")).toBe(true);
+          expect(typoOut).toContain("src/branch_store.rs");
+          expect(typoOut).not.toContain("denied_store.rs");
+          expect(typoOut).not.toContain("ask_store.rs");
+          expect(typoOut).not.toContain("ignored_store.rs");
+          expect(typoOut).not.toContain(".hidden_store.rs");
+          expect(typoOut).not.toContain("link_store.rs");
+
+          expect(toolResultOutput(body, "batch_denied_parent")).toBe("Path not found: restricted/store.rs");
+          expect(toolResultOutput(body, "batch_nolist_parent")).toBe("Path not found: nolist/store.rs");
+          expect(toolResultOutput(body, "batch_outside_rel")).toBe("Path not found: ../external/store.rs");
+          expect(toolResultOutput(body, "batch_outside_abs")).toBe(`Path not found: ${externalMissing}`);
+          expect(toolResultOutput(body, "batch_symlink_parent")).toBe("Path not found: link_parent/store.rs");
+
+          const escapedOut = toolResultOutput(body, "batch_escaped");
+          expect(escapedOut.startsWith("Path not found: src/esc/store.rs")).toBe(true);
+          expect(escapedOut).toContain("src/esc/branch&quot;store&lt;1&gt;.rs");
+          expect(escapedOut).toContain("src/esc/branch&#x1b;store.rs");
+          expect(escapedOut).not.toContain("\x1b");
+
+          return sse([
+            { type: "tool-call", toolCallId: "other_grep", toolName: "grep_files", input: { pattern: "x", path: "src/store.rs" } },
+            { type: "tool-call", toolCallId: "other_glob", toolName: "glob_files", input: { pattern: "*.rs", path: "src/store.rs" } },
+            { type: "tool-call", toolCallId: "other_edit", toolName: "edit_file", input: { path: "src/store.rs", old_string: "a", new_string: "b" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        },
+        (body) => {
+          expect(toolResultOutput(body, "other_grep")).toBe("Path not found: src/store.rs");
+          expect(toolResultOutput(body, "other_glob")).toBe("Path not found: src/store.rs");
+          const editOut = toolResultOutput(body, "other_edit");
+          expect(editOut).not.toContain("branch_store.rs");
+          expect(editOut).not.toContain("Similar files");
+          return finalText("sibling suggestions verified");
+        },
+      ]);
+
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Check read_file sibling suggestions."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        expect(gateway.requests).toHaveLength(4);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(result.stderr).not.toContain("\x1b");
+        expect(json.output).toContain("sibling suggestions verified");
+        expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "success" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "grep_files", status: "error" },
+          { name: "glob_files", status: "error" },
+          { name: "edit_file", status: "error" },
+        ]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file preserves valid UTF-8 across 2000-byte and 10 MiB clips, prints a truthful clipped footer when all lines are shown, and omits line-number padding",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const lineClipCases = [
+          { name: "e_acute.txt", asciiLen: 1999, char: "é" },
+          { name: "cjk_1998.txt", asciiLen: 1998, char: "界" },
+          { name: "cjk_1999.txt", asciiLen: 1999, char: "界" },
+          { name: "smp_1997.txt", asciiLen: 1997, char: "𐐀" },
+          { name: "smp_1999.txt", asciiLen: 1999, char: "𐐀" },
+        ] as const;
+        for (const item of lineClipCases) {
+          writeFileSync(
+            join(root.workspace, item.name),
+            Buffer.concat([
+              Buffer.alloc(item.asciiLen, 0x61),
+              Buffer.from(item.char, "utf8"),
+              Buffer.from("\n"),
+            ]),
+          );
+        }
+
+        const TEN_MIB = 10 * 1024 * 1024;
+        const unitLine = Buffer.concat([Buffer.alloc(1023, 0x61), Buffer.from("\n")]);
+        const prefixLines = Buffer.alloc(TEN_MIB - unitLine.length);
+        for (let offset = 0; offset < prefixLines.length; offset += unitLine.length) {
+          unitLine.copy(prefixLines, offset);
+        }
+        writeFileSync(
+          join(root.workspace, "over10mib_e.txt"),
+          Buffer.concat([prefixLines, Buffer.alloc(1023, 0x62), Buffer.from("é\ntail\n", "utf8")]),
+        );
+        writeFileSync(
+          join(root.workspace, "over10mib_smp.txt"),
+          Buffer.concat([prefixLines, Buffer.alloc(1021, 0x62), Buffer.from("𐐀\ntail\n", "utf8")]),
+        );
+
+        writeFileSync(join(root.workspace, "clip2.txt"), `${"a".repeat(2500)}\nend\n`);
+        writeFileSync(
+          join(root.workspace, "clip12.txt"),
+          `${["a".repeat(2500), ...Array.from({ length: 11 }, (_, i) => `L${i + 2}`)].join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "pad100.txt"),
+          `${Array.from({ length: 100 }, (_, i) => `L${i + 1}`).join("\n")}\n`,
+        );
+
+        const outputs = await runToolSequence(root, [
+          ...lineClipCases.map((item) => ({ name: "read_file", input: { path: item.name } })),
+          { name: "read_file", input: { path: "over10mib_e.txt", start_line: 1, line_count: 2 } },
+          { name: "read_file", input: { path: "over10mib_e.txt", start_line: 10240, line_count: 2 } },
+          { name: "read_file", input: { path: "over10mib_smp.txt", start_line: 10240, line_count: 2 } },
+          { name: "read_file", input: { path: "clip2.txt" } },
+          { name: "read_file", input: { path: "clip12.txt" } },
+          { name: "read_file", input: { path: "pad100.txt" } },
+        ]);
+
+        const contentBody = (out: string): string | null => {
+          const match = out.match(/<content>\n([\s\S]*?)\n<\/content>$/);
+          return match ? match[1]! : null;
+        };
+        const summarize = (out: string) =>
+          out.length > 220 ? `${out.slice(0, 90)} ... ${out.slice(-110)}` : out;
+        const isCleanUtf8 = (out: string) =>
+          !/binary or non-utf8/i.test(out) &&
+          !out.includes("\uFFFD") &&
+          !/\\x[0-9a-f]{2}/i.test(out) &&
+          Buffer.from(out, "utf8").toString("utf8") === out;
+
+        const failures: string[] = [];
+
+        lineClipCases.forEach((item, index) => {
+          const out = outputs[index]!;
+          const body = contentBody(out);
+          const firstLine = body?.split("\n")[0] ?? "";
+          const footer = body?.split("\n").slice(1).join("\n") ?? "";
+          const expectedPrefix = `1\t${"a".repeat(item.asciiLen)}`;
+          const suffix = firstLine.startsWith(expectedPrefix)
+            ? firstLine.slice(expectedPrefix.length)
+            : "";
+          const ok =
+            isCleanUtf8(out) &&
+            out.includes(`<path>${item.name}</path>`) &&
+            !out.includes(item.char) &&
+            firstLine.startsWith(expectedPrefix) &&
+            !firstLine.startsWith(`${expectedPrefix}a`) &&
+            /clipped|truncated|\.\.\.|…/i.test(suffix) &&
+            !/use\s+start_line\/line_count/i.test(out) &&
+            /clipped/i.test(footer) &&
+            /2,?000\s*bytes/i.test(footer);
+          if (!ok) {
+            failures.push(`${item.name}: ${JSON.stringify(summarize(out))}`);
+          }
+        });
+
+        const over10Head = outputs[5]!;
+        if (
+          !isCleanUtf8(over10Head) ||
+          !over10Head.includes("<path>over10mib_e.txt</path>") ||
+          !over10Head.includes(`<content>\n1\t${"a".repeat(1023)}\n`)
+        ) {
+          failures.push(`over10mib_e(head): ${JSON.stringify(summarize(over10Head))}`);
+        }
+
+        const over10TailE = outputs[6]!;
+        if (
+          !isCleanUtf8(over10TailE) ||
+          over10TailE.includes("é") ||
+          !over10TailE.includes(`<content>\n10240\t${"b".repeat(1023)}\n`)
+        ) {
+          failures.push(`over10mib_e(tail): ${JSON.stringify(summarize(over10TailE))}`);
+        }
+
+        const over10TailSmp = outputs[7]!;
+        if (
+          !isCleanUtf8(over10TailSmp) ||
+          over10TailSmp.includes("𐐀") ||
+          !over10TailSmp.includes(`<content>\n10240\t${"b".repeat(1021)}\n`)
+        ) {
+          failures.push(`over10mib_smp(tail): ${JSON.stringify(summarize(over10TailSmp))}`);
+        }
+
+        const clip2 = outputs[8]!;
+        const clip2Body = contentBody(clip2) ?? "";
+        const clip2Footer = clip2Body.split("\n").slice(2).join("\n");
+        if (
+          !isCleanUtf8(clip2) ||
+          !clip2Body.startsWith(`1\t${"a".repeat(2000)}`) ||
+          clip2Body.startsWith(`1\t${"a".repeat(2001)}`) ||
+          !clip2Body.includes("\n2\tend\n") ||
+          /use\s+start_line\/line_count/i.test(clip2) ||
+          !/clipped/i.test(clip2Footer) ||
+          !/2,?000\s*bytes/i.test(clip2Footer)
+        ) {
+          failures.push(`clip2.txt: ${JSON.stringify(summarize(clip2))}`);
+        }
+
+        const clip12 = outputs[9]!;
+        const clip12Body = contentBody(clip12) ?? "";
+        const clip12Footer = clip12Body.split("\n").slice(12).join("\n");
+        if (
+          !isCleanUtf8(clip12) ||
+          /^\d+ +\t/m.test(clip12Body) ||
+          !clip12Body.startsWith(`1\t${"a".repeat(2000)}`) ||
+          clip12Body.startsWith(`1\t${"a".repeat(2001)}`) ||
+          !clip12Body.includes("\n2\tL2\n") ||
+          !clip12Body.includes("\n9\tL9\n") ||
+          !clip12Body.includes("\n10\tL10\n") ||
+          !clip12Body.includes("\n12\tL12\n") ||
+          /use\s+start_line\/line_count/i.test(clip12) ||
+          !/clipped/i.test(clip12Footer) ||
+          !/2,?000\s*bytes/i.test(clip12Footer)
+        ) {
+          failures.push(`clip12.txt: ${JSON.stringify(summarize(clip12))}`);
+        }
+
+        const pad100 = outputs[10]!;
+        const pad100Body = contentBody(pad100) ?? "";
+        const pad100Lines = pad100Body.split("\n");
+        if (
+          pad100Lines.length !== 100 ||
+          pad100Lines.some((line, i) => line !== `${i + 1}\tL${i + 1}`)
+        ) {
+          failures.push(`pad100.txt: ${JSON.stringify(summarize(pad100))}`);
+        }
+
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file still rejects genuine binary or invalid UTF-8 files, keeps start_line and line_count guidance when lines remain, and keeps a multibyte char fitting at byte 2000",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "nul.bin"), Buffer.from([0x61, 0x62, 0x00, 0x63, 0x0a]));
+        writeFileSync(join(root.workspace, "badutf8.txt"), Buffer.from([0x61, 0xff, 0xfe, 0x62, 0x0a]));
+        writeFileSync(join(root.workspace, "small_bad_tail.txt"), Buffer.from([0x61, 0x62, 0xc3]));
+        writeFileSync(
+          join(root.workspace, "bad_at_1999.txt"),
+          Buffer.concat([Buffer.alloc(1999, 0x61), Buffer.from([0xc3, 0x28, 0x0a])]),
+        );
+        writeFileSync(
+          join(root.workspace, "pad12.txt"),
+          `${Array.from({ length: 12 }, (_, i) => `L${i + 1}`).join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "clip12.txt"),
+          `${["a".repeat(2500), ...Array.from({ length: 11 }, (_, i) => `L${i + 2}`)].join("\n")}\n`,
+        );
+        writeFileSync(
+          join(root.workspace, "e_fits.txt"),
+          Buffer.concat([Buffer.alloc(1998, 0x61), Buffer.from("é\n", "utf8")]),
+        );
+        writeFileSync(
+          join(root.workspace, "e_fits_z.txt"),
+          Buffer.concat([Buffer.alloc(1998, 0x61), Buffer.from("éz\n", "utf8")]),
+        );
+        writeFileSync(join(root.workspace, "short2.txt"), "foo\nbar\n");
+
+        const [
+          nulOut,
+          badUtf8Out,
+          smallBadTailOut,
+          badAt1999Out,
+          pagedHead,
+          pagedMid,
+          clippedPaged,
+          eFits,
+          eFitsZ,
+          short2,
+        ] = await runToolSequence(root, [
+          { name: "read_file", input: { path: "nul.bin" } },
+          { name: "read_file", input: { path: "badutf8.txt" } },
+          { name: "read_file", input: { path: "small_bad_tail.txt" } },
+          { name: "read_file", input: { path: "bad_at_1999.txt" } },
+          { name: "read_file", input: { path: "pad12.txt", line_count: 5 } },
+          { name: "read_file", input: { path: "pad12.txt", start_line: 3, line_count: 4 } },
+          { name: "read_file", input: { path: "clip12.txt", line_count: 5 } },
+          { name: "read_file", input: { path: "e_fits.txt" } },
+          { name: "read_file", input: { path: "e_fits_z.txt" } },
+          { name: "read_file", input: { path: "short2.txt" } },
+        ]);
+
+        for (const rejected of [nulOut!, badUtf8Out!, smallBadTailOut!, badAt1999Out!]) {
+          expect(rejected).toMatch(/binary or non-utf8/i);
+          expect(rejected).not.toContain("1\t");
+        }
+
+        expect(pagedHead).toContain("1\tL1\n");
+        expect(pagedHead).toContain("5\tL5\n");
+        expect(pagedHead).not.toContain("L6");
+        expect(pagedHead).toContain("start_line/line_count");
+
+        expect(pagedMid).toContain("3\tL3\n");
+        expect(pagedMid).toContain("6\tL6\n");
+        expect(pagedMid).not.toContain("L2");
+        expect(pagedMid).not.toContain("L7");
+        expect(pagedMid).toContain("start_line/line_count");
+
+        expect(clippedPaged).toContain(`1\t${"a".repeat(2000)}`);
+        expect(clippedPaged).toContain("5\tL5\n");
+        expect(clippedPaged).not.toContain("L6");
+        expect(clippedPaged).toContain("start_line/line_count");
+
+        expect(eFits).not.toMatch(/binary or non-utf8/i);
+        expect(eFits).toContain(`<content>\n1\t${"a".repeat(1998)}é\n</content>`);
+
+        expect(eFitsZ).not.toMatch(/binary or non-utf8/i);
+        expect(eFitsZ).toContain(`<content>\n1\t${"a".repeat(1998)}é`);
+        expect(eFitsZ).not.toContain(`${"a".repeat(1998)}éz`);
+
+        expect(short2).toBe("<path>short2.txt</path>\n<content>\n1\tfoo\n2\tbar\n</content>");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "grep_files files_with_matches scans past 2000 matching lines in an earlier file",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "a.txt"), "NEEDLE_TOKEN line\n".repeat(2500));
+        writeFileSync(join(root.workspace, "b.txt"), "NEEDLE_TOKEN line\n");
+        writeFileSync(join(root.workspace, "c.txt"), "other line\n");
+
+        const [output] = await runToolSequence(root, [
+          { name: "grep_files", input: { pattern: "NEEDLE_TOKEN", mode: "files_with_matches" } },
+        ]);
+
+        const failures: string[] = [];
+        if (!output!.includes("[grep] 2 files with matches for NEEDLE_TOKEN")) {
+          failures.push(`expected 2 files with matches header, got: ${JSON.stringify(output)}`);
+        }
+        if (occurrenceCount(output!, " - a.txt\n") !== 1) {
+          failures.push(`expected a.txt once, got: ${JSON.stringify(output)}`);
+        }
+        if (occurrenceCount(output!, " - b.txt\n") !== 1) {
+          failures.push(`expected b.txt once, got: ${JSON.stringify(output)}`);
+        }
+        if (output!.includes("c.txt")) {
+          failures.push(`unexpected non-matching c.txt in: ${JSON.stringify(output)}`);
+        }
+        if (output!.includes("match collection cap reached")) {
+          failures.push(`unexpected match collection cap note in: ${JSON.stringify(output)}`);
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files skips target outside a git repository while keeping explicit path and tracked git files",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "target"), { recursive: true });
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        writeFileSync(join(root.workspace, "target", "artifact.rs"), "fn art() {}\n");
+        writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
+
+        const note = "... skipped 1 entry named target outside a git repository; pass path to search one\n";
+        const [nonGitGlob, nonGitCount, explicitTarget] = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+          { name: "glob_files", input: { pattern: "**/*.rs", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.rs", path: "target" } },
+        ]);
+
+        const failures: string[] = [];
+        const expectedNonGitGlob = `[glob] 1 matches for **/*.rs\n - src/main.rs\n${note}`;
+        const expectedNonGitCount = `[glob] count 1 matches for **/*.rs\n${note}`;
+        const expectedExplicitTarget = "[glob] 1 matches for **/*.rs\n - target/artifact.rs\n";
+        if (nonGitGlob !== expectedNonGitGlob) {
+          failures.push(`non-git glob mismatch: got ${JSON.stringify(nonGitGlob)}, expected ${JSON.stringify(expectedNonGitGlob)}`);
+        }
+        if (nonGitCount !== expectedNonGitCount) {
+          failures.push(`non-git count mismatch: got ${JSON.stringify(nonGitCount)}, expected ${JSON.stringify(expectedNonGitCount)}`);
+        }
+        if (explicitTarget !== expectedExplicitTarget) {
+          failures.push(`explicit target path mismatch: got ${JSON.stringify(explicitTarget)}, expected ${JSON.stringify(expectedExplicitTarget)}`);
+        }
+
+        const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root.workspace });
+        expect(init.exitCode).toBe(0);
+        const add = Bun.spawnSync(["git", "add", "src/main.rs", "target/artifact.rs"], { cwd: root.workspace });
+        expect(add.exitCode).toBe(0);
+
+        const [gitTrackedGlob] = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+        ]);
+        const expectedGitTracked = "[glob] 2 matches for **/*.rs\n - src/main.rs\n - target/artifact.rs\n";
+        if (gitTrackedGlob !== expectedGitTracked) {
+          failures.push(`git tracked glob mismatch: got ${JSON.stringify(gitTrackedGlob)}, expected ${JSON.stringify(expectedGitTracked)}`);
+        }
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "edit_file reports trailing context for duplicate matches and code points for replacement or control characters",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const dupPath = join(root.workspace, "dup.txt");
+        const dupContent = [
+          "one_before_3",
+          "one_before_2",
+          "one_before_1",
+          "DUPLICATE_TARGET",
+          "one_after_1",
+          "one_after_2",
+          "one_after_3",
+          "spacer",
+          "two_before_3",
+          "two_before_2",
+          "two_before_1",
+          "DUPLICATE_TARGET",
+          "two_after_1",
+          "two_after_2",
+          "two_after_3",
+          "",
+        ].join("\n");
+        writeFileSync(dupPath, dupContent);
+        writeFileSync(
+          join(root.workspace, "replacement.txt"),
+          'alpha line\nconst greeting_message = "hello_world_\uFFFD_marker";\ndelta line\n',
+        );
+        writeFileSync(
+          join(root.workspace, "control.txt"),
+          'alpha line\nconst greeting_message = "hello_world_\x0b_marker";\ndelta line\n',
+        );
+
+        const [dupOut, replacementOut, controlOut] = await runToolSequence(root, [
+          {
+            name: "edit_file",
+            input: { path: "dup.txt", old_string: "DUPLICATE_TARGET", new_string: "REPLACED" },
+            status: "error",
+          },
+          {
+            name: "edit_file",
+            input: {
+              path: "replacement.txt",
+              old_string: 'const greeting_message = "hello_world_?_marker";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+          {
+            name: "edit_file",
+            input: {
+              path: "control.txt",
+              old_string: 'const greeting_message = "hello_world_ _marker";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+        ]);
+
+        expect(readFileSync(dupPath, "utf8")).toBe(dupContent);
+
+        const failures: string[] = [];
+        for (const required of [
+          "not unique",
+          "Lines 2-6 read:",
+          "one_before_2",
+          "one_before_1",
+          "one_after_1",
+          "one_after_2",
+          "Lines 10-14 read:",
+          "two_before_2",
+          "two_before_1",
+          "two_after_1",
+          "two_after_2",
+        ]) {
+          if (!dupOut!.includes(required)) {
+            failures.push(`duplicate output missing ${JSON.stringify(required)}: ${JSON.stringify(dupOut)}`);
+          }
+        }
+        for (const excluded of ["one_before_3", "one_after_3", "two_before_3", "two_after_3"]) {
+          if (dupOut!.includes(excluded)) {
+            failures.push(`duplicate output unexpectedly included ${JSON.stringify(excluded)}: ${JSON.stringify(dupOut)}`);
+          }
+        }
+
+        if (!replacementOut!.includes("closest match")) {
+          failures.push(`replacement char edit missing closest match: ${JSON.stringify(replacementOut)}`);
+        }
+        if (!/U\+FFFD/i.test(replacementOut!)) {
+          failures.push(`replacement char edit missing U+FFFD note: ${JSON.stringify(replacementOut)}`);
+        }
+
+        if (!controlOut!.includes("closest match")) {
+          failures.push(`control char edit missing closest match: ${JSON.stringify(controlOut)}`);
+        }
+        if (!/U\+000B/i.test(controlOut!)) {
+          failures.push(`control char edit missing U+000B note: ${JSON.stringify(controlOut)}`);
+        }
+
+        expect(failures).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "grep_files returns normal matches, glob_files returns non-skipped source files, and plain edit_file mismatches omit code point notes",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        writeFileSync(join(root.workspace, "src", "main.rs"), "fn main() {}\n");
+        writeFileSync(join(root.workspace, "one.txt"), "TOKEN_CTRL first\nTOKEN_CTRL second\n");
+        writeFileSync(join(root.workspace, "two.txt"), "TOKEN_CTRL third\n");
+        writeFileSync(join(root.workspace, "heavy.txt"), "COUNT_ONLY\n".repeat(2500));
+        writeFileSync(join(root.workspace, "tail.txt"), "COUNT_ONLY\n");
+        writeFileSync(
+          join(root.workspace, "plain.txt"),
+          'alpha line\nconst greeting_message = "hello_world_alpha";\ndelta line\n',
+        );
+
+        const [filesOut, matchesOut, countOut, globOut, plainEditOut] = await runToolSequence(root, [
+          { name: "grep_files", input: { pattern: "TOKEN_CTRL", mode: "files_with_matches" } },
+          { name: "grep_files", input: { pattern: "TOKEN_CTRL", mode: "matches", head_limit: 2 } },
+          { name: "grep_files", input: { pattern: "COUNT_ONLY", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.rs" } },
+          {
+            name: "edit_file",
+            input: {
+              path: "plain.txt",
+              old_string: 'const greeting_message = "hello_world_alphb";',
+              new_string: 'const greeting_message = "ok";',
+            },
+            status: "error",
+          },
+        ]);
+
+        expect(filesOut).toBe("[grep] 2 files with matches for TOKEN_CTRL\n - one.txt\n - two.txt\n");
+        expect(matchesOut).toContain("TOKEN_CTRL first");
+        expect(matchesOut).toContain("TOKEN_CTRL second");
+        expect(matchesOut).not.toContain("TOKEN_CTRL third");
+        expect(countOut).toBe("[grep] count 2501 matching lines in 2 files for COUNT_ONLY\n");
+        expect(globOut).toContain(" - src/main.rs\n");
+        expect(plainEditOut).toContain("closest match");
+        expect(plainEditOut).not.toMatch(/U\+[0-9A-F]{4}/i);
+      } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
     },

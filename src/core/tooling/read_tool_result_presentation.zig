@@ -26,7 +26,7 @@ const max_query_label_bytes = 60;
 pub const max_escaped_handle_bytes = 1024;
 
 /// A handle as `validate` resolves it: without surrounding whitespace, plus
-/// the `.txt` a stored result or image handle may omit.
+/// the `.txt` or `.bin` a stored result, image, or command replay handle may omit.
 const HandleNormalization = struct {
     trimmed: []const u8,
     suffix: []const u8,
@@ -37,6 +37,9 @@ pub fn classifyHandleNormalization(handle: []const u8) HandleNormalization {
     const suffix = if ((std.mem.startsWith(u8, trimmed, "result-") or result_store.isImageHandle(trimmed)) and
         std.mem.findScalar(u8, trimmed, '.') == null)
         ".txt"
+    else if (std.mem.startsWith(u8, trimmed, "fx-command-replay-") and
+        std.mem.findScalar(u8, trimmed, '.') == null)
+        ".bin"
     else
         "";
     return .{ .trimmed = trimmed, .suffix = suffix };
@@ -278,7 +281,10 @@ fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(s
 }
 
 fn outputNoun(handle: []const u8, command: []const u8, other: []const u8) []const u8 {
-    return if (command_replay_store.isReplayHandle(handle)) command else other;
+    const normalization = classifyHandleNormalization(handle);
+    const is_replay = command_replay_store.isReplayHandle(normalization.trimmed) or
+        std.mem.eql(u8, normalization.suffix, ".bin");
+    return if (is_replay) command else other;
 }
 
 /// The word a row puts before "output" for an output whose source no call
@@ -307,15 +313,9 @@ fn recordKind(letter: u8) OpenedRecordId.Kind {
 fn recordNoun(kind: OpenedRecordId.Kind) []const u8 {
     return switch (kind) {
         .turn => "turn",
-        .tool_call => "tool call",
-        .compaction => "compaction",
+        .tool_call => "tool output",
+        .compaction => "summary",
     };
-}
-
-/// A saved record by its kind and ID, such as "tool call T5". The caller
-/// owns the result.
-fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
-    return fmt_rt.allocPrint(alloc, "{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
 }
 
 /// `query` as a row repeats it: terminal-safe, cut short past
@@ -357,7 +357,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         .range => readPresentation("Reading", "Read", outputNoun(request.handle, "more command output", "more output")),
         .query => readPresentation("Searching", "Searched", outputNoun(request.handle, "command output", "saved output")),
         .images => readPresentation("Reloading", "Reloaded", "saved images"),
-        .record => readPresentation("Opening", "Opened", "earlier conversation"),
+        .record => readPresentation("Reading", "Read", "earlier conversation"),
         .history_search => readPresentation("Searching", "Searched", "earlier conversation"),
     };
 }
@@ -391,7 +391,7 @@ pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 /// A search of a saved output, as a row names it: the output's handle, with
 /// the suffix `validate` restores, and the text it looks for, as the row
 /// repeats it. Free it with `deinit`.
-pub const OutputSearch = struct {
+const OutputSearch = struct {
     handle: []u8,
     quoted_query: []u8,
 
@@ -446,11 +446,8 @@ pub fn displayTarget(
             defer alloc.free(query);
             return try fmt_rt.allocPrint(alloc, "{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
         },
-        .record => {
-            const name = try recordName(alloc, view.handle);
-            defer alloc.free(name);
-            return try fmt_rt.allocPrint(alloc, "earlier {s}", .{name});
-        },
+        // The record's ID is the model's handle, which a person can't use.
+        .record => return try fmt_rt.allocPrint(alloc, "earlier {s}", .{recordNoun(recordKind(view.handle[0]))}),
         .images, .history_search => return null,
     }
 }
@@ -497,6 +494,12 @@ fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
         return namedCall(run, inner.object);
     }
     const naming = namingArgument(tool) orelse return null;
+    if (std.mem.eql(u8, tool, "shell")) {
+        // Only a run runs its command, and the shell drops a null placeholder
+        // one before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+        if (!tool_args.shellActionIsRun(args)) return null;
+        return withTarget(naming.kind, tool_args.nullablePlaceholderStringArg(args, naming.field) orelse return null);
+    }
     return withTarget(naming.kind, tool_args.optionalStringArg(args, naming.field) orelse return null);
 }
 
@@ -540,6 +543,16 @@ test "a reopened record names its saved call by the argument that names it" {
         .{ .head = "T16 toolbox: notes\n" ++ call_head ++ "{\"open\":\"notes\"}\n\nResult:\n", .kind = null },
         .{ .head = "T17 subagent: message scout\n" ++ call_head ++ "{\"action\":\"message\",\"agent\":\"scout\"}\n\nResult:\n", .kind = null },
         .{ .head = "T18 shell: stop s1\n" ++ call_head ++ "{\"action\":\"stop\",\"session_id\":\"s1\"}\n\nResult:\n", .kind = null },
+        // Only a shell run runs its command, and the shell drops a null placeholder one.
+        .{ .head = "T18 shell: stop s1 ls\n" ++ call_head ++ "{\"action\":\"stop\",\"session_id\":\"s1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: run null\n" ++ call_head ++ "{\"action\":\"run\",\"command\":\"null\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: git status\n" ++ call_head ++ "{\"command\":\"git status\"}\n\nResult:\n", .kind = .run, .target = "git status" },
+        // The shell refuses an action that is not a string, so the call ran nothing.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":null,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"action\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        // The shell refuses a call with no action whose command sits beside a session.
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":\"shell-1\",\"command\":\"ls\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T18 shell: ls\n" ++ call_head ++ "{\"session_id\":7,\"command\":\"ls\"}\n\nResult:\n", .kind = null },
         .{ .head = "T19 read_file: \n" ++ call_head ++ "{\"path\":\"  \"}\n\nResult:\n", .kind = null },
         .{ .head = "T20 read_file: x\n" ++ call_head ++ "{\"path\":\"" ++ text_utils.repeat("a", types.OpenedRecord.max_target_bytes + 1) ++ "\"}\n\nResult:\n", .kind = null },
         .{ .head = "T21 read_file: x\n" ++ call_head ++ "not json\n\nResult:\n", .kind = null },
@@ -601,11 +614,13 @@ test "read_tool_result rows name what each request reads" {
     try expectPresentation("{\"request\":{\"handle\":\"" ++ replay ++ "\"}}", "Reading", "Read", "more command output");
     try expectPresentation("{\"handle\":\"result-x.txt\",\"start_byte\":9}", "Reading", "Read", "more output");
     try expectPresentation("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", "Searching", "Searched", "command output");
+    try expectPresentation("{\"request\":{\"handle\":\"fx-command-replay-0123\"}}", "Reading", "Read", "more command output");
+    try expectPresentation("{\"request\":{\"handle\":\"fx-command-replay-0123\",\"query\":\"error:\"}}", "Searching", "Searched", "command output");
     try expectPresentation("{\"handle\":\"result-x\",\"query\":\"error:\"}", "Searching", "Searched", "saved output");
     // An empty query reads a range, as `decode` treats it.
     try expectPresentation("{\"handle\":\"result-x\",\"query\":\"\"}", "Reading", "Read", "more output");
     try expectPresentation("{\"request\":{\"handle\":\"image-result-abc\"}}", "Reloading", "Reloaded", "saved images");
-    try expectPresentation("{\"request\":{\"handle\":\" t5 \"}}", "Opening", "Opened", "earlier conversation");
+    try expectPresentation("{\"request\":{\"handle\":\" t5 \"}}", "Reading", "Read", "earlier conversation");
     try expectPresentation("{\"request\":{\"search\":[\"retry budget\"]}}", "Searching", "Searched", "earlier conversation");
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"request\":\"handle\"}", .{});
@@ -623,10 +638,12 @@ test "read_tool_result display targets name the source, query, and record" {
         "zig build test output for \"error:\"",
     );
     try expectDisplayTarget("{\"request\":{\"handle\":\"" ++ replay ++ "\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"fx-command-replay-0123\",\"query\":\"error:\"}}", null, "command output for \"error:\"");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"fx-command-replay-0123.txt\",\"query\":\"error:\"}}", null, "saved output for \"error:\"");
     try expectDisplayTarget("{\"handle\":\"result-x\",\"query\":\"needle\"}", null, "saved output for \"needle\"");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool call T5");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn M12");
-    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier compaction L2");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"t5\"}}", "ignored", "earlier tool output");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"M12\"}}", null, "earlier turn");
+    try expectDisplayTarget("{\"request\":{\"handle\":\"l2\"}}", null, "earlier summary");
     try expectDisplayTarget("{\"request\":{\"handle\":\"image-result-abc\"}}", "vision", null);
     try expectDisplayTarget("{\"request\":{\"search\":\"retry\"}}", null, null);
     try expectDisplayTarget("not json", "zig build test", null);
@@ -645,6 +662,8 @@ test "read_tool_result searches and record opens give the parts a short row name
     try std.testing.expect(try outputSearch(alloc, "{\"handle\":\"result-x\",\"start_byte\":9}") == null);
     try std.testing.expect(try outputSearch(alloc, "{\"handle\":\"T5\",\"query\":\"x\"}") == null);
     try std.testing.expectEqualStrings("command", savedOutputNoun("fx-command-replay-0123.bin"));
+    try std.testing.expectEqualStrings("command", savedOutputNoun("fx-command-replay-0123"));
+    try std.testing.expectEqualStrings("saved", savedOutputNoun("fx-command-replay-0123.txt"));
     try std.testing.expectEqualStrings("saved", savedOutputNoun("result-x.txt"));
 
     const Case = struct { arguments_json: []const u8, kind: OpenedRecordId.Kind, id: []const u8 };
@@ -669,10 +688,10 @@ test "read_tool_result rows read a request sent as JSON text as they read an obj
     const query_text = "{\"request\":\"{\\\"handle\\\":\\\"" ++ replay ++ "\\\",\\\"query\\\":\\\"error:\\\"}\"}";
     try expectPresentation(query_text, "Searching", "Searched", "command output");
     try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\"result-x\\\"}\"}", "Reading", "Read", "more output");
-    try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Opening", "Opened", "earlier conversation");
+    try expectPresentation("{\"request\":\"{\\\"handle\\\":\\\" t5 \\\"}\"}", "Reading", "Read", "earlier conversation");
     try expectPresentation("{\"request\":\"{\\\"search\\\":[\\\"retry budget\\\"]}\"}", "Searching", "Searched", "earlier conversation");
     try expectDisplayTarget(query_text, "zig build test", "zig build test output for \"error:\"");
-    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool call T5");
+    try expectDisplayTarget("{\"request\":\"{\\\"handle\\\":\\\"t5\\\"}\"}", null, "earlier tool output");
     const restored = (try requestedHandle(alloc, "{\"request\":\"{\\\"handle\\\":\\\" result-shell-abc \\\"}\"}")).?;
     defer alloc.free(restored);
     try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
@@ -757,8 +776,8 @@ test "read_tool_result rows name what a request text longer than 4 KiB reads" {
             },
             .{
                 .request = try std.json.Stringify.valueAlloc(arena, .{ .handle = "t5", .note = padding }, .{}),
-                .action = "Opening",
-                .completed = "Opened",
+                .action = "Reading",
+                .completed = "Read",
                 .noun = "earlier conversation",
             },
             .{
@@ -911,7 +930,7 @@ test "read_tool_result rows name a text that repeats a field they do not read" {
         "{\"handle\":\"t5\",\"x\":{\"a\":1,\"a\":2}}",
     }) |text| {
         const arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{});
-        try expectPresentation(arguments_json, "Opening", "Opened", "earlier conversation");
+        try expectPresentation(arguments_json, "Reading", "Read", "earlier conversation");
         const args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{})).object;
         try std.testing.expect(try tool_args.unwrapRequest(arena, args) == null);
     }
@@ -954,6 +973,12 @@ test "read_tool_result requested handles match what validate opens" {
     const replay = (try requestedHandle(alloc, "{\"handle\":\"fx-command-replay-0123.bin\",\"query\":\"x\"}")).?;
     defer alloc.free(replay);
     try std.testing.expectEqualStrings("fx-command-replay-0123.bin", replay);
+    const replay_no_ext = (try requestedHandle(alloc, "{\"handle\":\" fx-command-replay-0123 \"}")).?;
+    defer alloc.free(replay_no_ext);
+    try std.testing.expectEqualStrings("fx-command-replay-0123.bin", replay_no_ext);
+    const replay_other_ext = (try requestedHandle(alloc, "{\"handle\":\"fx-command-replay-0123.txt\"}")).?;
+    defer alloc.free(replay_other_ext);
+    try std.testing.expectEqualStrings("fx-command-replay-0123.txt", replay_other_ext);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"handle\":\"T5\"}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"search\":[\"x\"]}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "[]") == null);

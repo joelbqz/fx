@@ -19,7 +19,6 @@
 //! through the `claude` binary's documented flags and its stream-json input
 //! and output.
 const std = @import("std");
-const builtin = @import("builtin");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const self_exe = @import("../core/shared/self_exe.zig");
@@ -895,7 +894,8 @@ pub fn agentStep(alloc: Allocator, input: StepInput) anyerror!stream_provider.Re
     var admitted = false;
     switch (try attemptStep(alloc, session, input, &admitted, false)) {
         .done => |result| return result,
-        .start_over => {},
+        // Nothing reached the model, so the next try delivers the request.
+        .start_over => input.request.delivery.withdrawDelivery(),
     }
     // A process that died while fx waited, or a `--resume` Claude Code
     // couldn't continue, gives way to one new Claude session that gets the
@@ -1000,6 +1000,12 @@ fn attemptStep(alloc: Allocator, session: *Session, input: StepInput, admitted: 
         try request.admission.admit();
         admitted.* = true;
     }
+    // A host that refuses the delivery cancelled the turn: send nothing, and
+    // let the next step start from fx's history.
+    if (!request.delivery.beginDelivery()) {
+        session.stopProcess();
+        return error.Cancelled;
+    }
     // Before sending, since a failed send may still reach Claude Code.
     try session.setSeen(request_units);
     const sent = if (seed_text) |text|
@@ -1010,7 +1016,6 @@ fn attemptStep(alloc: Allocator, session: *Session, input: StepInput, admitted: 
         error.ProcessGone, error.BridgeGone => return lostProcess(alloc, session, last),
         else => return err,
     };
-    request.delivery.markPossiblySent();
     return readStep(alloc, arena, session, request, last);
 }
 
@@ -1210,6 +1215,8 @@ fn readStep(alloc: Allocator, arena: Allocator, session: *Session, request: stre
                         if (wire.validSessionId(id)) @memcpy(&session.session_id, id);
                     },
                     .message_start => |start| {
+                        // The model's own reply began, so it has the request.
+                        request.delivery.confirmDelivery();
                         session.resume_unconfirmed = false;
                         counts = start.usage;
                         content.clearRetainingCapacity();
@@ -1225,6 +1232,9 @@ fn readStep(alloc: Allocator, arena: Allocator, session: *Session, request: stre
                         const wire_name = try arena.dupe(u8, wire.bareToolName(called));
                         try blocks.append(arena, .{ .index = start.index, .id = id, .name = name, .wire_name = wire_name });
                         if (stop_error == null) request.events.emit(.{ .tool_started = .{ .id = id, .name = name } });
+                    } else if (start.kind == .thinking and stop_error == null) {
+                        // Claude Code can leave the thinking's text out.
+                        request.events.emit(.reasoning_started);
                     },
                     .text_delta => |text| {
                         try content.appendSlice(arena, text);
@@ -1560,6 +1570,10 @@ const FakeClaude = struct {
     attempt: stream_provider.AttemptEvidence = .{},
     admitted: usize = 0,
     deltas: usize = 0,
+    refuse_delivery: bool = false,
+    delivered: usize = 0,
+    withdrawn: usize = 0,
+    confirmed: usize = 0,
 
     fn init(fake: *FakeClaude, events: []const u8) !void {
         return fake.initResuming(events, null);
@@ -1631,6 +1645,28 @@ const FakeClaude = struct {
     fn admit(context: *anyopaque) !void {
         const fake: *FakeClaude = @ptrCast(@alignCast(context));
         fake.admitted += 1;
+    }
+
+    /// Has the request ask this fake before it leaves, as fx's turns do.
+    fn useGate(fake: *FakeClaude) void {
+        fake.delivery.gate = .{ .context = fake, .may_send_fn = maySend, .withdraw_fn = withdraw, .confirm_fn = confirm };
+    }
+
+    fn maySend(context: *anyopaque) bool {
+        const fake: *FakeClaude = @ptrCast(@alignCast(context));
+        if (fake.refuse_delivery) return false;
+        fake.delivered += 1;
+        return true;
+    }
+
+    fn withdraw(context: *anyopaque) void {
+        const fake: *FakeClaude = @ptrCast(@alignCast(context));
+        fake.withdrawn += 1;
+    }
+
+    fn confirm(context: *anyopaque) void {
+        const fake: *FakeClaude = @ptrCast(@alignCast(context));
+        fake.confirmed += 1;
     }
 
     /// Stops the session's process, as fx's exit would.
@@ -1896,17 +1932,39 @@ test "claude code: a resume Claude Code can't find starts a new session in the s
         .{ .role = .assistant, .content = "ok", .provider_replay = .{ .source = source, .parts_json = replay } },
         .{ .role = .user, .content = "two" },
     };
+    fake.useGate();
     var result = try agentStep(std.testing.allocator, .{ .request = fake.request(key, &messages, .{}), .effort = null, .program = fake.program });
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("Hello there.", result.completed.completion.content.?);
     try std.testing.expectEqual(@as(usize, 1), fake.admitted);
+    // The try that never reached the model gives its delivery back.
+    try std.testing.expectEqual(@as(usize, 2), fake.delivered);
+    try std.testing.expectEqual(@as(usize, 1), fake.withdrawn);
+    try std.testing.expectEqual(@as(usize, 1), fake.confirmed);
     const args = try fake.argsLog();
     defer std.testing.allocator.free(args);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, args, "\n"), '\n');
     try std.testing.expect(std.mem.find(u8, lines.next().?, "--resume " ++ &id) != null);
     try std.testing.expect(std.mem.find(u8, lines.next().?, "--session-id") != null);
     try std.testing.expect(lines.next() == null);
+}
+
+test "claude code: a refused delivery cancels the step before anything is sent" {
+    var fake: FakeClaude = undefined;
+    try fake.init(hello_events);
+    defer fake.deinit();
+    const key = "claude-code-test-refused-delivery";
+    defer FakeClaude.stop(key) catch {};
+
+    fake.useGate();
+    fake.refuse_delivery = true;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "hi" }};
+    const refused = agentStep(std.testing.allocator, .{ .request = fake.request(key, &messages, .{}), .effort = null, .program = fake.program });
+    try std.testing.expectError(error.Cancelled, refused);
+    try std.testing.expectEqual(stream_provider.DeliveryCertainty.State.definitely_unsent, fake.delivery.load());
+    try std.testing.expectEqual(@as(usize, 0), fake.confirmed);
+    try std.testing.expectEqual(@as(usize, 0), fake.deltas);
 }
 
 test "claude code: a retry after a failed turn starts a new session instead of resuming it" {

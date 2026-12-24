@@ -1,4 +1,4 @@
-//! fx's TCP connect for the process `std.Io`.
+//! fx's TCP connect for the process `std.Io` and best-effort local connects.
 //!
 //! Zig 0.17's `std.Io.Threaded` calls connect(2) again when a blocking
 //! connect returns EINTR (`posixConnect` in lib/std/Io/Threaded.zig). An
@@ -17,16 +17,20 @@
 //! blocking socket, as std's own connect does.
 //!
 //! A connect that fails with `error.Unexpected` notes its errno in
-//! `os_errors.zig` for `/trace`.
+//! `os_errors.zig` for `/trace`, and each connect is kept as a timed step in
+//! `net_steps.zig`.
 //!
-//! Remove this file and its use in `io.zig` once fx builds with a Zig whose
-//! `posixConnect` no longer calls connect(2) after EINTR
+//! Keep the Termux DNS adapter when retiring the TCP workaround once
+//! Zig's `posixConnect` no longer calls connect(2) after EINTR
 //! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
 //! note failed connects instead.
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const os_errors = @import("os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
+const poll_once = @import("poll_once.zig");
+const termux = @import("termux.zig");
 
 const posix = std.posix;
 const net = std.Io.net;
@@ -36,6 +40,9 @@ const supported = switch (builtin.target.os.tag) {
     .macos, .linux => true,
     else => false,
 };
+
+const lookup_eai_supported = builtin.link_libc and (builtin.target.os.tag == .macos or
+    (builtin.target.os.tag == .linux and builtin.target.isGnuLibC()));
 
 /// How long one poll(2) waits before the connect, or `net_proxy`'s wait for
 /// a CONNECT reply, checks for cancelation.
@@ -54,9 +61,114 @@ pub fn wrap(inner: std.Io) std.Io {
     } else {
         wrapped_vtable = inner.vtable.*;
         wrapped_vtable.netConnectIp = netConnectIp;
+        if (comptime termux.supported or lookup_eai_supported) wrapped_vtable.netLookup = netLookup;
         wrapped_inner = inner.vtable;
     }
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
+}
+
+fn netLookup(userdata: ?*anyopaque, host: net.HostName, queue: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
+    const inner = wrapped_inner.?;
+    const io: std.Io = .{ .userdata = userdata, .vtable = inner };
+    if (comptime termux.supported) {
+        if (termux.active()) return termux.lookup(io, host, queue, options);
+    }
+    if (comptime lookup_eai_supported) {
+        if (!std.options.networking) return inner.netLookup(userdata, host, queue, options);
+        return lookupWithEai(io, host, queue, options);
+    }
+    return inner.netLookup(userdata, host, queue, options);
+}
+
+fn lookupWithEai(
+    io: std.Io,
+    host: net.HostName,
+    queue: *std.Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    defer queue.close(io);
+    const name = host.bytes;
+    if (name.len > net.HostName.max_len) return error.UnknownHostName;
+
+    var name_buffer: [net.HostName.max_len:0]u8 = undefined;
+    @memcpy(name_buffer[0..name.len], name);
+    name_buffer[name.len] = 0;
+    const name_c = name_buffer[0..name.len :0];
+
+    var port_buffer: [8]u8 = undefined;
+    const port_c = std.mem.printSentinel(&port_buffer, "{d}", .{options.port}, 0) catch unreachable;
+
+    const family: i32 = if (options.family) |f| switch (f) {
+        .ip4 => posix.AF.INET,
+        .ip6 => posix.AF.INET6,
+    } else posix.AF.UNSPEC;
+
+    const hints: posix.addrinfo = .{
+        .flags = .{ .CANONNAME = options.canonical_name_buffer != null, .NUMERICSERV = true },
+        .family = family,
+        .socktype = posix.SOCK.STREAM,
+        .protocol = posix.IPPROTO.TCP,
+        .canonname = null,
+        .addr = null,
+        .addrlen = 0,
+        .next = null,
+    };
+    var res: ?*posix.addrinfo = null;
+    try io.checkCancel();
+    while (true) {
+        res = null;
+        const rc = posix.system.getaddrinfo(name_c.ptr, port_c.ptr, &hints, &res);
+        if (@backingInt(rc) == 0) break;
+        switch (rc) {
+            .SYSTEM => {
+                const err = posix.errno(-1);
+                if (err == .INTR) {
+                    try io.checkCancel();
+                    continue;
+                }
+                os_errors.noteDns(io, host.bytes, @intCast(@backingInt(rc)));
+                os_errors.note(io, .lookup, @intCast(@backingInt(err)));
+                return posix.unexpectedErrno(err);
+            },
+            else => |e| {
+                os_errors.noteDns(io, host.bytes, @intCast(@backingInt(e)));
+                return switch (e) {
+                    .ADDRFAMILY, .FAMILY => error.AddressFamilyUnsupported,
+                    .AGAIN, .FAIL => error.NameServerFailure,
+                    .MEMORY => error.SystemResources,
+                    .NODATA, .NONAME => error.UnknownHostName,
+                    else => error.Unexpected,
+                };
+            },
+        }
+    }
+    defer if (res) |some| posix.system.freeaddrinfo(some);
+
+    var it = res;
+    var canon_name: ?[*:0]const u8 = null;
+    while (it) |info| : (it = info.next) {
+        const addr = info.addr orelse continue;
+        const posix_addr: *const Threaded.PosixAddress = @alignCast(@fieldParentPtr("any", addr));
+        queue.putOne(io, .{ .address = Threaded.addressFromPosix(posix_addr) }) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => return error.Canceled,
+        };
+        if (info.canonname) |n| {
+            if (canon_name == null) canon_name = n;
+        }
+    }
+    if (canon_name) |n| {
+        if (options.canonical_name_buffer) |buf| {
+            const slice = std.mem.sliceTo(n, 0);
+            if (slice.len <= buf.len) {
+                @memcpy(buf[0..slice.len], slice);
+                queue.putOne(io, .{ .canonical_name = .{ .bytes = buf[0..slice.len] } }) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }
 }
 
 /// Whether `tunnelHost` connects reach `takeTunnel`. False where `wrap`
@@ -152,10 +264,14 @@ fn netConnectIp(
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
     unexpected_errno = 0;
-    return connect(io, address, options) catch |err| {
+    const step = net_steps.beginConnect(io, address);
+    const socket = connect(io, address, options) catch |err| {
         if (err == error.Unexpected) os_errors.note(io, .connect, unexpected_errno);
+        net_steps.finish(io, step, err);
         return err;
     };
+    net_steps.finish(io, step, null);
+    return socket;
 }
 
 /// The errno behind the newest `error.Unexpected` this thread's connect
@@ -254,7 +370,7 @@ fn resultName(err: net.IpAddress.ConnectError) []const u8 {
 fn awaitConnected(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
     while (true) {
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-        const ready = posix.system.poll(&fds, fds.len, cancel_check_ms);
+        const ready = poll_once.pollRaw(&fds, fds.len, cancel_check_ms);
         switch (posix.errno(ready)) {
             .SUCCESS => if (ready > 0) return socketError(fd),
             .INTR => traceConnect(fd, "intr", null),
@@ -333,6 +449,24 @@ fn openSocket(family: posix.sa_family_t, options: net.IpAddress.ConnectOptions) 
             .PROTOTYPE => return error.SocketModeUnsupported,
             else => |err| return unexpected(err),
         }
+    }
+}
+
+/// Returns an owned nonblocking descriptor only if the local listener can
+/// take the connection immediately. A full Unix accept queue can hold a
+/// blocking connect forever, before any send or reply timeout applies.
+pub fn tryConnectUnix(path: []const u8) !posix.fd_t {
+    var address: posix.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len == 0 or path.len >= address.path.len or std.mem.findScalar(u8, path, 0) != null)
+        return error.InvalidSocketPath;
+    @memcpy(address.path[0..path.len], path);
+    const fd = try openSocket(posix.AF.UNIX, .{ .mode = .stream });
+    errdefer Threaded.closeFd(fd);
+    switch (startConnect(fd, @ptrCast(&address), @sizeOf(posix.sockaddr.un))) {
+        .SUCCESS => return fd,
+        .AGAIN, .INPROGRESS, .INTR => return error.WouldBlock,
+        .NOENT, .CONNREFUSED => return error.ConnectionRefused,
+        else => return error.ConnectFailed,
     }
 }
 
@@ -569,10 +703,16 @@ test "tunnels kept and taken from several threads at once each reach their own t
     const io = testing.io;
     var failures: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, i| {
-        thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // count they add to goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, i| {
+            thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+            started += 1;
+        }
     }
-    for (threads) |thread| thread.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
     for (tunnel_slots) |slot| try testing.expect(slot == null);
 }
@@ -605,6 +745,59 @@ test "connect reports a port nobody listens on as refused" {
     server.deinit(io);
 
     try testing.expectError(error.ConnectionRefused, connect(io, &closed, .{ .mode = .stream }));
+}
+
+const unix_path_capacity = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
+
+/// A socket path under /tmp: a test's tmpDir path can pass the 104-byte limit on macOS.
+fn tempSocketPath(buffer: []u8, tag: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "/tmp/fx-net-connect-{s}-{d}.sock", .{ tag, std.c.getpid() });
+}
+
+test "tryConnectUnix rejects a path that cannot name a socket, and refuses one nobody listens on" {
+    const io = testing.io;
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix(""));
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix("/tmp/fx\x00.sock"));
+    var long_path: [unix_path_capacity]u8 = @splat('x');
+    @memcpy(long_path[0.."/tmp/".len], "/tmp/");
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix(&long_path));
+    try testing.expectError(error.ConnectionRefused, tryConnectUnix(long_path[0 .. long_path.len - 1]));
+
+    var buffer: [128]u8 = undefined;
+    const stale = try tempSocketPath(&buffer, "stale");
+    std.Io.Dir.cwd().deleteFile(io, stale) catch {}; // A file an earlier run left; there need not be one.
+    defer std.Io.Dir.cwd().deleteFile(io, stale) catch {}; // Cleanup only: nothing is asserted on it.
+    // What an exited Herdr leaves: its socket file with no listener.
+    var server = try (try net.UnixAddress.init(stale)).listen(io, .{});
+    server.deinit(io);
+    try testing.expectError(error.ConnectionRefused, tryConnectUnix(stale));
+}
+
+test "tryConnectUnix returns at once when the listener's accept queue is full" {
+    const io = testing.io;
+    var buffer: [128]u8 = undefined;
+    const path = try tempSocketPath(&buffer, "full");
+    std.Io.Dir.cwd().deleteFile(io, path) catch {}; // A file an earlier run left; there need not be one.
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {}; // Cleanup only: nothing is asserted on it.
+    var server = try (try net.UnixAddress.init(path)).listen(io, .{ .kernel_backlog = 1 });
+    defer server.deinit(io);
+
+    var connected: [64]posix.fd_t = undefined;
+    var count: usize = 0;
+    defer for (connected[0..count]) |fd| Threaded.closeFd(fd);
+    const full_queue_error = while (count < connected.len) {
+        const started_ms = io_mod.awakeMilliTimestamp();
+        const fd = tryConnectUnix(path) catch |err| {
+            try testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+            break err;
+        };
+        connected[count] = fd;
+        count += 1;
+        try testing.expect(try isNonblocking(fd));
+    } else return error.AcceptQueueNeverFilled;
+    try testing.expect(count > 0);
+    // Linux reports a full queue as EAGAIN; macOS can refuse the connect instead.
+    try testing.expect(full_queue_error == error.WouldBlock or full_queue_error == error.ConnectionRefused);
 }
 
 test "a connect errno that std has no name for is kept for os_errors" {
@@ -743,6 +936,7 @@ test "waiting for a connect ends promptly when its task is canceled" {
 
 /// The descriptor of the socket the last stand-in start call was given.
 var started_fd: std.atomic.Value(posix.fd_t) = .init(-1);
+var started_event: std.Io.Event = .unset;
 
 /// Starts the real connect and remembers the descriptor.
 fn recordingStart(fd: posix.fd_t, address: *const posix.sockaddr, length: posix.socklen_t) posix.E {
@@ -760,6 +954,7 @@ fn failAtOnceStart(fd: posix.fd_t, _: *const posix.sockaddr, _: posix.socklen_t)
 /// macOS and on Linux, so the wait goes on until a cancel.
 fn holdStart(fd: posix.fd_t, _: *const posix.sockaddr, _: posix.socklen_t) posix.E {
     started_fd.store(fd, .release);
+    started_event.set(testing.io);
     _ = posix.system.listen(fd, 1);
     return .INPROGRESS;
 }
@@ -816,19 +1011,24 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     const io = testing.io;
     // A cancel that landed before `holdStart` ran would otherwise check the descriptor of an earlier test.
     started_fd.store(-1, .release);
+    started_event = .unset;
     var task = try io.concurrent(holdConnect, .{ io, loopback(9) });
     // A test that fails before its cancel leaves nothing running on its stack.
     errdefer _ = task.cancel(io) catch {};
-    // `holdStart` records the descriptor when the connect begins, so the cancel is ordered after the start by that
-    // signal and not by a sleep. The wait is bounded, so a connect that never starts fails the test instead of hanging it.
-    var polls: u32 = 0;
-    while (started_fd.load(.acquire) < 0 and polls < 5_000) : (polls += 1) try io.sleep(.fromMilliseconds(1), .awake);
+    // `holdStart` records the descriptor and sets `started_event` when the connect begins, so the cancel is ordered
+    // after the start by that signal and not by a sleep. The wait is bounded, so a connect that never starts fails the
+    // test instead of hanging it.
+    const start_wait_ms = 5_000;
+    started_event.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(start_wait_ms) } }) catch |err| switch (err) {
+        error.Timeout => {},
+        error.Canceled => return err,
+    };
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     const result = task.cancel(io);
     const waited = started.untilNow(io);
 
     if (started_fd.load(.acquire) < 0) {
-        std.debug.print("the connect did not start within {d} ms of the test asking for it\n", .{polls});
+        std.debug.print("the connect did not start within {d} ms of the test asking for it\n", .{start_wait_ms});
         return error.ConnectNeverStarted;
     }
     try testing.expectError(error.Canceled, result);

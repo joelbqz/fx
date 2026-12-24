@@ -26,6 +26,10 @@ const FileMutationApplyError = @typeInfo(
 pub const Input = struct {
     call_allocator: Allocator,
     result_allocator: Allocator,
+    /// Optional owner for `CommittedFileHandoff` (preview, tracker preimage,
+    /// and post-commit full view). Defaults to `result_allocator` when null so
+    /// direct callers keep the result-scoped contract.
+    handoff_allocator: ?Allocator = null,
     call: ToolCall,
     authorization: ?file_mutation_contract.FileExecutionAuthorization,
     maybe_cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -115,10 +119,11 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
         input.result_allocator.free(prepared_result.model_output);
     };
 
+    const handoff_allocator = input.handoff_allocator orelse input.result_allocator;
     var fallback_cancel_flag = std.atomic.Value(bool).init(false);
     const applied = file_mutation.apply(
         input.call_allocator,
-        input.result_allocator,
+        handoff_allocator,
         input.call,
         authorization,
         input.maybe_cancel_flag orelse &fallback_cancel_flag,
@@ -132,7 +137,7 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
             if (input.lifecycle_id) |lifecycle_id| {
                 captureFullViewAfterCommit(
                     &handoff,
-                    input.result_allocator,
+                    handoff_allocator,
                     prepared.after_content,
                     lifecycle_id,
                 );
@@ -648,6 +653,88 @@ test "file executor kinds semantic failures preflight and missing authority deni
     try std.testing.expectEqual(tool_contracts.ToolFailureKind.denied, no_authority.failure_kind);
 }
 
+test "lazy file mutation execution verifies edit_range on commit and rejects stale range without writing" {
+    const edit_range_mod = @import("edit_range.zig");
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const initial = "a();\nsecond();\n";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/lazy.rs", .data = initial });
+    const canonical = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/lazy.rs");
+    defer alloc.free(canonical);
+
+    var initial_hash: edit_range_mod.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(initial, &initial_hash, .{});
+    const token = edit_range_mod.create(canonical, initial_hash, 2, 1).?;
+    var token_buf: [edit_range_mod.max_token_bytes]u8 = undefined;
+    const token_text = edit_range_mod.format(token, &token_buf);
+
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+
+    const Case = struct {
+        id: []const u8,
+        new_string: []const u8,
+        want_status: tool_contracts.ToolExecutionStatus,
+        want_failure_kind: ?tool_contracts.ToolFailureKind = null,
+        want_output_substr: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{ .id = "lazy-ok", .new_string = "b();", .want_status = .success },
+        .{ .id = "lazy-stale", .new_string = "c();", .want_status = .failure, .want_failure_kind = .preflight, .want_output_substr = "edit_range does not match" },
+    }) |case| {
+        var call_arena = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena.deinit();
+        var result_arena = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena.deinit();
+        const call_alloc = call_arena.allocator();
+        const result_alloc = result_arena.allocator();
+        const args = try fmt_rt.allocPrint(call_alloc, "{{\"path\":\"lazy.rs\",\"old_string\":\"second();\",\"edit_range\":\"{s}\",\"new_string\":\"{s}\"}}", .{ token_text, case.new_string });
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .edit = .{
+            .path = try call_alloc.dupe(u8, "lazy.rs"),
+            .old_string = try call_alloc.dupe(u8, "second();"),
+            .edit_range = try call_alloc.dupe(u8, token_text),
+            .new_string = try call_alloc.dupe(u8, case.new_string),
+        } };
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = result_alloc,
+            .call = .{ .id = case.id, .name = "edit_file", .arguments_json = args },
+            .authorization = .{ .input = mutation_input, .policy_targets = policy_targets },
+        });
+        try std.testing.expectEqual(case.want_status, result.status);
+        if (case.want_failure_kind) |kind| try std.testing.expectEqual(kind, result.failure_kind);
+        if (case.want_output_substr) |substr| try std.testing.expect(std.mem.find(u8, result.model_output, substr) != null);
+    }
+
+    var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/lazy.rs", .{});
+    defer file.close(io_mod.getIo());
+    const final_bytes = try io_mod.readFileToEnd(alloc, &file, 4096);
+    defer alloc.free(final_bytes);
+    try std.testing.expectEqualStrings("a();\nb();\n", final_bytes);
+}
+
 test "1998_U3: prepared no-op rejects stale file bytes changed on disk after preview" {
     const io_mod = @import("../shared/io.zig");
     const permissions = @import("../permissions/permissions.zig");
@@ -1035,5 +1122,141 @@ test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as
         });
         try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
         try std.testing.expect(std.mem.find(u8, result.model_output, "No changes") == null);
+    }
+}
+
+test "handoff_allocator keeps committed file snapshots off result_allocator while preserving default ownership" {
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const payload_size: usize = 8 * 1024;
+    const before_content = try alloc.alloc(u8, payload_size);
+    defer alloc.free(before_content);
+    @memset(before_content, 'a');
+    before_content[payload_size - 1] = '\n';
+    const after_content = try alloc.alloc(u8, payload_size);
+    defer alloc.free(after_content);
+    @memset(after_content, 'b');
+    after_content[payload_size - 1] = '\n';
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/note.txt",
+        .data = before_content,
+    });
+
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+
+    // 1. Explicit handoff_allocator routes preimage and full_view off result_allocator.
+    {
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        var call_arena_live = true;
+        defer if (call_arena_live) call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        var counted_result: testing_allocator.LiveBytes = .{ .child = result_arena_state.allocator() };
+
+        const call_alloc = call_arena_state.allocator();
+        const call: ToolCall = .{
+            .id = "handoff-call-scoped",
+            .name = "write_file",
+            .arguments_json = "{}",
+        };
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+            .path = try call_alloc.dupe(u8, "note.txt"),
+            .content = try call_alloc.dupe(u8, after_content),
+        } };
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = counted_result.allocator(),
+            .handoff_allocator = call_alloc,
+            .call = call,
+            .authorization = .{
+                .input = mutation_input,
+                .policy_targets = policy_targets,
+            },
+            .lifecycle_id = .{ .turn_id = 41, .call_id = "handoff-call-scoped" },
+        });
+        const handoff = result.committed_file_handoff orelse return error.TestExpectedCommit;
+        try std.testing.expectEqualStrings(before_content, handoff.tracker.previous_content.?);
+        try std.testing.expectEqualStrings(after_content, handoff.full_view.?.after_content);
+        try std.testing.expect(counted_result.peak < payload_size);
+
+        call_arena_state.deinit();
+        call_arena_live = false;
+        try std.testing.expectEqualStrings("wrote note.txt (8192 bytes)", result.model_output);
+    }
+
+    // 2. Omitting handoff_allocator keeps handoff valid on result_allocator after call_allocator ends.
+    {
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        var call_arena_live = true;
+        defer if (call_arena_live) call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+        const call: ToolCall = .{
+            .id = "handoff-default-result",
+            .name = "write_file",
+            .arguments_json = "{}",
+        };
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
+            .path = try call_alloc.dupe(u8, "note.txt"),
+            .content = try call_alloc.dupe(u8, before_content),
+        } };
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = result_alloc,
+            .call = call,
+            .authorization = .{
+                .input = mutation_input,
+                .policy_targets = policy_targets,
+            },
+            .lifecycle_id = .{ .turn_id = 42, .call_id = "handoff-default-result" },
+        });
+        call_arena_state.deinit();
+        call_arena_live = false;
+
+        const handoff = result.committed_file_handoff orelse return error.TestExpectedCommit;
+        try std.testing.expectEqualStrings(after_content, handoff.tracker.previous_content.?);
+        try std.testing.expectEqualStrings(before_content, handoff.full_view.?.after_content);
+        try std.testing.expectEqualStrings("wrote note.txt (8192 bytes)", result.model_output);
     }
 }

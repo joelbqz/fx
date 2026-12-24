@@ -281,15 +281,22 @@ pub fn collectResizeFacts(
         return;
     }
 
-    // Without resize signals, a new or unreadable size reaches fx here.
+    try applyPolledLayout(terminal, shell, metrics, footer_rows);
+}
+
+/// Without resize signals (Windows, wasm), the loop reads the terminal's
+/// size each pass, and a new or unreadable size reaches fx here. A new size
+/// goes on the tape, as every live size change does
+/// (`applyResizeWithLayoutResolved`).
+fn applyPolledLayout(terminal: anytype, shell: *TranscriptRuntime, metrics: *Metrics, footer_rows: u16) !void {
     const next_layout = readTerminalLayout(terminal, shell, footer_rows) catch |err| {
         try handleInvalidResize(shell, err);
         return;
     };
-    if (next_layout.rows == shell.layout.rows and next_layout.cols == shell.layout.cols and !shell.terminal_dimensions_invalid) {
-        return;
-    }
+    const size_changed = next_layout.rows != shell.layout.rows or next_layout.cols != shell.layout.cols;
+    if (!size_changed and !shell.terminal_dimensions_invalid) return;
 
+    if (size_changed) record_tape.recordResize(next_layout.cols, next_layout.rows);
     shell.layout = next_layout;
     shell.terminal_dimensions_invalid = false;
     try recordOwnedBandInvalidation(shell, .resize);
@@ -825,7 +832,7 @@ fn applyResizeWithLayoutResolved(
         }
     }
     if (reset_queued) {
-        // One resize requests one reset (FXC-3360): a resize that settles
+        // One resize requests one reset: a resize that settles
         // again before its reset commits, at a new size or the same one,
         // moves that reset to its geometry and delta instead of requesting
         // another, which would drop a cut paint the reset kept.
@@ -1413,7 +1420,7 @@ test "every resize signal drops the kept start of a cut paint, even one that bri
     try std.testing.expect(admitResizeSignal(&shell, &interlock, 0, 0, "test"));
     try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
 
-    // Loop passes with no signal keep it (FXC-3360).
+    // Loop passes with no signal keep it.
     try shell.screen_paint_cut.appendSlice(alloc, kept);
     try std.testing.expect(!admitResizeSignal(&shell, &interlock, 0, 0, "test"));
     try std.testing.expectEqualStrings(kept, shell.screen_paint_cut.items);
@@ -1481,7 +1488,53 @@ const WindowSizeTerminal = struct {
     }
 };
 
-// FXC-3568: a terminal can grow past the cells fx's grids hold
+test "a size read on a host with no resize signal records each new size on the tape" {
+    // Windows and wasm read the terminal's size each loop pass, and a new
+    // size there reaches an FX_RECORD tape as well as fx's layout, so
+    // `fx replay` draws the frames after it at the new size. As with a
+    // resume, a size fx already has, or one it refuses, records nothing.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const tape_path = try std.Io.Dir.path.join(alloc, &.{ dir, "polled.fxtape" });
+    defer alloc.free(tape_path);
+    record_tape.shutdown();
+    defer record_tape.shutdown();
+    try record_tape.configure(alloc, tape_path, 120, 24, "vtest");
+
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    const footer_rows: u16 = 4;
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 120, .rows = 24 }, &shell, &metrics, footer_rows);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 100, .rows = 40 }, &shell, &metrics, footer_rows);
+    try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 4, .rows = std.math.maxInt(u16) }, &shell, &metrics, footer_rows);
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 100, .rows = 40 }, &shell, &metrics, footer_rows);
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 90, .rows = 30 }, &shell, &metrics, footer_rows);
+    record_tape.shutdown();
+
+    var tape = try tmp.dir.openFile(io_mod.getIo(), "polled.fxtape", .{});
+    defer tape.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &tape, 4096);
+    defer alloc.free(bytes);
+    var parser = try record_tape.Parser.init(bytes);
+    for ([_][2]u16{ .{ 100, 40 }, .{ 90, 30 } }) |size| {
+        errdefer std.debug.print("expected a resize to {d}x{d}\n", .{ size[0], size[1] });
+        const frame = (try parser.next()) orelse return error.TestExpectedResizeFrame;
+        try std.testing.expectEqual(record_tape.Kind.resize, frame.kind);
+        try std.testing.expectEqual(@as(usize, 4), frame.payload.len);
+        try std.testing.expectEqual(size[0], std.mem.readInt(u16, frame.payload[0..2], .little));
+        try std.testing.expectEqual(size[1], std.mem.readInt(u16, frame.payload[2..4], .little));
+    }
+    try std.testing.expect((try parser.next()) == null);
+}
+
+// A terminal can grow past the cells fx's grids hold
 // (`contracts.max_render_cells`). The next frame builds a grid at fx's layout
 // (`terminal_diff.cloneAuthoritativeShadow`), so a layout past the cap would end
 // fx with `error.InvalidGridSize`, and a resize must never end fx (R3.1).
@@ -1509,10 +1562,12 @@ test "a live resize past the render cell cap keeps a layout the frame grids can 
     try std.testing.expect(@as(usize, shell.layout.cols) * shell.layout.rows <= contracts.max_render_cells);
 }
 
-// FXC-3568: 4 x 65,535 is 262,140 cells, inside the cap, but the frame's row
-// loops count in a `u16` up to one past the last row
-// (`frame_surface.FrameSurface.initFromShadow`, `while (row <= surface.rows) : (row += 1)`),
-// so a frame at 65,535 rows would panic with an integer overflow.
+// 4 x 65,535 is 262,140 cells, inside the cap, but a frame at 65,535
+// rows panics with an integer overflow. After a live resize in the main view,
+// the frame's row loop overflows (`frame_surface.FrameSurface.initFromShadow`,
+// `while (row <= surface.rows) : (row += 1)`); with Ctrl+O open, and at launch,
+// the frame's layout overflows first (`frame_layout.rectFromTopHeight`,
+// `top + height_rows - 1`).
 test "a live resize to 65,535 rows keeps a layout the frame's row loops can count past" {
     if (!supports_resize_signal) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -1972,7 +2027,7 @@ test "invalid resize query after committed frame records state without painting"
     try std.testing.expect(shell.render_requests.hasReason(.resize));
 }
 
-test "TerminalTooSmall after committed frame records resize invalidation and recovers same layout" {
+test "TerminalTooLarge after committed frame records resize invalidation and recovers same layout" {
     var shell = TranscriptRuntime{
         .layout = launchTestLayout(),
         .owned_top_row = 5,
@@ -1981,7 +2036,7 @@ test "TerminalTooSmall after committed frame records resize invalidation and rec
     defer shell.deinit(std.testing.allocator);
     shell.footer_viewport.has_frame = true;
 
-    try handleInvalidResize(&shell, error.TerminalTooSmall);
+    try handleInvalidResize(&shell, error.TerminalTooLarge);
 
     try std.testing.expect(shell.terminal_dimensions_invalid);
     try std.testing.expect(shell.has_committed_frame);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../../core/shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
@@ -13,8 +14,8 @@ const source_preparation = @import("source_preparation.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 
 const Allocator = std.mem.Allocator;
-pub const prepared_cache_overscan_max_rows: u16 = 192;
-pub const prepared_cache_max_bytes: usize = 2 * 1024 * 1024;
+const prepared_cache_overscan_max_rows: u16 = 192;
+const prepared_cache_max_bytes: usize = 2 * 1024 * 1024;
 
 pub fn preparedWindowRequest(
     page_request: full_transcript_page.Request,
@@ -55,12 +56,14 @@ test "prepared window always covers one complete visible viewport" {
     );
 }
 
-pub const FullDiffSnapshot = struct {
+const FullDiffSnapshot = struct {
     marker_id: u32,
-    content: []u8,
+    content: ?[]u8,
+    lifecycle_id: ?types.ToolLifecycleId = null,
 
     fn deinit(self: FullDiffSnapshot, alloc: Allocator) void {
-        alloc.free(self.content);
+        if (self.content) |content| alloc.free(content);
+        if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
     }
 };
 
@@ -68,6 +71,8 @@ pub const Source = struct {
     request: full_transcript_page.Request,
     range: full_transcript_page.SourceRange,
     entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail_last_line: transcript_blocks.LastLine = .live,
     details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     command_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
     full_diffs: std.ArrayList(FullDiffSnapshot) = .empty,
@@ -80,6 +85,8 @@ pub const Source = struct {
     pub fn deinit(self: *Source, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
         self.entries.deinit(alloc);
+        for (self.tail.items) |*entry| entry.deinit(alloc);
+        self.tail.deinit(alloc);
         for (self.details.items) |*detail| detail.deinit(alloc);
         self.details.deinit(alloc);
         for (self.command_blocks.items) |*block| block.deinit(alloc);
@@ -101,6 +108,7 @@ pub const Source = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = lifecycleForMarker,
         };
     }
 
@@ -108,13 +116,21 @@ pub const Source = struct {
         self: *Source,
         alloc: Allocator,
         marker_id: u32,
-        content: []const u8,
+        content: ?[]const u8,
+        lifecycle_id: ?types.ToolLifecycleId,
     ) !void {
-        const owned_content = try alloc.dupe(u8, content);
-        errdefer alloc.free(owned_content);
+        const owned_content: ?[]u8 = if (content) |bytes| try alloc.dupe(u8, bytes) else null;
+        errdefer if (owned_content) |bytes| alloc.free(bytes);
+        const owned_lifecycle: ?types.ToolLifecycleId = if (lifecycle_id) |id| .{
+            .turn_id = id.turn_id,
+            .step_id = id.step_id,
+            .call_id = try alloc.dupe(u8, id.call_id),
+        } else null;
+        errdefer if (owned_lifecycle) |id| alloc.free(@constCast(id.call_id));
         try self.full_diffs.append(alloc, .{
             .marker_id = marker_id,
             .content = owned_content,
+            .lifecycle_id = owned_lifecycle,
         });
     }
 
@@ -127,6 +143,7 @@ pub const Source = struct {
         errdefer alloc.free(call_id);
         try self.full_diff_lifecycles.append(alloc, .{
             .turn_id = lifecycle_id.turn_id,
+            .step_id = lifecycle_id.step_id,
             .call_id = call_id,
         });
     }
@@ -139,18 +156,45 @@ pub const Source = struct {
         return null;
     }
 
+    fn lifecycleForMarker(raw: *anyopaque, marker_id: u32) ?types.ToolLifecycleId {
+        const self: *Source = @ptrCast(@alignCast(raw));
+        for (self.full_diffs.items) |diff| {
+            if (diff.marker_id == marker_id) return diff.lifecycle_id;
+        }
+        return null;
+    }
+
     fn hasFullDiffForLifecycle(
         raw: *anyopaque,
         lifecycle_id: types.ToolLifecycleId,
     ) bool {
         const self: *Source = @ptrCast(@alignCast(raw));
         for (self.full_diff_lifecycles.items) |candidate| {
-            if (candidate.turn_id == lifecycle_id.turn_id and
-                std.mem.eql(u8, candidate.call_id, lifecycle_id.call_id)) return true;
+            if (candidate.eql(lifecycle_id)) return true;
         }
         return false;
     }
 };
+
+test "worker source full diff resolver preserves marker lifecycles" {
+    const alloc = std.testing.allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 0 },
+        .styles = .{},
+    };
+    defer source.deinit(alloc);
+    const lifecycle: types.ToolLifecycleId = .{ .turn_id = 5, .step_id = 2, .call_id = "edit-1" };
+    try source.appendFullDiff(alloc, 42, "  │ 1 + hi\n", lifecycle);
+    try source.appendFullDiffLifecycle(alloc, lifecycle);
+
+    const resolver = source.fullDiffResolver() orelse return error.TestExpectedResolver;
+    try std.testing.expectEqualStrings("  │ 1 + hi\n", resolver.full_for_marker(resolver.context, 42).?);
+    try std.testing.expect(resolver.has_full_for_lifecycle(resolver.context, lifecycle));
+    const resolved_lifecycle = resolver.lifecycleForMarker(42) orelse return error.TestExpectedLifecycle;
+    try std.testing.expect(resolved_lifecycle.eql(lifecycle));
+    try std.testing.expect(resolver.lifecycleForMarker(99) == null);
+}
 
 pub const InstalledSource = struct {
     request: full_transcript_page.Request,
@@ -177,6 +221,10 @@ pub const PreparedWindow = struct {
         self.* = undefined;
     }
 };
+
+/// The page builds whose projection build ended, so a test can tell that a
+/// stop ended a build inside it.
+var test_projections_built: std.atomic.Value(usize) = .init(0);
 
 pub const Task = struct {
     future: ?std.Io.Future(void) = null,
@@ -234,38 +282,37 @@ pub const Task = struct {
 
     fn run(self: *Task) void {
         const alloc = std.heap.c_allocator;
-        var projection = (if (self.source.fullDiffResolver()) |resolver|
-            full_transcript_screen.buildProjectionWithResolver(
-                alloc,
-                self.source.entries.items,
-                self.source.details.items,
-                self.source.command_blocks.items,
-                self.source.styles,
-                self.source.request.cols,
-                null,
-                resolver,
-            )
-        else
-            full_transcript_screen.buildProjection(
-                alloc,
-                self.source.entries.items,
-                self.source.details.items,
-                self.source.command_blocks.items,
-                self.source.styles,
-                self.source.request.cols,
-                null,
-            )) catch |err| {
-            self.failure = err;
-            self.done.store(true, .release);
-            return;
-        };
-        var projection_owned = true;
-        defer if (projection_owned) projection.deinit(alloc);
-
+        // One checkpoint for the whole build, from the projection on: a
+        // close, a resize, or a newer page stops the build at its next
+        // checkpoint, also in the wrap of a retained command block of up to
+        // 1 MiB, so neither Task.deinit nor the next page waits for it (R2.1).
         var checkpoint = build_checkpoint.BuildCheckpoint.init(
             self,
             Task.cancelled,
         );
+        var projection = full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(
+            alloc,
+            self.source.entries.items,
+            self.source.details.items,
+            self.source.command_blocks.items,
+            self.source.styles,
+            self.source.request.cols,
+            null,
+            self.source.fullDiffResolver(),
+            .{
+                .entries = self.source.tail.items,
+                .last_line = self.source.tail_last_line,
+            },
+            &checkpoint,
+        ) catch |err| {
+            self.failure = err;
+            self.done.store(true, .release);
+            return;
+        };
+        if (builtin.is_test) _ = test_projections_built.fetchAdd(1, .monotonic);
+        var projection_owned = true;
+        defer if (projection_owned) projection.deinit(alloc);
+
         const measurement = full_transcript_screen.measureProjectionForPageCacheInterruptible(
             alloc,
             &projection,
@@ -328,6 +375,7 @@ pub fn cloneCommandBlockForPageSnapshot(
     const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id|
         .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         }
     else
@@ -340,6 +388,8 @@ pub fn cloneCommandBlockForPageSnapshot(
         .retention_overflow = source.retention_overflow,
         .tail_trimmed = source.tail_trimmed,
         .overflow_line_index = source.overflow_line_index,
+        .override_relevance = source.override_relevance,
+        .entry_id_order = source.entry_id_order,
     };
     errdefer clone.deinit(alloc);
     try clone.lines.ensureTotalCapacity(alloc, source.lines.items.len);
@@ -463,7 +513,7 @@ pub const Load = struct {
 
     pub fn schedule(self: *Load, source: Source) !void {
         if (self.task != null) return error.FullTranscriptPageWorkerBusy;
-        try self.start(source);
+        try self.start(source, false);
     }
 
     pub fn busy(self: *const Load) bool {
@@ -479,6 +529,12 @@ pub const Load = struct {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
         self.task = null;
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            task.future = null;
+        }
         return task;
     }
 
@@ -499,9 +555,11 @@ pub const Load = struct {
             full_transcript_page.sameSurface(task.source.request, request);
     }
 
-    fn start(self: *Load, source: Source) !void {
+    /// Starts a build. A test asks for its stop at once with `stopped`, so the
+    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
-        task.* = .{ .source = source };
+        task.* = .{ .source = source, .cancel_requested = .init(stopped) };
         if (comptime builtin.single_threaded) {
             task.run();
             self.task = task;
@@ -518,7 +576,7 @@ pub const Load = struct {
     }
 };
 
-pub const WindowRequest = struct {
+const WindowRequest = struct {
     page_request: full_transcript_page.Request,
     target_offset: u32,
     start_row: u32,
@@ -625,11 +683,23 @@ pub const WindowLoad = struct {
         capability: ?*session_child_store.SessionChildCapability,
     ) !void {
         if (self.task != null) return error.FullTranscriptWindowWorkerBusy;
+        try self.start(request, projection, capability, false);
+    }
+
+    /// Starts a window build; `stopped` as `Load.start` says.
+    fn start(
+        self: *WindowLoad,
+        request: WindowRequest,
+        projection: *full_transcript_screen.Projection,
+        capability: ?*session_child_store.SessionChildCapability,
+        stopped: bool,
+    ) !void {
         const task = try std.heap.c_allocator.create(WindowTask);
         task.* = .{
             .request = request,
             .projection = projection,
             .capability = capability,
+            .cancel_requested = .init(stopped),
         };
         if (comptime builtin.single_threaded) {
             task.run();
@@ -658,6 +728,12 @@ pub const WindowLoad = struct {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
         self.task = null;
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            task.future = null;
+        }
         return task;
     }
 };
@@ -680,6 +756,39 @@ fn longSourceForTest(count: u32) !Source {
     return source;
 }
 
+/// A source of one command entry whose retained block holds a line of
+/// `record_bytes` bytes, which the projection build wraps from memory.
+fn retainedCommandSourceForTest(record_bytes: usize) !Source {
+    const alloc = std.heap.c_allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 1 },
+        .styles = .{},
+    };
+    errdefer source.deinit(alloc);
+    const entry_bytes = try alloc.dupe(u8, "\u{2502} compact\n");
+    source.entries.append(alloc, .{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = entry_bytes,
+        .class = .command_output,
+    } }) catch |err| {
+        alloc.free(entry_bytes);
+        return err;
+    };
+    try source.command_blocks.append(alloc, .{ .entry_id = 1 });
+    const block = &source.command_blocks.items[0];
+    const record = try alloc.alloc(u8, record_bytes);
+    @memset(record, 'x');
+    block.lines.append(alloc, .{ .stream = .stdout, .text = record }) catch |err| {
+        alloc.free(record);
+        return err;
+    };
+    block.total_lines = 1;
+    block.retained_text_bytes = record_bytes;
+    return source;
+}
+
 /// Waits for the build of a load's running task to end, then takes it.
 fn awaitCompletedForTest(load: anytype) @TypeOf(load.takeCompleted().?) {
     const running = load.task.?;
@@ -691,14 +800,41 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     var load: Load = .{};
     defer load.deinit();
-    try load.schedule(try longSourceForTest(4_000));
-    load.cancelActive();
+    try load.start(try longSourceForTest(4_000), true);
 
     const task = awaitCompletedForTest(&load);
     defer task.deinit();
     try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
     try std.testing.expect(task.takeProjection() == null);
     try std.testing.expect(task.takePreparedWindow() == null);
+}
+
+test "a page build asked to stop ends inside its projection build" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    // More units than the checkpoint's work between two polls, and the rest
+    // of the projection takes far fewer.
+    const record_bytes = 4 * build_checkpoint.work_quota;
+    for ([_]bool{ false, true }) |stopped| {
+        errdefer std.debug.print("asked to stop: {}\n", .{stopped});
+        var load: Load = .{};
+        defer load.deinit();
+        const built_before = test_projections_built.load(.monotonic);
+        try load.start(try retainedCommandSourceForTest(record_bytes), stopped);
+        const task = awaitCompletedForTest(&load);
+        defer task.deinit();
+        const built = test_projections_built.load(.monotonic) - built_before;
+        if (stopped) {
+            try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
+            try std.testing.expect(task.takeProjection() == null);
+            try std.testing.expectEqual(@as(usize, 0), built);
+        } else {
+            // The same source builds its page when nothing stops it.
+            try std.testing.expectEqual(@as(?anyerror, null), task.failure);
+            var projection = task.takeProjection() orelse return error.TestExpectedProjection;
+            projection.deinit(std.heap.c_allocator);
+            try std.testing.expectEqual(@as(usize, 1), built);
+        }
+    }
 }
 
 test "a window build asked to stop ends at its next checkpoint with no window" {
@@ -711,13 +847,12 @@ test "a window build asked to stop ends at its next checkpoint with no window" {
 
     var load: WindowLoad = .{};
     defer load.deinit();
-    try load.schedule(.{
+    try load.start(.{
         .page_request = source.request,
         .target_offset = 0,
         .start_row = 0,
         .row_count = 30_000,
-    }, &projection, null);
-    load.cancelActive();
+    }, &projection, null, true);
 
     const task = awaitCompletedForTest(&load);
     defer task.deinit();

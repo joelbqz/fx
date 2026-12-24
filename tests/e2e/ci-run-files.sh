@@ -10,6 +10,12 @@
 # An argument <test-file>#<part>/<parts>, as tests/e2e/ci-shards.ts plans it,
 # runs only that part of the file's tests (tests/e2e/e2e-part.ts), and a
 # failing part retries only within that part.
+#
+# With FX_E2E_FAILED_UNITS set to a file path, each unit that still fails
+# after its retry gets a line in that file, so a workflow can name it.
+#
+# With FX_E2E_NO_RETRY=1, a unit that fails is not retried: it fails, as a pass
+# on retry does not prove the unit works.
 set -uo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -39,6 +45,12 @@ CDPATH='' cd -- "$(dirname -- "$0")/." || exit 1
 # under TMUX_TMPDIR. With TMUX set, as in a developer's tmux pane, tmux finds
 # that server instead, and the kill-server below would stop it.
 unset TMUX TMUX_PANE
+
+# The tests never see the list's path or the retry choice.
+failed_units_file="${FX_E2E_FAILED_UNITS:-}"
+unset FX_E2E_FAILED_UNITS
+no_retry="${FX_E2E_NO_RETRY:-}"
+unset FX_E2E_NO_RETRY
 
 readonly MAX_TARGETED_RETRIES=20
 readonly RETRY_HELPER="./ci-retry-filter.ts"
@@ -73,6 +85,13 @@ reset_tmux() {
   done
 }
 
+fail_unit() {
+  status=1
+  if [ -n "$failed_units_file" ]; then
+    printf '%s\n' "$unit" >> "$failed_units_file"
+  fi
+}
+
 warn_retry() {
   printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$unit"
 }
@@ -82,7 +101,7 @@ retry_whole_unit() {
   if run_unit; then
     warn_retry
   else
-    status=1
+    fail_unit
   fi
 }
 
@@ -105,7 +124,10 @@ for unit in "$@"; do
   run_unit 2>&1 | tee "$log_file"
   run_status=$?
 
-  if [ "$run_status" -ne 0 ]; then
+  if [ "$run_status" -ne 0 ] && [ "$no_retry" = 1 ]; then
+    printf 'E2E unit failed, and FX_E2E_NO_RETRY=1 allows no retry: %s\n' "$unit"
+    fail_unit
+  elif [ "$run_status" -ne 0 ]; then
     retry_spec=$(bun "$RETRY_HELPER" filter "$log_file" "$MAX_TARGETED_RETRIES" 2>/dev/null || true)
     failed_count=""
     retry_filter=""
@@ -131,7 +153,7 @@ for unit in "$@"; do
         printf 'Targeted E2E retry matched 0 tests; falling back to whole-file retry: %s\n' "$unit"
         retry_whole_unit
       else
-        status=1
+        fail_unit
       fi
     else
       printf 'Retrying failed E2E file after resetting tmux: %s\n' "$unit"

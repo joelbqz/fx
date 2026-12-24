@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const login_flow = @import("../../core/auth/login_flow.zig");
@@ -58,7 +59,7 @@ fn teamQueryProjection(query: []const u8, width: u16) TeamQueryProjection {
     };
 }
 
-pub fn authPickerRowCount(view: auth_runtime.PickerView) u16 {
+fn authPickerRowCount(view: auth_runtime.PickerView) u16 {
     if (view.stage == .sign_in) {
         return switch (view.sign_in_source) {
             .chatgpt_subscription => 4,
@@ -501,6 +502,7 @@ fn composeSignInPickerRow(
         const status = switch (snapshot.state) {
             .idle => "Preparing sign-in…",
             .polling => "Waiting for authorization…",
+            .saving => "Saving sign-in…",
             .succeeded => "Authorization complete",
             .failed => "Sign-in failed",
             .cancelled => "Sign-in cancelled",
@@ -672,6 +674,7 @@ fn composeSignInPickerRow(
         5 => if (snapshot.preparing) "   Preparing sign-in…" else switch (snapshot.state) {
             .idle => "   Preparing sign-in…",
             .polling => "   Waiting for authorization…",
+            .saving => "   Saving sign-in…",
             .succeeded => "   Authorization complete",
             .failed => "   Sign-in failed",
             .cancelled => "   Sign-in cancelled",
@@ -778,13 +781,13 @@ pub fn authPickerReservedRows(view: auth_runtime.PickerView, terminal_rows: u16,
     return @min(authPickerRowCount(view), list_budget);
 }
 
-pub const PickerWindow = list_window.Window;
+const PickerWindow = list_window.Window;
 
 pub fn pickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
     return list_window.centered(count, selected, max_rows);
 }
 
-pub fn edgeScrollPickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
+fn edgeScrollPickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
     return list_window.edgeFromSelection(count, selected, max_rows);
 }
 
@@ -809,7 +812,7 @@ pub const SlashMenuLayout = struct {
     window: PickerWindow,
 };
 
-pub fn slashMenuLayout(
+fn slashMenuLayout(
     registry: command_specs.SlashRegistry,
     prefix: []const u8,
     skills: []const skill_runtime.Skill,
@@ -960,7 +963,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
         .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
-        .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
+        .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .monitors, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
@@ -1007,6 +1010,26 @@ pub noinline fn composePickerDetailRow(
     return row;
 }
 
+fn filePickerLabelWidth(item: file_index.SearchResult) usize {
+    return display_width.visibleWidth(item.path) +| @intFromBool(item.kind == .directory);
+}
+
+pub fn filePickerStartColumn(anchor: u16, items: []const file_index.SearchResult, status: ?[]const u8, width: u16) u16 {
+    var widest: usize = if (status) |text| row_text.terminalSafeSingleLineWidth(text) else 0;
+    for (items) |item| widest = @max(widest, filePickerLabelWidth(item));
+    if (widest >= width) return 1;
+    return @intCast(@min(anchor, width - widest + 1));
+}
+
+pub fn filePickerStatusLabel(loading: bool, failed: bool) []const u8 {
+    return if (loading)
+        "indexing files..."
+    else if (failed)
+        "unable to index files"
+    else
+        "no matching files";
+}
+
 pub fn composeFilePickerOptionRow(
     alloc: Allocator,
     start_col: u16,
@@ -1033,7 +1056,7 @@ pub fn composeFilePickerOptionRow(
     return row;
 }
 
-pub fn composePickerStatusRow(
+fn composePickerStatusRow(
     alloc: Allocator,
     kind: input_presentation.PickerKind,
     model_stage: picker_state.ModelPickerStage,
@@ -1084,12 +1107,7 @@ pub fn composePickerStatusRowWithProvider(
         },
         .models => "no models available",
         .effort => "no reasoning effort levels",
-        .file => if (loading)
-            "indexing files..."
-        else if (failed)
-            "unable to index files"
-        else
-            "no matching files",
+        .file => filePickerStatusLabel(loading, failed),
         .slash => unreachable,
         .skills => "no matching skills",
         .help => "no matching commands",
@@ -1098,6 +1116,7 @@ pub fn composePickerStatusRowWithProvider(
         .fork => "nothing to fork yet",
         .agents => "no fx instances open",
         .mcp => "no MCP items available",
+        .monitors => if (experiment_build.included) "No monitors are running." else "",
         .usage => usage_presentation.no_matching_models_text,
         .auth => "authentication actions unavailable",
     };
@@ -1117,7 +1136,7 @@ fn appendFilePickerLabel(
     const path = item.path;
     const width_usize: usize = width;
     const slash_width: usize = @intFromBool(item.kind == .directory);
-    if (display_width.visibleWidth(path) + slash_width <= width_usize) {
+    if (filePickerLabelWidth(item) <= width_usize) {
         try appendStyledPathRange(alloc, row, item, 0, path.len, base_style);
         if (item.kind == .directory) try row.append(alloc, '/');
         return;
@@ -1227,7 +1246,7 @@ fn appendStyledPathRange(
     if (cursor < source_end) try row.appendSlice(alloc, item.path[cursor..source_end]);
 }
 
-pub fn slashCompletionCommandColumnWidth(
+fn slashCompletionCommandColumnWidth(
     registry: command_specs.SlashRegistry,
     prefix: []const u8,
     window: PickerWindow,
@@ -1393,7 +1412,7 @@ fn slashSkillCell(skill: skill_runtime.Skill, column: usize, include_metadata: b
     return switch (column) {
         0 => skill.name,
         1 => skill.description,
-        else => if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
+        else => if (include_metadata) skill_runtime.skillSourceShortLabel(skill.source) else "",
     };
 }
 
@@ -1437,7 +1456,7 @@ pub const SlashMenuFrame = struct {
     }
 };
 
-pub fn composeSlashCompletionOptionRow(
+fn composeSlashCompletionOptionRow(
     alloc: Allocator,
     registry: command_specs.SlashRegistry,
     prefix: []const u8,
@@ -1545,7 +1564,7 @@ fn composeSkillCompletionOptionRow(
         try row.append(alloc, ' ');
     }
 
-    const source = skill_runtime.skillShortLabel(skill);
+    const source = skill_runtime.skillSourceShortLabel(skill.source);
     if (before_label_width + visible < width_usize) {
         try row.appendSlice(alloc, ui_render.dim_style);
         const desc_remaining: u16 = @intCast(width_usize - before_label_width - visible);
@@ -1754,23 +1773,23 @@ test "slash menu hides metadata for commands and skills" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = "choose focused regression coverage",
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
     const skill_layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
     const skill_source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = false };
     var skill = try testSlashMenuRow(&skill_source, skill_layout, 2, 64);
     defer skill.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, skill.items, "choose focused regression coverage") != null);
-    try std.testing.expect(std.mem.find(u8, skill.items, "codex") == null);
+    try std.testing.expect(std.mem.find(u8, skill.items, "agents") == null);
 }
 
 test "slash menu keeps matching skill source labels" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = "choose focused regression coverage for the affected fx behavior",
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
     const layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
     try std.testing.expectEqual(@as(usize, 0), layout.command_count);
@@ -1786,7 +1805,7 @@ test "slash menu keeps matching skill source labels" {
     try std.testing.expect(std.mem.find(u8, row.items, "fx-test-strategy") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "choose focused") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "…") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "codex") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "agents") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 63);
     try std.testing.expect(std.mem.findScalar(u8, row.items, '\n') == null);
 }
@@ -1818,8 +1837,8 @@ test "mixed slash completion includes matching skills with source labels" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = "coverage help",
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
 
     try std.testing.expect(mixedSlashCompletionCount(picker_test_slash_registry, "/fx-test", &skills) > 0);
@@ -1829,7 +1848,7 @@ test "mixed slash completion includes matching skills with source labels" {
     var row = try composeMixedSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/fx-test", &skills, 0, true, 1, 8, 50);
     defer row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, row.items, "fx-test-strategy") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "codex") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "agents") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 50);
 }
 
@@ -1844,8 +1863,8 @@ test "mixed slash completion uses skill relevance order" {
         .{
             .name = "zig-best-practices",
             .description = "Zig guidance",
-            .path = "/tmp/.codex/skills/zig-best-practices",
-            .source = .global_codex,
+            .path = "/tmp/.agents/skills/zig-best-practices",
+            .source = .global_agents,
         },
     };
 
@@ -1868,8 +1887,8 @@ test "mixed slash completion ranks substring commands before skill metadata" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "workflow-helper",
         .description = "manage named workflows",
-        .path = "/tmp/.codex/skills/workflow-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/workflow-helper",
+        .source = .global_agents,
     }};
 
     try std.testing.expectEqual(@as(usize, 2), mixedSlashCompletionCount(registry, "/name", &skills));
@@ -1889,8 +1908,8 @@ test "prepared slash menu preserves command-first relevance order" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "workflow-helper",
         .description = "manage named workflows",
-        .path = "/tmp/.codex/skills/workflow-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/workflow-helper",
+        .source = .global_agents,
     }};
 
     var prepared = try prepareSlashMenu(std.testing.allocator, registry, "/name", &skills);
@@ -1912,8 +1931,8 @@ test "prepared slash menu keeps skills out of argument completions" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "permissions-helper",
         .description = "permissions help",
-        .path = "/tmp/.codex/skills/permissions-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/permissions-helper",
+        .source = .global_agents,
     }};
 
     var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/permissions ", &skills);
@@ -1932,8 +1951,8 @@ test "registry-aware mixed slash completion maps skills after injected commands"
     const skills = [_]skill_runtime.Skill{.{
         .name = "alpha-skill",
         .description = "injected registry coverage",
-        .path = "/tmp/.codex/skills/alpha-skill",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/alpha-skill",
+        .source = .global_agents,
     }};
 
     try std.testing.expectEqual(
@@ -1963,8 +1982,8 @@ test "mixed slash completion keeps skills out of argument completions" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "permissions-helper",
         .description = "permissions help",
-        .path = "/tmp/.codex/skills/permissions-helper",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/permissions-helper",
+        .source = .global_agents,
     }};
 
     const command_count = command_specs.slashCompletionCount(picker_test_slash_registry, "/permissions ");
@@ -1996,6 +2015,30 @@ test "compose model picker option row aligns bare effort values" {
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[23G") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "high") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "[high]") == null);
+}
+
+test "file picker start column stays under the anchor until the widest row would be cut off" {
+    const items = [_]file_index.SearchResult{
+        .{ .path = "src", .kind = .directory, .matched_spans = &.{} },
+        .{ .path = "src/main.zig", .kind = .file, .matched_spans = &.{} },
+    };
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &items, null, 80));
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &items, null, 41));
+    try std.testing.expectEqual(@as(u16, 29), filePickerStartColumn(30, &items, null, 40));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, null, 12));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, null, 5));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, null, 0));
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &.{}, null, 80));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &.{}, null, 0));
+}
+
+test "file picker start column counts the status row as wide as it is drawn" {
+    const items = [_]file_index.SearchResult{.{ .path = "a.zig", .kind = .file, .matched_spans = &.{} }};
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &items, "indexing", 80));
+    try std.testing.expectEqual(@as(u16, 21), filePickerStartColumn(30, &items, "indexing files...", 37));
+    try std.testing.expectEqual(@as(u16, 21), filePickerStartColumn(30, &.{}, "indexing files...", 37));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, "indexing files...", 17));
+    try std.testing.expectEqual(@as(u16, 13), filePickerStartColumn(30, &.{}, "索引失败", 20));
 }
 
 test "file picker rows keep distinguishing basename text when narrow" {
@@ -2937,10 +2980,9 @@ test "each subscription's sign-in action links its address only while a terminal
 }
 
 test "a sign-in address or code drawn as text shows its escapes and starts no sequence" {
-    // From #4762's review: when the Vercel address could not be a link, its
-    // row drew the address as the sign-in server sent it, and the code row
-    // drew the code the same way, so their escape sequences reached the
-    // terminal (R4.6).
+    // When the Vercel address cannot be a link, its row and the code row show
+    // their escapes as text, so no sequence from the sign-in server reaches
+    // the terminal (R4.6).
     const alloc = std.testing.allocator;
     const sequences = "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\\x07\x1b[2J";
     const snapshot: login_flow.SignInSnapshot = .{
@@ -3327,8 +3369,8 @@ test "picker rows that run out of memory while they grow are freed" {
     const skills = [_]skill_runtime.Skill{.{
         .name = "fx-test-strategy",
         .description = text_utils.repeat("coverage help ", 12),
-        .path = "/tmp/.codex/skills/fx-test-strategy",
-        .source = .global_codex,
+        .path = "/tmp/.agents/skills/fx-test-strategy",
+        .source = .global_agents,
     }};
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composePickerRowsAndFree, .{ item, @as([]const skill_runtime.Skill, &skills) });
 }

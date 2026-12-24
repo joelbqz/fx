@@ -66,9 +66,11 @@ fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions
 
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
-/// starts. Their stdin closes when the program exits. Safe from any thread.
+/// starts. Their stdin closes when the program exits. Each server gets one
+/// SIGTERM, however many of the exit's steps ask for it. Safe from any
+/// thread.
 pub fn signalAllForExit(io: std.Io) void {
-    everyone.exiting.store(true, .seq_cst);
+    if (everyone.exiting.swap(true, .seq_cst)) return;
     everyone.mutex.lockUncancelable(io);
     defer everyone.mutex.unlock(io);
     var it = everyone.list.first;
@@ -76,6 +78,22 @@ pub fn signalAllForExit(io: std.Io) void {
         const p: *Process = @fieldParentPtr("node", node);
         p.signal(.term);
     }
+}
+
+/// How many servers still run, not yet reaped: after `signalAllForExit`, the
+/// ones that have not ended on their own yet.
+pub fn runningForExit(io: std.Io) usize {
+    everyone.mutex.lockUncancelable(io);
+    defer everyone.mutex.unlock(io);
+    var running: usize = 0;
+    var it = everyone.list.first;
+    while (it) |node| : (it = node.next) {
+        const p: *Process = @fieldParentPtr("node", node);
+        p.pid_lock.lockUncancelable(io);
+        defer p.pid_lock.unlock(io);
+        if (p.pid != null) running += 1;
+    }
+    return running;
 }
 
 /// The helper that stops what is left of the servers once the program is
@@ -1297,17 +1315,8 @@ test "a stop signals the server's whole process group, so its children stop too"
     try p.stop();
     try expectState(&p, .stopped);
     try testing.expect(p.conn.term_sent);
-    for (0..100) |_| {
-        std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => {
-                child_alive = false;
-                return;
-            },
-            else => return err,
-        };
-        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
-    }
-    return error.ChildStillRunning;
+    try waitProcessGone(child);
+    child_alive = false;
 }
 
 test "the helper hears each server group that starts and each one that is reaped, in order" {
@@ -1381,12 +1390,16 @@ test "deinit kills the server's whole process group, so its children stop too" {
     deinited = true;
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
+    try waitProcessGone(child);
+    child_alive = false;
+}
+
+/// Waits until process `child` is gone (signal 0 returns `ProcessNotFound`).
+/// Kept sleep: polling an unrelated grandchild's exit has no waitable event.
+fn waitProcessGone(child: std.posix.pid_t) !void {
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => {
-                child_alive = false;
-                return;
-            },
+            error.ProcessNotFound => return,
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);

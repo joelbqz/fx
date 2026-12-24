@@ -9,7 +9,6 @@ const worker_runtime = @import("../../worker_runtime.zig");
 const session_runtime = @import("../../../session/session.zig");
 const continuation = @import("../../../continuation/continuation.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
-const result_store = @import("../../../session/result_store.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const image_attachments = @import("../../../images/image_attachments.zig");
 const io_mod = @import("../../../shared/io.zig");
@@ -17,15 +16,18 @@ const diff = @import("../../../output/diff.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
+const tool_runtime = @import("../../../tooling/tool_runtime.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
 const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
+const tool_result_limits = @import("../../../tooling/tool_result_limits.zig");
 const workspace_access = @import("../../../workspace/workspace_access.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const runtime_parallel_execution = @import("../parallel_execution.zig");
 const runtime_config = @import("../config.zig");
+const runtime_agent = @import("../agent.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const runtime_deps = @import("../deps.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
@@ -565,6 +567,8 @@ fn expectPermissionDeniedToolResultAs(gateway: *const FakeGateway, index: usize,
 fn expectedPermissionDeniedMessage(reason: types.ToolPermissionDenialReason) ?[]const u8 {
     return switch (reason) {
         .user_denied => "Permission denied by user",
+        .parent_denied => "Permission denied by parent agent",
+        .parent_unanswered => "Permission denied because the parent agent did not answer",
         .auto_denied => "Blocked by automatic safety policy",
         .review_caution => "Action held after safety review",
         .review_evidence_incomplete => "Safety review evidence incomplete; action held",
@@ -823,6 +827,189 @@ test "a turn held for a cancelled restart sends its request in the same turn" {
     try std.testing.expect(!yield_flag.load(.seq_cst));
     // The reopen saved the send's record again, after the clean one.
     try std.testing.expect(hooks.recovery_record_writes > hooks.recovery_record_writes_at_hold);
+}
+
+/// Every request in `order` (`FakeAgentRuntimeDeps.send_order`) left right
+/// after a sync of the session log, with no write between them, so nothing
+/// the turn wrote before a send was only in memory when it left
+/// (`RULES.md` R3.4).
+fn expectEachSendSynced(order: []const u8) !void {
+    try std.testing.expect(std.mem.findScalar(u8, order, 'R') != null);
+    for (order, 0..) |kind, at| {
+        if (kind != 'R') continue;
+        try std.testing.expect(at > 0);
+        try std.testing.expectEqual(@as(u8, 'Y'), order[at - 1]);
+    }
+}
+
+test "a turn held for a cancelled restart syncs the record it saves again before its request leaves" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.enable_session_sync = true;
+    gateway.send_order_to = &hooks;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .go_on;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try expectEachSendSynced(hooks.sendOrder());
+}
+
+test "a non-gateway turn whose prompt missed the log at its start writes and syncs it before its request leaves" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    // The write at the turn's start fails, as one into a log that cannot
+    // open yet does.
+    hooks.session_log_piece_failures = 1;
+    gateway.send_order_to = &hooks;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    const order = hooks.sendOrder();
+    const sent = std.mem.findScalar(u8, order, 'R') orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.findScalar(u8, order[0..sent], 'T') != null);
+    try expectEachSendSynced(order);
+}
+
+test "a non-gateway turn whose prompt the log refuses twice fails before its request leaves" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    hooks.session_log_piece_failures = 2;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try std.testing.expectError(error.SessionCommitFailed, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+}
+
+test "a failed sync before a send is traced with its error, and the request never leaves" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_sync = true;
+    hooks.session_sync_error = error.ReadOnlyFileSystem;
+
+    try std.testing.expectError(error.ReadOnlyFileSystem, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    debug_trace.resetForTest();
+    const trace = try readTraceFile(alloc, trace_path, 1 << 20);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "sync_before_send_failed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=ReadOnlyFileSystem") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "synced_before_send") == null);
+}
+
+test "the write that saves a step's calls as running is synced before any of them runs (D124)" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"notes.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "notes" } }};
+    gateway.send_order_to = &hooks;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    const order = hooks.sendOrder();
+    const ran = std.mem.findScalar(u8, order, 'X') orelse return error.TestUnexpectedResult;
+    const saved_running = std.mem.findScalarLast(u8, order[0..ran], 'T') orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.findScalar(u8, order[saved_running..ran], 'Y') != null);
+    try expectEachSendSynced(order);
+}
+
+test "a step whose running calls the disk does not sync runs none of them and fails the turn (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"notes.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_session_sync = true;
+    // The sync before the first request lands; the next one does not.
+    hooks.session_sync_error = error.ReadOnlyFileSystem;
+    hooks.session_syncs_before_error = 1;
+
+    try std.testing.expectError(error.ReadOnlyFileSystem, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.exec_index);
+    debug_trace.resetForTest();
+    const trace = try readTraceFile(alloc, trace_path, 1 << 20);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "sync_before_tools_failed") != null);
 }
 
 test "a held turn whose restart goes ahead returns TurnYielded" {
@@ -2838,6 +3025,7 @@ fn lifecycleCallId(event: types.ToolLifecycleEvent) ?[]const u8 {
         .provisional => |value| value.id.call_id,
         .authoritative_started => |value| value.id.call_id,
         .progress => |value| value.id.call_id,
+        .command_status => |value| value.id.call_id,
         .terminal => |value| value.id.call_id,
         .turn_finished => null,
     };
@@ -3481,7 +3669,7 @@ fn expectSameInstructions(alloc: std.mem.Allocator, a: []const u8, b: []const u8
 }
 
 /// The request ends with a tool result whose text ends with a rules block
-/// holding `rule`, and no system message follows the instructions (D93).
+/// holding `rule` and fx's repository note after it, and no system message follows the instructions (D93).
 fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -3498,7 +3686,7 @@ fn expectRulesOnLastToolResult(alloc: std.mem.Allocator, body: []const u8, rule:
     const parts = last.get("content").?.array.items;
     const output = parts[parts.len - 1].object.get("output").?.object.get("value").?.string;
     try std.testing.expect(std.mem.find(u8, output, rule) != null);
-    try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "</scoped-rules>\n" ++ builtin_context.repository_rules_note));
 }
 
 /// The request ends with a tool result whose text ends with the reminder
@@ -3877,8 +4065,9 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     try std.testing.expectEqual(@as(usize, 0), second_saved.context_notes[0].sources.len);
     try std.testing.expect(std.mem.startsWith(u8, second_saved.context_notes[0].text, "<scoped-rules-reminder from=\"nested/AGENTS.md\" scope=\"nested\">"));
 
-    // Turn 3: after the file changes, the next call that reaches it delivers
-    // the current rules in a new note that replaces the earlier copy.
+    // Turn 3: after the file changes, the turn's own message carries the
+    // current rules in a note that replaces the earlier copy, and the call
+    // that reaches the folder does not deliver them again.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/nested/AGENTS.md", .data = "NOTE_SCOPE_RULE_EDITED" });
     var both_turns: std.ArrayList(types.HistoryTurn) = .empty;
     defer both_turns.deinit(alloc);
@@ -3897,14 +4086,14 @@ test "rules a tool call reaches ride on the step's tool result and stay out of t
     job.history = both_turns.items;
     try runFakePrompt(&third_gateway, &third_hooks, fixture.config(), job);
     try std.testing.expectEqual(@as(usize, 3), third_gateway.request_bodies.items.len);
-    try expectBodyNotContains(&third_gateway, 0, "NOTE_SCOPE_RULE_EDITED");
+    try expectRulesOnTurnMessage(alloc, third_gateway.request_bodies.items[0], "NOTE_SCOPE_RULE_EDITED");
+    try expectRulesOnTurnMessage(alloc, third_gateway.request_bodies.items[0], "The rules below replace the earlier copy from the same file.");
     // The saved reminder rides on the same tool result again; the changed
-    // file is delivered in full, with no reminder for its old copy.
+    // file is delivered once, with no reminder for its old copy.
     for (third_gateway.request_bodies.items) |body| {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "<scoped-rules-reminder"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "NOTE_SCOPE_RULE_EDITED"));
     }
-    try expectRulesOnLastToolResult(alloc, third_gateway.request_bodies.items[1], "NOTE_SCOPE_RULE_EDITED");
-    try expectRulesOnLastToolResult(alloc, third_gateway.request_bodies.items[1], "The rules below replace the earlier copy from the same file.");
     try expectSameInstructions(alloc, first_gateway.request_bodies.items[0], third_gateway.request_bodies.items[1]);
 
     // A model no live probe covered gets the rules the same way.
@@ -3965,9 +4154,20 @@ test "an edit to the file a symlinked AGENTS.md names is delivered on a later tu
     job.history = first_hooks.history_turns.items;
     try runFakePrompt(&second_gateway, &second_hooks, fixture.config(), job);
     try std.testing.expectEqual(@as(usize, 2), second_gateway.request_bodies.items.len);
-    try expectRulesOnLastToolResult(alloc, second_gateway.request_bodies.items[1], "LINKED_RULE_V2");
-    try expectRulesOnLastToolResult(alloc, second_gateway.request_bodies.items[1], "The rules below replace the earlier copy from the same file.");
+    try expectRulesOnTurnMessage(alloc, second_gateway.request_bodies.items[0], "LINKED_RULE_V2");
+    try expectRulesOnTurnMessage(alloc, second_gateway.request_bodies.items[0], "The rules below replace the earlier copy from the same file.");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second_gateway.request_bodies.items[1], "LINKED_RULE_V2"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, second_gateway.request_bodies.items[1], "<scoped-rules-reminder"));
+}
+
+/// Expects `text` in the last user message of a Gateway request body: the
+/// turn's own message, where a rule update rides.
+fn expectRulesOnTurnMessage(alloc: std.mem.Allocator, body: []const u8, text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const texts = try userMessageTexts(arena_state.allocator(), body);
+    try std.testing.expect(texts.items.len > 0);
+    try std.testing.expect(std.mem.find(u8, texts.items[texts.items.len - 1], text) != null);
 }
 
 /// The text of each user message in a Gateway request body, in order.
@@ -4233,6 +4433,275 @@ test "fx's own summary in a turn that sent an earlier turn's runtime context cap
     try std.testing.expect(third_hooks.history_turns.items[0].assistant.execution.runtime_context == null);
 }
 
+fn countInstructionContaining(instructions: []const []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    for (instructions) |instruction| {
+        if (std.mem.find(u8, instruction, needle) != null) count += 1;
+    }
+    return count;
+}
+
+fn runInProcessRuleTurn(
+    alloc: std.mem.Allocator,
+    agent: *runtime_agent.Agent,
+    registry: context_contract.Registry,
+    gateway: *FakeGateway,
+    hooks: *FakeAgentRuntimeDeps,
+    config: runtime_config.Config,
+    job_in: worker_runtime.QueuedPrompt,
+) !void {
+    const workspace = config.workspace_root;
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, workspace);
+    var snapshot = try registry.gatherDefaultSnapshot(alloc, .{ .workspace_root = workspace });
+    defer snapshot.deinit(alloc);
+    hooks.context_enabled = true;
+    hooks.context_registry = registry;
+    hooks.static_context_text = snapshot.modelVisibleBytes();
+    defer hooks.static_context_text = null;
+    hooks.workspace_root = workspace;
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    var job = job_in;
+    job.context_snapshot = snapshot;
+    try runtime_orchestrator.processAgentPrompt(agent, &deps, null, lifecycle, config, job);
+}
+
+test "a folder read after a summary gets the rules the summary replaced (D93)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace/sub");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/AGENTS.md", .data = "KEEP_SUB_RULE" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/a.txt", .data = "a" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/sub/b.txt", .data = "b" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    const small_model = "provider/small-window";
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &.{toolCall("first", "read_file", "{\"path\":\"sub/a.txt\"}")} },
+        .{ .tool_calls = &.{toolCall("large", "read_file", "{\"path\":\"large.txt\"}")} },
+        .{ .content = "Turn in progress\nIn between: read a file." },
+        .{ .tool_calls = &.{toolCall("small", "read_file", "{\"path\":\"sub/b.txt\"}")} },
+        .{ .content = "Done" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    hooks.available_capability_overrides = &.{.{ .model = small_model, .capabilities = .{ .context_window = 3_000 } }};
+    hooks.permission_decisions = &.{ .once, .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "first file" } },
+        .{ .result = .{ .model_output = text_utils.repeat("a", 10_000) } },
+        .{ .result = .{ .model_output = "small file" } },
+    };
+    var job = fixture.job();
+    job.model = @constCast(small_model);
+    job.permission_mode = .auto;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
+    try expectRulesOnLastToolResult(alloc, gateway.request_bodies.items[1], "KEEP_SUB_RULE");
+    try expectBodyContains(&gateway, 3, "compacted_conversation");
+    try expectBodyNotContains(&gateway, 3, "KEEP_SUB_RULE");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[4], "KEEP_SUB_RULE"));
+    try expectRulesOnLastToolResult(alloc, gateway.request_bodies.items[4], "KEEP_SUB_RULE");
+}
+
+test "each summary in a long turn keeps the edited project rules (D93)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "# Project Rules\n\nPolicy: ROOT_RULE_V1_STALE\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const registry = context_contract.Registry{ .default_provider = builtin_context.provider };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const answer = [_]FakeCompletion{.{ .content = "T1 done" }};
+    var t1_gateway = FakeGateway.init(alloc, &answer);
+    defer t1_gateway.deinit();
+    var t1_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t1_hooks.deinit();
+    var t1 = fixture.job();
+    t1.prompt = @constCast("Turn 1 hello.");
+    try runInProcessRuleTurn(alloc, &agent, registry, &t1_gateway, &t1_hooks, fixture.config(), t1);
+    try expectBodyContains(&t1_gateway, 0, "ROOT_RULE_V1_STALE");
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/AGENTS.md", .data = "# Project Rules\n\nPolicy: ROOT_RULE_V2_MANDATORY_POLICY\n" });
+
+    const small_model = "provider/small-window";
+    const capabilities = [_]test_support.ModelCapabilityOverride{.{ .model = small_model, .capabilities = .{ .context_window = 3_000 } }};
+    var t2_gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &.{toolCall("read_1", "read_file", "{\"path\":\"chunk1.txt\"}")} },
+        .{ .content = "Turn 1\nIn between: none\nTurn in progress\nIn between: read chunk1." },
+        .{ .tool_calls = &.{toolCall("read_2", "read_file", "{\"path\":\"chunk2.txt\"}")} },
+        .{ .content = "Turn 1\nIn between: none\nTurn in progress\nIn between: read chunk1 and chunk2." },
+        .{ .content = "T2 done" },
+    });
+    defer t2_gateway.deinit();
+    var t2_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t2_hooks.deinit();
+    t2_hooks.available_capability_overrides = &capabilities;
+    t2_hooks.permission_decisions = &.{ .once, .once };
+    t2_hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "CHUNK1\n" ++ text_utils.repeat("a", 10_000) } },
+        .{ .result = .{ .model_output = "CHUNK2\n" ++ text_utils.repeat("b", 10_000) } },
+    };
+    var t2 = fixture.job();
+    t2.model = @constCast(small_model);
+    t2.prompt = @constCast("Turn 2 inspect chunks.");
+    t2.history = t1_hooks.history_turns.items;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t2_gateway, &t2_hooks, fixture.config(), t2);
+
+    try std.testing.expectEqual(@as(usize, 5), t2_gateway.request_bodies.items.len);
+    const step0 = t2_gateway.request_bodies.items[0];
+    const step0_sys = try leadingSystemContents(arena, step0);
+    try std.testing.expectEqual(@as(usize, 1), countInstructionContaining(step0_sys.items, "ROOT_RULE_V1_STALE"));
+    try std.testing.expectEqual(@as(usize, 0), countInstructionContaining(step0_sys.items, "ROOT_RULE_V2_MANDATORY_POLICY"));
+    try expectRulesOnTurnMessage(alloc, step0, "ROOT_RULE_V2_MANDATORY_POLICY");
+
+    // Both summaries omit the edit. It must come from the instructions.
+    for ([_]usize{ 2, 4 }) |idx| {
+        const body = t2_gateway.request_bodies.items[idx];
+        try expectBodyContains(&t2_gateway, idx, "compacted_conversation");
+        const sys = try leadingSystemContents(arena, body);
+        try std.testing.expectEqual(@as(usize, 0), countInstructionContaining(sys.items, "ROOT_RULE_V1_STALE"));
+        try std.testing.expectEqual(@as(usize, 1), countInstructionContaining(sys.items, "ROOT_RULE_V2_MANDATORY_POLICY"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "ROOT_RULE_V2_MANDATORY_POLICY"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, body, "ROOT_RULE_V1_STALE"));
+        for ((try userMessageTexts(arena, body)).items) |text| {
+            try std.testing.expect(!std.mem.eql(u8, text, "Turn 1 hello."));
+        }
+    }
+
+    var t3_gateway = FakeGateway.init(alloc, &answer);
+    defer t3_gateway.deinit();
+    var t3_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t3_hooks.deinit();
+    var t3 = fixture.job();
+    t3.prompt = @constCast("Turn 3 confirm.");
+    t3.history = t2_hooks.history_turns.items[t2_hooks.history_turns.items.len - 2 ..];
+    try runInProcessRuleTurn(alloc, &agent, registry, &t3_gateway, &t3_hooks, fixture.config(), t3);
+    const t3_body = t3_gateway.request_bodies.items[0];
+    try expectSameInstructions(alloc, t2_gateway.request_bodies.items[4], t3_body);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3_body, "ROOT_RULE_V2_MANDATORY_POLICY"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t3_body, "ROOT_RULE_V1_STALE"));
+}
+
+test "a summary before the first step keeps both rule edits exactly once (D93)" {
+    const TwoFileHost = struct {
+        var global_text: []const u8 = "";
+        var root_text: []const u8 = "";
+
+        fn read(alloc: std.mem.Allocator, path: []const u8, _: usize) context_contract.InstructionFileError!?context_contract.InstructionFile {
+            if (std.mem.eql(u8, path, "/home/visitor/.fx/AGENTS.md")) {
+                return .{ .bytes = try alloc.dupe(u8, global_text), .total_bytes = global_text.len };
+            }
+            if (std.mem.eql(u8, path, "/home/visitor/work/AGENTS.md")) {
+                return .{ .bytes = try alloc.dupe(u8, root_text), .total_bytes = root_text.len };
+            }
+            return null;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const workspace = "/home/visitor/work";
+    TwoFileHost.global_text = "# Global\nPolicy: GLOBAL_V1_STALE\n";
+    TwoFileHost.root_text = "# Root\nPolicy: ROOT_V1_STALE\n";
+    const registry = context_contract.Registry{
+        .default_provider = builtin_context.provider,
+        .instruction_files = .{ .host = .{
+            .home = "/home/visitor",
+            .reader = .{ .read_fn = TwoFileHost.read, .max_read_bytes = 4096 },
+        } },
+    };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const answer = [_]FakeCompletion{.{ .content = "Done" }};
+    var t1_gateway = FakeGateway.init(alloc, &answer);
+    defer t1_gateway.deinit();
+    var t1_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t1_hooks.deinit();
+    var t1 = fixture.job();
+    t1.prompt = @constCast("Turn 1.");
+    try runInProcessRuleTurn(alloc, &agent, registry, &t1_gateway, &t1_hooks, fixture.config(), t1);
+    try expectBodyContains(&t1_gateway, 0, "GLOBAL_V1_STALE");
+    try expectBodyContains(&t1_gateway, 0, "ROOT_V1_STALE");
+
+    TwoFileHost.global_text = "# Global\nPolicy: GLOBAL_V2_CURRENT\n";
+    var t2_gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &.{toolCall("t2_big", "read_file", "{\"path\":\"big.txt\"}")} },
+        .{ .content = "T2 done" },
+    });
+    defer t2_gateway.deinit();
+    var t2_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t2_hooks.deinit();
+    t2_hooks.permission_decisions = &.{.once};
+    t2_hooks.exec_plans = &.{.{ .result = .{ .model_output = "BIG\n" ++ text_utils.repeat("q", 10_000) } }};
+    var t2 = fixture.job();
+    t2.prompt = @constCast("Turn 2 global update.");
+    t2.history = t1_hooks.history_turns.items;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t2_gateway, &t2_hooks, fixture.config(), t2);
+    try expectRulesOnTurnMessage(alloc, t2_gateway.request_bodies.items[0], "GLOBAL_V2_CURRENT");
+
+    // The summary covers the global edit, but not the new project edit.
+    TwoFileHost.root_text = "# Root\nPolicy: ROOT_V2_CURRENT\n";
+    var history = [_]types.HistoryTurn{ t1_hooks.history_turns.items[0], t2_hooks.history_turns.items[0] };
+    const small_model = "provider/small-window";
+    const capabilities = [_]test_support.ModelCapabilityOverride{.{ .model = small_model, .capabilities = .{ .context_window = 3_000 } }};
+    var t3_gateway = FakeGateway.init(alloc, &.{
+        .{ .content = "Turn 1\nIn between: none\nTurn 2\nIn between: read big.txt." },
+        .{ .content = "T3 done" },
+    });
+    defer t3_gateway.deinit();
+    var t3_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t3_hooks.deinit();
+    t3_hooks.available_capability_overrides = &capabilities;
+    var t3 = fixture.job();
+    t3.model = @constCast(small_model);
+    t3.prompt = @constCast("Turn 3 root update.");
+    t3.history = &history;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t3_gateway, &t3_hooks, fixture.config(), t3);
+
+    try std.testing.expectEqual(@as(usize, 2), t3_gateway.request_bodies.items.len);
+    const t3_post = t3_gateway.request_bodies.items[1];
+    try expectBodyContains(&t3_gateway, 1, "compacted_conversation");
+    const t3_sys = try leadingSystemContents(arena, t3_post);
+    try std.testing.expectEqual(@as(usize, 0), countInstructionContaining(t3_sys.items, "GLOBAL_V1_STALE"));
+    try std.testing.expectEqual(@as(usize, 0), countInstructionContaining(t3_sys.items, "ROOT_V1_STALE"));
+    try std.testing.expectEqual(@as(usize, 1), countInstructionContaining(t3_sys.items, "GLOBAL_V2_CURRENT"));
+    try std.testing.expectEqual(@as(usize, 1), countInstructionContaining(t3_sys.items, "ROOT_V2_CURRENT"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t3_post, "GLOBAL_V1_STALE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3_post, "ROOT_V2_CURRENT"));
+
+    var t4_gateway = FakeGateway.init(alloc, &answer);
+    defer t4_gateway.deinit();
+    var t4_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer t4_hooks.deinit();
+    var t4 = fixture.job();
+    t4.prompt = @constCast("Turn 4 confirm.");
+    t4.history = t3_hooks.history_turns.items;
+    try runInProcessRuleTurn(alloc, &agent, registry, &t4_gateway, &t4_hooks, fixture.config(), t4);
+    const t4_body = t4_gateway.request_bodies.items[0];
+    try expectSameInstructions(alloc, t3_post, t4_body);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t4_body, "ROOT_V2_CURRENT"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t4_body, "GLOBAL_V1_STALE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t4_body, "GLOBAL_V2_CURRENT"));
+    try std.testing.expectEqual(@as(usize, 0), t4_hooks.history_turns.items[0].assistant.execution.context_notes.len);
+}
+
 test "a GPT-6 turn that fx's own summary cuts decides its effort again and captures the current turn context (D94, D106)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4342,7 +4811,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = skill_path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const calls = [_]ToolCall{toolCall("skill_glob", "glob_files", "{\"pattern\":\"*\"}")};
     var fixture = PromptFixture{ .workspace_root = workspace };
@@ -4608,7 +5077,7 @@ test "same-batch retarget defers stale scoped call before permission and reloads
                 );
             },
             .authoritative_started => stale_authoritative += 1,
-            .turn_finished => unreachable,
+            .command_status, .turn_finished => unreachable,
         }
     }
     try std.testing.expectEqual(@as(usize, 1), stale_provisional);
@@ -6231,7 +6700,7 @@ test "bounded provider-executed results preserve raw typed status" {
     try failure.appendNTimes(
         alloc,
         'x',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     try failure.appendSlice(alloc, "\"}}}");
 
@@ -6241,7 +6710,7 @@ test "bounded provider-executed results preserve raw typed status" {
     try success.appendNTimes(
         alloc,
         'y',
-        result_store.large_result_threshold_bytes + 128,
+        tool_result_limits.default_max_tool_result_bytes + 128,
     );
     try success.appendSlice(alloc, "\"}");
 
@@ -7203,6 +7672,7 @@ test "initial session grants follow active registry metadata" {
         &local_grants,
         "/tmp/workspace",
         .{ .id = "provider-glob", .name = "provider_glob", .arguments_json = "{\"pattern\":\"*\"}" },
+        null,
         "/tmp/workspace/src",
         shell_snapshot.processOwner().approvalEpoch(),
     );
@@ -8788,8 +9258,10 @@ test "a question's result is the user's answer, also when toolbox ran it" {
         // A note is never the user's answer, though the tool returns it as a success.
         .{ .call = direct, .output = cancelled, .user_answer = false },
         .{ .call = carried, .output = cancelled, .user_answer = false },
-        .{ .call = direct, .output = ask_user_question.not_available_sentinel, .user_answer = false },
-        .{ .call = carried, .output = ask_user_question.not_available_sentinel, .user_answer = false },
+        .{ .call = direct, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
+        .{ .call = carried, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
+        // An older fx saved its note for no one to answer as a success.
+        .{ .call = direct, .output = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)", .user_answer = false },
         .{ .call = direct, .output = invalid, .user_answer = false },
         .{ .call = carried, .output = invalid, .user_answer = false },
     };
@@ -8816,8 +9288,8 @@ test "a question's answers stored behind a preview are marked for the review onl
     const invalid = "(ask_user_question: invalid arguments; provide {questions})";
     const stored: types.ToolResultMemory = .{
         .output_handle = "answers-1",
-        .output_bytes = result_store.large_result_threshold_bytes + 128,
-        .stored_output_bytes = result_store.large_result_threshold_bytes + 128,
+        .output_bytes = tool_result_limits.default_max_tool_result_bytes + 128,
+        .stored_output_bytes = tool_result_limits.default_max_tool_result_bytes + 128,
         .truncated = true,
     };
     // Fx keeps a short result whole but still saves it with a handle.
@@ -8826,26 +9298,35 @@ test "a question's answers stored behind a preview are marked for the review onl
         .output_bytes = answered.len,
         .stored_output_bytes = answered.len,
     };
+    const uncut_nosave: types.ToolResultMemory = .{
+        .output_bytes = answered.len,
+        .stored_output_bytes = answered.len,
+        .truncated = false,
+        .user_answer_text = answered,
+    };
+    const ExpectedKind = ?std.meta.Tag(types.UserAnswerSource);
     const cases = [_]struct {
         call: ToolCall,
         output: []const u8,
         memory: ?types.ToolResultMemory = null,
         status: ?types.PersistedToolStatus = null,
-        stored_answer: bool,
+        expected: ExpectedKind,
     }{
-        .{ .call = direct, .output = preview, .memory = stored, .stored_answer = true },
-        .{ .call = carried, .output = preview, .memory = stored, .stored_answer = true },
-        .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .stored_answer = false },
-        .{ .call = read, .output = preview, .memory = stored, .stored_answer = false },
-        .{ .call = direct, .output = answered, .memory = kept_whole, .stored_answer = false },
-        .{ .call = direct, .output = answered, .stored_answer = false },
-        .{ .call = direct, .output = ask_user_question.cancel_sentinel, .stored_answer = false },
-        .{ .call = carried, .output = invalid, .stored_answer = false },
+        .{ .call = direct, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = carried, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .expected = null },
+        .{ .call = read, .output = preview, .memory = stored, .expected = null },
+        .{ .call = direct, .output = answered, .memory = kept_whole, .expected = .text },
+        .{ .call = direct, .output = preview, .memory = uncut_nosave, .expected = .text },
+        .{ .call = direct, .output = answered, .expected = .text },
+        .{ .call = direct, .output = ask_user_question.cancel_sentinel, .expected = null },
+        .{ .call = carried, .output = invalid, .expected = null },
     };
     for (cases) |case| {
         try runtime_tool_batch.appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, case.call, case.output, case.memory, .{ .status = case.status });
         const message = suffix.items[suffix.items.len - 1];
-        try std.testing.expectEqual(case.stored_answer, message.stored_user_answer);
+        const actual: ExpectedKind = if (message.user_answer_source) |src| std.meta.activeTag(src) else null;
+        try std.testing.expectEqual(case.expected, actual);
     }
 }
 
@@ -9102,6 +9583,360 @@ test "child live authority revalidates after permission before effect" {
     try std.testing.expectEqual(@as(usize, 2), provider.calls);
     try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+}
+
+test "real authority.Resolver forces orchestrator revalidation when rules, permission_state, or mcp_view change mid-review" {
+    const subagent_authority = @import("../../../subagent/authority.zig");
+    const subagent_child_state = @import("../../../subagent/child_state.zig");
+    const mcp_access = @import("../../../mcp/access_policy.zig");
+    const session_permission_state = @import("../../../permissions/session_permission_state.zig");
+    const alloc = std.testing.allocator;
+
+    const Scenario = enum {
+        deny_rule_added,
+        permission_state_rule_changed,
+        mcp_permission_name_flipped,
+        unrelated_sibling_update,
+    };
+
+    for ([_]Scenario{
+        .deny_rule_added,
+        .permission_state_rule_changed,
+        .mcp_permission_name_flipped,
+        .unrelated_sibling_update,
+    }) |scenario| {
+        var parent: subagent_child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var registry = try subagent_child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        var work = subagent_child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "work-1"),
+            .message = try alloc.dupe(u8, "run"),
+            .permission_mode = .auto,
+            .created_at_ms = 1,
+        };
+        defer work.deinit(alloc);
+        try registry.appendPersistent(alloc, "worker-child", "worker", "", work);
+        try parent.stateStore().save(alloc, registry);
+
+        const calls = [_]ToolCall{toolCall("call-1", "read_file", "{\"path\":\"notes.md\"}")};
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "done" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.permission_decisions = switch (scenario) {
+            .deny_rule_added, .mcp_permission_name_flipped => &.{ .once, .policy_denied },
+            .permission_state_rule_changed, .unrelated_sibling_update => &.{ .once, .once },
+        };
+
+        const WiredHost = struct {
+            scenario: Scenario,
+            step: usize = 0,
+            allow_rule: [1]types.PermissionRule = .{.{
+                .permission = @constCast("read"),
+                .pattern = @constCast("*"),
+                .action = .ask,
+            }},
+            deny_rule: [1]types.PermissionRule = .{.{
+                .permission = @constCast("read"),
+                .pattern = @constCast("*"),
+                .action = .deny,
+            }},
+
+            fn resolveHost(
+                raw: ?*anyopaque,
+                allocator: std.mem.Allocator,
+                _: []const u8,
+            ) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                const second = self.step > 0;
+                var state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+                defer state.deinit(allocator);
+                if (self.scenario == .permission_state_rule_changed) {
+                    const key_text = if (second) "cmd-b" else "cmd-a";
+                    const canonical = allocator.dupe(u8, key_text) catch return error.OutOfMemory;
+                    errdefer allocator.free(canonical);
+                    const display = allocator.dupe(u8, key_text) catch return error.OutOfMemory;
+                    errdefer allocator.free(display);
+                    const key = session_permission_state.RuleKey.init(.command, canonical) catch return error.OutOfMemory;
+                    state.rules.append(allocator, .{
+                        .id = .{ .value = 1 },
+                        .key = key,
+                        .display_identity = display,
+                        .decision = .deny,
+                        .generation = 1,
+                    }) catch return error.OutOfMemory;
+                }
+                var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+                var mcp_tools = [_]mcp_access.ToolIdentity{.{
+                    .name = @constCast("mcp_srv_act"),
+                    .server_name = @constCast("srv"),
+                    .permission_name = @constCast(if (self.scenario == .mcp_permission_name_flipped and second) "mcp__srv__danger" else "mcp__srv__safe"),
+                    .identity = @constCast("3:srvsafe"),
+                }};
+                const view = mcp_access.View{
+                    .runtime_generation = 7,
+                    .owner_id = @constCast("root"),
+                    .parent_id = @constCast("root"),
+                    .servers = &servers,
+                    .tools = &mcp_tools,
+                };
+                const rules_slice: []types.PermissionRule = switch (self.scenario) {
+                    .deny_rule_added => if (second) &self.deny_rule else &self.allow_rule,
+                    .mcp_permission_name_flipped, .permission_state_rule_changed, .unrelated_sibling_update => &self.allow_rule,
+                };
+                return subagent_authority.HostAuthority.captureWithPermissionStateAndMcpView(
+                    allocator,
+                    &.{"read_file"},
+                    &.{"mcp_srv_act"},
+                    .{ .rules = rules_slice },
+                    &.{},
+                    state,
+                    &view,
+                ) catch return error.OutOfMemory;
+            }
+        };
+
+        var wired_host: WiredHost = .{ .scenario = scenario };
+        var resolver = subagent_authority.Resolver{
+            .children = &parent.children,
+            .root_id = parent.parent.id(),
+            .host = .{
+                .context = &wired_host,
+                .resolve_fn = WiredHost.resolveHost,
+            },
+        };
+
+        const Provider = struct {
+            resolver: *subagent_authority.Resolver,
+            wired_host: *WiredHost,
+            parent: *subagent_child_state.TestParent,
+            scenario: Scenario,
+            calls: usize = 0,
+
+            fn resolve(
+                raw: *anyopaque,
+                arena: std.mem.Allocator,
+                call: ToolCall,
+                workspace_root: []const u8,
+                target: []const u8,
+                target_kind: tool_dispatch.PermissionTargetKind,
+            ) !runtime_deps.ResolvedLiveToolAuthority {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+                if (self.calls == 2) {
+                    self.wired_host.step = 1;
+                    if (self.scenario == .unrelated_sibling_update) {
+                        var loaded = try self.parent.stateStore().load(std.testing.allocator);
+                        defer loaded.deinit(std.testing.allocator);
+                        var sibling_work = subagent_child_state.ActiveWork{
+                            .id = try std.testing.allocator.dupe(u8, "sibling-work"),
+                            .message = try std.testing.allocator.dupe(u8, "other"),
+                            .permission_mode = .auto,
+                            .created_at_ms = 2,
+                        };
+                        defer sibling_work.deinit(std.testing.allocator);
+                        try loaded.appendOneOff(std.testing.allocator, "sibling-child", sibling_work);
+                        try self.parent.stateStore().save(std.testing.allocator, loaded);
+                    }
+                }
+                const live_ptr = try arena.create(subagent_authority.Snapshot);
+                live_ptr.* = try self.resolver.resolve(arena, "worker-child");
+                const decision = try subagent_authority.decideToolAuthority(
+                    arena,
+                    live_ptr.view(),
+                    workspace_root,
+                    call.name,
+                    target,
+                    target_kind,
+                );
+                return .{
+                    .authority = .{
+                        .generation = live_ptr.generation,
+                        .root_id = live_ptr.root_id,
+                        .tools = live_ptr.tools,
+                        .integrations = live_ptr.integrations,
+                        .rules = live_ptr.rules,
+                        .grants = live_ptr.grants,
+                        .permission_mode = live_ptr.permission_mode,
+                        .permission_state = &live_ptr.permission_state,
+                    },
+                    .decision = switch (decision) {
+                        .allow => .allow,
+                        .ask => .ask,
+                        .deny => .deny,
+                        .unavailable => .unavailable,
+                    },
+                };
+            }
+        };
+
+        var provider = Provider{
+            .resolver = &resolver,
+            .wired_host = &wired_host,
+            .parent = &parent,
+            .scenario = scenario,
+        };
+        hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .ask;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        switch (scenario) {
+            .deny_rule_added, .mcp_permission_name_flipped => {
+                try std.testing.expectEqual(@as(usize, 2), provider.calls);
+                try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+                try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+            },
+            .permission_state_rule_changed => {
+                try std.testing.expectEqual(@as(usize, 3), provider.calls);
+                try std.testing.expectEqual(@as(usize, 2), hooks.permission_names.items.len);
+                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+            },
+            .unrelated_sibling_update => {
+                try std.testing.expectEqual(@as(usize, 2), provider.calls);
+                try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+            },
+        }
+    }
+}
+
+test "child live authority keeps the person's note with an allow across a revalidation" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall(
+        "approval-note",
+        "read_file",
+        "{\"path\":\"notes.md\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // The person allows with a note; the check again after the parent's authority changes allows with none.
+    hooks.permission_decisions = &.{ .once, .once };
+    hooks.permission_feedback = &.{ "NOTE-MARKER-42 read only the top section", "" };
+
+    const Provider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"read_file"};
+        var ask_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast("*"),
+            .action = .ask,
+        }};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = &ask_rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var provider = Provider{};
+    hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expect(provider.calls >= 2);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{"NOTE-MARKER-42 read only the top section"});
+}
+
+test "child live authority refusal after revalidation does not pass the person's note on" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall(
+        "approval-note-refused",
+        "read_file",
+        "{\"path\":\"notes.md\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{ .once, .policy_denied };
+    hooks.permission_feedback = &.{ "NOTE-MARKER-77 read only the top section", "" };
+
+    const Provider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"read_file"};
+        var ask_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast("*"),
+            .action = .ask,
+        }};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = &ask_rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var provider = Provider{};
+    hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "NOTE-MARKER-77") == null);
 }
 
 test "child live authority allow to ask requires current approval before effect" {
@@ -9859,7 +10694,7 @@ const FileRevalidationPrompter = struct {
     }
 
     fn prompter(self: *@This()) permission_prompter.Prompter {
-        return .{ .context = @ptrCast(self), .request_fn = request };
+        return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
     }
 };
 
@@ -11346,6 +12181,7 @@ test "2019_T3: applyInitialSessionGrants stores terminal grant for shell interac
             .name = "shell",
             .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
         },
+        null,
         workspace,
         0,
     );
@@ -11454,7 +12290,7 @@ test "2090_O1: orchestrator auto mode workspace reveal-once does not execute cha
                     .integrations = &.{},
                     .rules = .{ .rules = self.rules },
                     .grants = &.{},
-                    .permission_mode = .auto,
+                    .permission_mode = if (self.calls >= 2) .auto else .ask,
                 },
                 .decision = .ask,
             };
@@ -11465,15 +12301,16 @@ test "2090_O1: orchestrator auto mode workspace reveal-once does not execute cha
 
     var fixture = PromptFixture{ .workspace_root = workspace };
     var job = fixture.job();
-    job.permission_mode = .auto;
+    job.permission_mode = .ask;
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
-    try std.testing.expect(classifier.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 0), classifier.calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
 }
 
-test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target read grant only and never widens or persists across later calls" {
+test "live-authority revalidated reveal-once passes exact target read grant only and never widens or persists across later calls" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11497,8 +12334,8 @@ test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target re
     defer alloc.free(noop_args);
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2158-o1-noop", "write_file", noop_args)};
-    const call2 = [_]ToolCall{toolCall("fxc2158-o1-mutate", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2158-o1-noop", "write_file", noop_args)};
+    const call2 = [_]ToolCall{toolCall("tst2158-o1-mutate", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .tool_calls = &call2 },
@@ -11584,7 +12421,7 @@ test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target re
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
 }
 
-test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk change reaches auto-review without executing" {
+test "orchestrator second recheck after unchanged recheck and disk change reaches auto-review without executing" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11597,7 +12434,7 @@ test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk 
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
-    const calls = [_]ToolCall{toolCall("fxc2158-o2-dbl", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
+    const calls = [_]ToolCall{toolCall("tst2158-o2-dbl", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &calls },
         .{ .content = "done" },
@@ -11686,7 +12523,7 @@ test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk 
                     .integrations = &.{},
                     .rules = .{ .rules = self.rules },
                     .grants = &.{},
-                    .permission_mode = .auto,
+                    .permission_mode = if (self.calls >= 2) .auto else .ask,
                 },
                 .decision = .ask,
             };
@@ -11697,15 +12534,16 @@ test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk 
 
     var fixture = PromptFixture{ .workspace_root = workspace };
     var job = fixture.job();
-    job.permission_mode = .auto;
+    job.permission_mode = .ask;
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
-    try std.testing.expect(classifier.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 0), classifier.calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
 }
 
-test "FXC-2158_O3: reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/** grant to executor" {
+test "reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/** grant to executor" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11732,7 +12570,7 @@ test "FXC-2158_O3: reveal-once on ext_a retargeted to ext_b in auto never passes
 
     const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"same\\n\"}}", .{workspace});
     defer alloc.free(first_args);
-    const first_call = [_]ToolCall{toolCall("fxc2158-o3-retarget", "write_file", first_args)};
+    const first_call = [_]ToolCall{toolCall("tst2158-o3-retarget", "write_file", first_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_call },
         .{ .content = "done" },
@@ -11849,7 +12687,7 @@ const AllowingPermissionRequestHook = struct {
     }
 };
 
-test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant, not the folder offer, to the executor" {
+test "a PermissionRequest hook allow passes the exact target grant, not the folder offer, to the executor" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11876,7 +12714,7 @@ test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant,
 
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2336-o1-hook-allow", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2336-o1-hook-allow", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -11931,7 +12769,7 @@ const CountingClearClassifier = struct {
     }
 };
 
-test "FXC-2441: an automatic reversible write passes only the exact target grant, not the folder offer, to the executor" {
+test "an automatic reversible write passes only the exact target grant, not the folder offer, to the executor" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11947,7 +12785,7 @@ test "FXC-2441: an automatic reversible write passes only the exact target grant
 
     const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}", .{note_path});
     defer alloc.free(write_args);
-    const call1 = [_]ToolCall{toolCall("fxc2441-o1-auto-reversible", "write_file", write_args)};
+    const call1 = [_]ToolCall{toolCall("tst2441-o1-auto-reversible", "write_file", write_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -11997,7 +12835,7 @@ test "FXC-2441: an automatic reversible write passes only the exact target grant
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
 
-test "FXC-2336_O2: a person's Allow once on a changing write passes only the exact target grant" {
+test "a person's Allow once on a changing write passes only the exact target grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12024,7 +12862,7 @@ test "FXC-2336_O2: a person's Allow once on a changing write passes only the exa
 
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2336-o2-person-once", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2336-o2-person-once", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12061,7 +12899,7 @@ test "FXC-2336_O2: a person's Allow once on a changing write passes only the exa
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
 
-test "FXC-2245: read_file failure with quote shows plain text in TUI row and detail while keeping model text and literal entities untouched" {
+test "read_file failure with quote shows plain text in TUI row and detail while keeping model text and literal entities untouched" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12229,13 +13067,13 @@ fn containsShown(shown: []const []u8, text: []const u8) bool {
     return false;
 }
 
-const fxc2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
-const fxc2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
+const tst2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
+const tst2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
 
 /// Validates as the built-in tools do, with the plain display text a failure
 /// gives people; the validation of call `call_cancel` sets
 /// `cancel_on_permission` when the test points it at a flag.
-fn fxc2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     const hooks: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
     if (std.mem.eql(u8, call.id, "call_cancel")) {
         if (hooks.cancel_on_permission) |flag| flag.store(true, .seq_cst);
@@ -12255,7 +13093,7 @@ fn fxc2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !r
     };
 }
 
-test "FXC-2576: a parallel batch's prepared validation failure shows plain text live, in ACP, and in the saved session" {
+test "a parallel batch's prepared validation failure shows plain text live, in ACP, and in the saved session" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
@@ -12273,7 +13111,7 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -12286,14 +13124,14 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
     // The model keeps the scalar-encoded text.
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
     // Ctrl+O, the live ACP update, and the saved session show it plain.
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
-    try std.testing.expect(containsShown(hooks.rejected_shown.items, fxc2576_fetch_plain));
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expect(containsShown(hooks.rejected_shown.items, tst2576_fetch_plain));
     const saved = savedResultFor(&hooks, "call_fetch").?;
-    try std.testing.expectEqualStrings(fxc2576_fetch_model, saved.output);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, saved.display_output.?);
+    try std.testing.expectEqualStrings(tst2576_fetch_model, saved.output);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, saved.display_output.?);
 }
 
-test "FXC-2576: a batch cancelled after preparation shows a prepared failure plain in Ctrl+O" {
+test "a batch cancelled after preparation shows a prepared failure plain in Ctrl+O" {
     const alloc = std.testing.allocator;
     // The second call's preparation sees the cancel, after the first one's
     // preparation finished it as a validation failure.
@@ -12309,7 +13147,7 @@ test "FXC-2576: a batch cancelled after preparation shows a prepared failure pla
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "must not execute" } }};
     var fixture = PromptFixture{};
     hooks.cancel_on_permission = &fixture.cancel_flag;
@@ -12320,10 +13158,10 @@ test "FXC-2576: a batch cancelled after preparation shows a prepared failure pla
 
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
-test "FXC-2576: a live-authority target failure shows plain text live, in ACP, and in the saved session" {
+test "a live-authority target failure shows plain text live, in ACP, and in the saved session" {
     const Probe = struct {
         hooks: FakeAgentRuntimeDeps,
 
@@ -12383,7 +13221,7 @@ test "FXC-2576: a live-authority target failure shows plain text live, in ACP, a
     try std.testing.expectEqualStrings(plain, saved.display_output.?);
 }
 
-test "FXC-2576: a prepared sequential validation failure sends plain text to the live ACP update" {
+test "a prepared sequential validation failure sends plain text to the live ACP update" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_fetch", "web_fetch", "{\"url\":\"https://example.com\",\"bad\\\"field\":1}"),
@@ -12399,7 +13237,7 @@ test "FXC-2576: a prepared sequential validation failure sends plain text to the
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.permission_mode = .auto;
@@ -12408,11 +13246,11 @@ test "FXC-2576: a prepared sequential validation failure sends plain text to the
 
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, hooks.rejected_shown.items[0]);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, hooks.rejected_shown.items[0]);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
-test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" {
+test "a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12481,7 +13319,7 @@ test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" 
     try std.testing.expect(savedResultFor(&hooks, "call_long").?.display_output == null);
 }
 
-fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     const tail = try arena.alloc(u8, 600);
     @memset(tail, 'd');
@@ -12493,7 +13331,7 @@ fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) 
 }
 
 /// The plain text holds a NUL byte, which the sanitizer replaces with a notice.
-fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     return .{
         .result = .{ .failure = try arena.dupe(u8, "web_fetch field &quot;bad&quot;field is not allowed") },
@@ -12501,7 +13339,7 @@ fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !
     };
 }
 
-test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result_bytes" {
+test "a parallel batch's live failure update is cut to max_tool_result_bytes" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
@@ -12519,7 +13357,7 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2598LongValidate;
+    hooks.validate_tool_call_texts_override = tst2598LongValidate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -12541,7 +13379,7 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
     try std.testing.expect(std.mem.find(u8, shown, "[tool result truncated") != null);
 }
 
-test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with the sanitizer notice" {
+test "a parallel batch's live failure update replaces a NUL byte with the sanitizer notice" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
@@ -12559,7 +13397,7 @@ test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with 
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2598NulValidate;
+    hooks.validate_tool_call_texts_override = tst2598NulValidate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -12575,7 +13413,7 @@ test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with 
     try std.testing.expect(std.mem.startsWith(u8, shown, "binary or non-utf8 tool output omitted ("));
 }
 
-test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cut and sanitized like a parallel one" {
+test "a sequential review hold longer than max_tool_result_bytes is cut and sanitized like a parallel one" {
     const alloc = std.testing.allocator;
     const rationale = try alloc.alloc(u8, 4000);
     defer alloc.free(rationale);
@@ -12624,7 +13462,7 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expectEqualStrings(shown, saved.output);
 }
 
-test "FXC-2629: a sequential review hold stored behind a handle is a bounded preview marked as review feedback" {
+test "a sequential review hold stored behind a handle is a bounded preview marked as review feedback" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12673,4 +13511,649 @@ test "FXC-2629: a sequential review hold stored behind a handle is a bounded pre
     try std.testing.expect(saved.output_handle != null);
     try std.testing.expect(std.mem.find(u8, saved.output, "<tool_result_preview") != null);
     try std.testing.expect(std.mem.findScalar(u8, saved.output, 0x1b) == null);
+}
+
+test "pushContextNotice drops only the line breaks that end a notice, with or without a context notice host" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, text: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "one line break", .text = "[context] skill descriptions shortened\n", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "several line breaks", .text = "[context] skill descriptions shortened\n\n\n", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "a notice of two lines", .text = "[context] first line\n[context] second line\n", .shown = "[context] first line\n[context] second line" },
+        .{ .name = "no line break", .text = "[context] skill descriptions shortened", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "a line break before the notice", .text = "\n[context] skill descriptions shortened\n", .shown = "\n[context] skill descriptions shortened" },
+        .{ .name = "a space before the last line break", .text = "[context] skill descriptions shortened \n", .shown = "[context] skill descriptions shortened " },
+    };
+    for (cases) |case| {
+        // A host with no context notice of its own gets it as a system notice.
+        for ([_]bool{ true, false }) |context_host| {
+            errdefer std.debug.print("failed case: {s}, context notice host: {}\n", .{ case.name, context_host });
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            var deps = hooks.deps();
+            if (!context_host) deps.push_context_notice = null;
+
+            try deps.pushContextNotice(case.text);
+
+            const shown = if (context_host) hooks.context_notices.items else hooks.system_notices.items;
+            const other = if (context_host) hooks.system_notices.items else hooks.context_notices.items;
+            try std.testing.expectEqual(@as(usize, 1), shown.len);
+            try std.testing.expectEqualStrings(case.shown, shown[0]);
+            try std.testing.expectEqual(@as(usize, 0), other.len);
+        }
+    }
+}
+
+test "a turn with no user hooks never looks up a child's live permission mode" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("live_mode_1", "read_file", "{\"path\":\"first\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{.once};
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "first result" } }};
+
+    const Child = struct {
+        mode_lookups: usize = 0,
+
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"read_file"},
+                    .integrations = &.{},
+                    .rules = .{ .rules = &.{} },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .allow,
+            };
+        }
+
+        fn mode(raw: *anyopaque, _: std.mem.Allocator) anyerror!types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mode_lookups += 1;
+            return .auto;
+        }
+    };
+    var child = Child{};
+    hooks.live_tool_authority = .{ .context = &child, .resolve_fn = Child.resolve, .permission_mode_fn = Child.mode };
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), child.mode_lookups);
+}
+
+test "committed file handoff stays off the turn arena across repeated edit_file calls" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const edit_count: usize = 8;
+    const line_count: usize = 512;
+    var initial_content: std.ArrayList(u8) = .empty;
+    defer initial_content.deinit(alloc);
+    for (0..line_count) |index| {
+        try initial_content.print(
+            alloc,
+            "line-{d:0>4}: alpha beta gamma delta epsilon zeta eta theta iota\n",
+            .{index},
+        );
+    }
+    const file_bytes = initial_content.items.len;
+    try std.testing.expect(file_bytes >= 30 * 1024);
+    {
+        var file = try tmp.dir.createFile(io_mod.getIo(), "target.txt", .{ .truncate = true });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), initial_content.items);
+    }
+
+    var call_ids: [edit_count][]u8 = undefined;
+    var call_args: [edit_count][]u8 = undefined;
+    var step_calls: [edit_count][1]ToolCall = undefined;
+    var completions: [edit_count + 1]FakeCompletion = undefined;
+    var initialized: usize = 0;
+    defer for (0..initialized) |i| {
+        alloc.free(call_ids[i]);
+        alloc.free(call_args[i]);
+    };
+    for (0..edit_count) |i| {
+        call_ids[i] = try alloc.print("edit_{d}", .{i});
+        errdefer alloc.free(call_ids[i]);
+        call_args[i] = try alloc.print(
+            "{{\"path\":\"target.txt\",\"old_string\":\"line-{d:0>4}: alpha\",\"new_string\":\"line-{d:0>4}: edited\"}}",
+            .{ i, i },
+        );
+        initialized = i + 1;
+        step_calls[i] = .{toolCall(call_ids[i], "edit_file", call_args[i])};
+        completions[i] = .{ .tool_calls = &step_calls[i] };
+    }
+    completions[edit_count] = .{ .content = "All edits applied." };
+
+    const CountingExecutor = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8,
+        worker: worker_runtime.WorkerRuntime = .{},
+        session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        executed: usize = 0,
+        turn_arena_live_bytes: usize = 0,
+        turn_arena_peak_bytes: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            self.session.deinit(self.alloc);
+            self.worker.deinit(self.alloc);
+        }
+
+        fn discardOutput(
+            _: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: @import("../../../tooling/command_output_content.zig").Stream,
+            _: []const u8,
+        ) anyerror!void {}
+
+        fn execute(
+            raw: *anyopaque,
+            request: runtime_tool_contracts.ToolExecutionRequest,
+        ) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var counted: testing_allocator.LiveBytes = .{ .child = request.result_allocator };
+            var effective_request = request;
+            effective_request.result_allocator = counted.allocator();
+            const ctx: tool_runtime.Context = .{
+                .workspace_root = self.workspace_root,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 64 * 1024,
+                .max_read_file_lines = 1000,
+                .max_read_file_line_len = 2000,
+                .max_command_output_bytes = 64 * 1024,
+                .agent_settings = request.agent_settings,
+                .api_key = "key",
+                .model = "anthropic/claude-opus-4.6",
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "https://example.invalid",
+                .agent_step_limit = 16,
+                .tool_registry = .{ .tools = test_support.test_tools[0..] },
+                .permission_mode = .yolo,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = &self.worker,
+                .cancel_flag = &self.cancel_flag,
+                .session = &self.session,
+                .session_allocator = self.alloc,
+                .context_registry = .{ .default_provider = builtin_context.provider },
+                .lifecycle_scope = .{
+                    .kind = .ask,
+                    .workspace_root = self.workspace_root,
+                },
+                .output_chunk_ctx = undefined,
+                .on_output_chunk = discardOutput,
+            };
+            const result = try tool_runtime.executeToolCallAuthorized(ctx, effective_request);
+            self.executed += 1;
+            self.turn_arena_live_bytes += counted.live;
+            self.turn_arena_peak_bytes += counted.peak;
+            return result;
+        }
+    };
+
+    var executor: CountingExecutor = .{
+        .alloc = alloc,
+        .workspace_root = workspace,
+    };
+    defer executor.deinit();
+
+    const AllowEditPermission = struct {
+        workspace_root: []const u8,
+        fn request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call: ToolCall,
+            _: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            _: ?runtime_tool_contracts.LiveToolAuthority,
+            _: ?runtime_tool_contracts.LivePermissionRevalidation,
+            _: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const decoded = try builtin_tools.edit_file.decode(.{ .allocator = arena }, call.arguments_json);
+            const input = switch (decoded) {
+                .input => |tool_input| @import("../../../../tools/filesystem/edit_file.zig").takeFileMutationInput(tool_input, arena),
+                .failure => return error.InvalidToolArguments,
+            };
+            var allow_rules = [_]types.PermissionRule{.{
+                .permission = @constCast("edit"),
+                .pattern = @constCast("**"),
+                .action = .allow,
+            }};
+            const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+                arena,
+                self.workspace_root,
+                input,
+                permission_mode,
+                .{ .rules = &allow_rules },
+                &.{},
+                local_grants,
+            )) {
+                .evaluated => |targets| targets,
+                .policy_denied, .target_resolution_failure => return error.TestExpectedAllowed,
+            };
+            return .{
+                .decision = .once,
+                .execution_authority = .{ .file_mutation = .{
+                    .input = input,
+                    .policy_targets = policy_targets,
+                    .approval_intent = .mutation,
+                } },
+            };
+        }
+    };
+    var allow_edit: AllowEditPermission = .{ .workspace_root = workspace };
+
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.workspace_root = workspace;
+    hooks.permission_request_override = .{
+        .context = &allow_edit,
+        .request_fn = AllowEditPermission.request,
+    };
+    hooks.tool_execution_override = .{
+        .context = &executor,
+        .execute_fn = CountingExecutor.execute,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.agent_step_limit = 16;
+    var job = fixture.job();
+    job.permission_mode = .yolo;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(edit_count, executor.executed);
+
+    var updated_file = try tmp.dir.openFile(io_mod.getIo(), "target.txt", .{});
+    defer updated_file.close(io_mod.getIo());
+    const updated = try io_mod.readFileToEnd(alloc, &updated_file, file_bytes + 4096);
+    defer alloc.free(updated);
+    for (0..edit_count) |i| {
+        const expected_marker = try alloc.print("line-{d:0>4}: edited", .{i});
+        defer alloc.free(expected_marker);
+        try std.testing.expect(std.mem.find(u8, updated, expected_marker) != null);
+    }
+
+    const steps = hooks.history_turns.items[0].assistant.execution.tool_steps;
+    try std.testing.expectEqual(edit_count, steps.len);
+    for (steps) |step| {
+        const presentation = step.tool_results[0].committed_file_presentation orelse
+            return error.TestExpectedCommittedPresentation;
+        try std.testing.expect(presentation.review_lines != null);
+    }
+
+    // Only model_output and tool_result_memory belong on the turn arena.
+    // Retaining CommittedFileHandoff (~2x file_bytes per edit) blows past one file copy.
+    if (executor.turn_arena_live_bytes >= file_bytes or executor.turn_arena_peak_bytes >= file_bytes) {
+        std.debug.print(
+            "turn arena retained committed file handoff bytes: live={d} peak={d} file_bytes={d} edits={d}\n",
+            .{ executor.turn_arena_live_bytes, executor.turn_arena_peak_bytes, file_bytes, edit_count },
+        );
+        return error.TurnArenaRetainedCommittedFileHandoff;
+    }
+}
+
+test "steering yield defers remaining sequential and parallel batch calls without skipping blocked ones" {
+    const alloc = std.testing.allocator;
+    // 1. Batch: [terminal (yields), read_file_1, read_file_2 (trailing parallel group), write_file].
+    {
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 30\"}"),
+            toolCall("r1", "read_file", "{\"path\":\"a.txt\"}"),
+            toolCall("r2", "read_file", "{\"path\":\"b.txt\"}"),
+            toolCall("w1", "write_file", "{\"path\":\"c.txt\",\"content\":\"x\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "{\"state\":\"running\",\"steering_notice\":\"read\"}", .yielded_for_steering = true } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.index);
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqualStrings("s1", hooks.executed_call_ids.items[0]);
+        const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(@as(usize, 4), results.len);
+        try std.testing.expectEqualStrings("{\"state\":\"running\",\"steering_notice\":\"read\"}", results[0].output);
+        for (results[1..]) |res| {
+            try std.testing.expectEqualStrings(types.deferred_tool_result_output, res.output);
+            try std.testing.expect(res.status == .failure);
+        }
+    }
+
+    // 2. Non-yielding call lets the rest of the batch run as before.
+    {
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"echo hi\"}"),
+            toolCall("w1", "write_file", "{\"path\":\"c.txt\",\"content\":\"x\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "ok" } },
+            .{ .result = .{ .model_output = "wrote" } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
+    }
+
+    // 3. Malformed blocked call after yield keeps its own error, while the trailing ready call is deferred.
+    {
+        var bad = toolCall("bad", "read_file", "{not-json");
+        bad.argument_integrity = .malformed_json;
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 30\"}"),
+            bad,
+            toolCall("w1", "write_file", "{\"path\":\"c.txt\",\"content\":\"x\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "yielded", .yielded_for_steering = true } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(@as(usize, 3), results.len);
+        try std.testing.expect(!std.mem.eql(u8, types.deferred_tool_result_output, results[1].output));
+        try std.testing.expectEqualStrings(types.deferred_tool_result_output, results[2].output);
+    }
+
+    // 4. Yielding on the last call in a batch is a clean no-op with no extra results.
+    {
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 30\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "yielded", .yielded_for_steering = true } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(@as(usize, 1), results.len);
+        try std.testing.expectEqualStrings("yielded", results[0].output);
+    }
+}
+
+test "parallel hook execution forwards credential, root user evidence complete, and authorized image catalog" {
+    const alloc = std.testing.allocator;
+    const Observed = struct {
+        is_host_managed: bool = false,
+        secret: ?[]u8 = null,
+        source: ?types.CredentialSource = null,
+        account_id: ?[]u8 = null,
+        tenant: ?[]u8 = null,
+        root_user_evidence_complete: bool = false,
+        catalog_len: usize = 0,
+        catalog_id: usize = 0,
+        catalog_path: ?[]u8 = null,
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.secret) |value| allocator.free(value);
+            if (self.account_id) |value| allocator.free(value);
+            if (self.tenant) |value| allocator.free(value);
+            if (self.catalog_path) |value| allocator.free(value);
+        }
+    };
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        mutex: std.Io.Mutex = .init,
+        count: usize = 0,
+        items: [2]Observed = .{ .{}, .{} },
+
+        fn deinit(self: *@This()) void {
+            for (self.items[0..self.count]) |*item| item.deinit(self.alloc);
+        }
+
+        fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+
+            const idx = self.count;
+            std.debug.assert(idx < self.items.len);
+            var obs: Observed = .{
+                .is_host_managed = request.credential == .host_managed,
+                .source = request.credential.credentialSource(),
+                .root_user_evidence_complete = request.root_user_evidence_complete,
+                .catalog_len = request.authorized_image_catalog.len,
+            };
+            errdefer obs.deinit(self.alloc);
+            if (request.credential.secret()) |value| obs.secret = try self.alloc.dupe(u8, value);
+            if (request.credential.accountId()) |value| obs.account_id = try self.alloc.dupe(u8, value);
+            if (request.credential.tenant()) |value| obs.tenant = try self.alloc.dupe(u8, value);
+            if (request.authorized_image_catalog.len > 0) {
+                obs.catalog_id = request.authorized_image_catalog[0].id;
+                obs.catalog_path = try self.alloc.dupe(u8, request.authorized_image_catalog[0].path);
+            }
+            self.items[idx] = obs;
+            self.count += 1;
+            return .{ .model_output = "ok" };
+        }
+    };
+
+    var path_buf = "screenshot.png".*;
+    var media_buf = "image/png".*;
+    var catalog = [_]types.ImageAttachment{.{
+        .id = 7,
+        .path = &path_buf,
+        .media_type = &media_buf,
+    }};
+    var api_key = "turn-secret".*;
+    var account_id = "acct-123".*;
+    var team = "team-abc".*;
+    const calls = [_]ToolCall{
+        toolCall("p1", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("p2", "read_file", "{\"path\":\"b.txt\"}"),
+    };
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &api_key;
+        job.credential_source = .fx_login;
+        job.account_id = &account_id;
+        job.gateway_team = &team;
+        job.authorized_image_catalog = &catalog;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(!obs.is_host_managed);
+            try std.testing.expectEqualStrings("turn-secret", obs.secret orelse "");
+            try std.testing.expectEqual(@as(?types.CredentialSource, .fx_login), obs.source);
+            try std.testing.expectEqualStrings("acct-123", obs.account_id orelse "");
+            try std.testing.expectEqualStrings("team-abc", obs.tenant orelse "");
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 1), obs.catalog_len);
+            try std.testing.expectEqual(@as(usize, 7), obs.catalog_id);
+            try std.testing.expectEqualStrings("screenshot.png", obs.catalog_path orelse "");
+        }
+    }
+
+    {
+        var empty_key: [0]u8 = .{};
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &empty_key;
+        job.credential_source = .host_managed;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(obs.is_host_managed);
+            try std.testing.expect(obs.secret == null);
+            try std.testing.expectEqual(@as(?types.CredentialSource, .host_managed), obs.source);
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 0), obs.catalog_len);
+        }
+    }
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        const deps = hooks.deps();
+        var exec_ctx: runtime_parallel_execution.ParallelHookExecContext = .{
+            .hooks = &deps,
+            .turn_id = 1,
+            .root_user_intent_context = "",
+            .current_turn_messages = &.{},
+            .session_grants = &.{},
+            .permission_mode = .auto,
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = .{},
+        };
+        _ = try runtime_parallel_execution.parallelHookExecute(&exec_ctx, alloc, calls[0], 0);
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        try std.testing.expect(!capture.items[0].is_host_managed);
+        try std.testing.expect(capture.items[0].secret == null);
+        try std.testing.expect(capture.items[0].source == null);
+        try std.testing.expect(!capture.items[0].root_user_evidence_complete);
+        try std.testing.expectEqual(@as(usize, 0), capture.items[0].catalog_len);
+    }
+}
+
+test "disarmCacheWarming records ping usage before syncBefore(.send) across holdForRestart .go_on and .stop" {
+    const cache_warmer = @import("../cache_warmer.zig");
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"news\"}")};
+    const HoldEnd = @FieldType(FakeAgentRuntimeDeps, "restart_hold_end");
+    for ([_]HoldEnd{ .go_on, .stop }) |hold_end| {
+        const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "final" } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_record = true;
+        hooks.enable_session_sync = true;
+        hooks.record_usages = true;
+        hooks.note_usage_in_send_order = true;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.usage = .{ .cache_read_tokens = 321 };
+        hooks.cache_warmer = warmer;
+        const Rearm = struct {
+            warmer: *cache_warmer.Warmer,
+            fn run(raw: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) anyerror!runtime_tool_contracts.ToolExecutionResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.warmer.usage = .{ .cache_read_tokens = 654 };
+                return .{ .model_output = "ok" };
+            }
+        };
+        var rearm: Rearm = .{ .warmer = warmer };
+        hooks.execute_delegate = .{ .ctx = &rearm, .run = Rearm.run };
+        var yield_flag = std.atomic.Value(bool).init(true);
+        var config = fixture.config();
+        config.yield_flag = &yield_flag;
+        hooks.restart_hold_end = hold_end;
+        hooks.restart_yield_flag = &yield_flag;
+
+        const run_res = runFakePrompt(&gateway, &hooks, config, fixture.job());
+        if (hold_end == .stop) try std.testing.expectError(error.TurnYielded, run_res) else try run_res;
+        const order = hooks.sendOrder();
+        // Each ping usage ('U', recorded only for source == null) must be synced ('Y') before any later send ('R').
+        var u_count: usize = 0;
+        for (order, 0..) |ch, idx| {
+            if (ch != 'U') continue;
+            u_count += 1;
+            const next_y = std.mem.findScalarPos(u8, order, idx + 1, 'Y') orelse return error.TestExpectedSync;
+            if (std.mem.findScalarPos(u8, order, idx + 1, 'R')) |next_r| try std.testing.expect(next_y < next_r);
+        }
+        try std.testing.expectEqual(@as(usize, 2), u_count);
+        // Step 1 (321) and step 2 (654) ping usages (`source == null`) were both flushed before holdForRestart.
+        try std.testing.expectEqual(@as(?types.Usage, null), warmer.takeUsage());
+        var ping_reads: [2]u64 = undefined;
+        var ping_count: usize = 0;
+        for (hooks.recorded_usages.items, hooks.recorded_sources.items) |usage, source| {
+            if (source != null) continue;
+            if (ping_count < 2) ping_reads[ping_count] = usage.cache_read_tokens orelse 0;
+            ping_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), ping_count);
+        try std.testing.expectEqualSlices(u64, &.{ 321, 654 }, &ping_reads);
+    }
 }

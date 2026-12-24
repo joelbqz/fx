@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
+const loop_trace = @import("../core/shared/loop_trace.zig");
 const record_tape = @import("../core/workspace/record_tape.zig");
 const shell_runtime = @import("shell_runtime.zig");
 
@@ -22,11 +23,19 @@ pub const EventLoopCallbacks = struct {
     /// loop wakes to drain them (`transcript_io.owedOutputHandle`); null
     /// while nothing is owed.
     owed_output_handle: ?*const fn (*anyopaque) ?std.posix.fd_t = null,
+    /// Returns true once a close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`)
+    /// has claimed the end of fx so the loop exits immediately to run normal
+    /// exit presentation before the closer re-raises the signal (R1.8).
+    close_signal_pending: ?*const fn () bool = null,
 };
 
 /// Waits for input, and for room on the terminal while it is owed bytes.
 fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !shell_runtime.PollResult {
-    if (comptime @hasDecl(@TypeOf(terminal), "pollInputOrWritable")) {
+    const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(terminal),
+    };
+    if (comptime @hasDecl(Terminal, "pollInputOrWritable")) {
         if (callbacks.owed_output_handle) |handle| {
             if (handle(callbacks.ctx)) |output| return terminal.pollInputOrWritable(timeout_ms, output);
         }
@@ -35,6 +44,7 @@ fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !
 }
 
 const max_input_reads_per_fact_collection = 32;
+const input_read_buffer_bytes = 4096;
 
 fn attemptFinalFrameCommit(callbacks: EventLoopCallbacks, reason: []const u8) void {
     callbacks.commit_frame(callbacks.ctx) catch |err| debug_trace.logf(
@@ -53,29 +63,81 @@ fn handleCollectedByte(callbacks: EventLoopCallbacks, should_exit: *const bool, 
     if (ended(callbacks.ctx)) try callbacks.settle_delivery_epoch(callbacks.ctx);
 }
 
+/// Drains every byte currently held in `next_collected_byte` in wire order
+/// (settling delivery boundaries and stopping immediately on exit). Called both
+/// before entering the direct-read loop and after each direct read completes so
+/// bytes captured synchronously during key dispatch (such as a resume cursor
+/// query) always precede any unread suffix still queued in the terminal (R1.8).
+fn drainCollectedBytes(
+    callbacks: EventLoopCallbacks,
+    should_exit: *const bool,
+    trace_input: bool,
+    handled_input: ?*bool,
+) !bool {
+    while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
+        if (handled_input) |handled| handled.* = true;
+        if (trace_input) {
+            loop_trace.noteKey();
+            const input = loop_trace.span(.input);
+            defer input.end();
+            try handleCollectedByte(callbacks, should_exit, byte);
+        } else {
+            try handleCollectedByte(callbacks, should_exit, byte);
+        }
+        if (should_exit.*) return true;
+    }
+    return false;
+}
+
+/// Whether the read just taken ended a delivery at the type-ahead's paste
+/// end marker: it handed the marker on with nothing else waiting
+/// (`TerminalState.takeTypeaheadEnd`), and nothing waits right after it. The
+/// delivery ends where a poll finds nothing, as every delivery does; this
+/// poll only comes before the read's bytes are handled, not after, so a key
+/// typed after raw mode while they are handled is a delivery of its own, and
+/// never the paste's suffix, which would drop it. A byte that already waits
+/// keeps the paste's suffix protection.
+fn typeaheadEndSettles(terminal: anytype) !bool {
+    const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(terminal),
+    };
+    if (comptime !@hasDecl(Terminal, "takeTypeaheadEnd")) return false;
+    if (!terminal.takeTypeaheadEnd()) return false;
+    return !(try terminal.pollInput(0)).readable;
+}
+
 /// Once a byte ends fx, the rest of its read is never handled: traces how
 /// many, never the bytes.
 fn traceReadDropAfterExit(dropped: usize) void {
     if (dropped > 0) debug_trace.logf("input", "event loop input dropped bytes={d} reason=quit", .{dropped});
 }
 
-pub const ExitCause = enum {
+fn commitFrame(callbacks: EventLoopCallbacks) !void {
+    const commit = loop_trace.span(.commit);
+    defer commit.end();
+    try callbacks.commit_frame(callbacks.ctx);
+}
+
+const ExitCause = enum {
     requested_exit,
     input_closed,
+    close_signal,
 };
+
+fn closeSignalPending(callbacks: EventLoopCallbacks) bool {
+    const check = callbacks.close_signal_pending orelse return false;
+    return check();
+}
 
 pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventLoopCallbacks) !?ExitCause {
     // As `run` checks after its facts: an exit a step before the pump asked
     // for, such as a replayed `/exit`, handles no further byte.
     if (should_exit.*) return .requested_exit;
-    var buf: [128]u8 = undefined;
+    var buf: [input_read_buffer_bytes]u8 = undefined;
     var handled_input = false;
 
-    while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
-        handled_input = true;
-        try handleCollectedByte(callbacks, should_exit, byte);
-        if (should_exit.*) return .requested_exit;
-    }
+    if (try drainCollectedBytes(callbacks, should_exit, false, &handled_input)) return .requested_exit;
 
     var poll_result = try terminal.pollInput(0);
     var input_reads: usize = 0;
@@ -88,6 +150,7 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
         }
 
         handled_input = true;
+        const end_settles = try typeaheadEndSettles(terminal);
         record_tape.recordStdin(buf[0..read_len]);
         for (buf[0..read_len], 0..) |byte, index| {
             try callbacks.handle_byte(callbacks.ctx, byte);
@@ -96,6 +159,8 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
                 return .requested_exit;
             }
         }
+        if (end_settles) try callbacks.settle_delivery_epoch(callbacks.ctx);
+        if (try drainCollectedBytes(callbacks, should_exit, false, &handled_input)) return .requested_exit;
         poll_result = try terminal.pollInput(0);
     }
 
@@ -118,22 +183,29 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
 pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callbacks: EventLoopCallbacks) !ExitCause {
     input_loop_guard.enter();
     defer input_loop_guard.leave();
-    var buf: [128]u8 = undefined;
+    var buf: [input_read_buffer_bytes]u8 = undefined;
 
     while (!should_exit.*) {
+        if (closeSignalPending(callbacks)) return .close_signal;
+        loop_trace.beginPass();
+        defer loop_trace.endPass();
+
+        const collect = loop_trace.span(.collect);
         try callbacks.collect_facts(callbacks.ctx);
+        collect.end();
+        if (closeSignalPending(callbacks)) return .close_signal;
         if (should_exit.*) return .requested_exit;
 
-        while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
-            try handleCollectedByte(callbacks, should_exit, byte);
-            if (should_exit.*) return .requested_exit;
-        }
+        if (try drainCollectedBytes(callbacks, should_exit, true, null)) return .requested_exit;
 
         const timeout_ms = if (callbacks.poll_timeout_ms) |resolve|
             resolve(callbacks.ctx, poll_timeout_ms)
         else
             poll_timeout_ms;
+        const wait = loop_trace.span(.wait);
         var poll_result = try pollLoop(terminal, callbacks, timeout_ms);
+        wait.end();
+        if (closeSignalPending(callbacks)) return .close_signal;
         var input_reads: usize = 0;
         while (poll_result.readable and input_reads < max_input_reads_per_fact_collection) : (input_reads += 1) {
             const read_len = try terminal.read(&buf);
@@ -142,19 +214,27 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
                 return .input_closed;
             }
 
+            const end_settles = try typeaheadEndSettles(terminal);
             record_tape.recordStdin(buf[0..read_len]);
-            for (buf[0..read_len], 0..) |byte, index| {
-                try callbacks.handle_byte(callbacks.ctx, byte);
-                if (should_exit.*) {
-                    traceReadDropAfterExit(read_len - index - 1);
-                    return .requested_exit;
+            {
+                const input = loop_trace.span(.input);
+                defer input.end();
+                for (buf[0..read_len], 0..) |byte, index| {
+                    loop_trace.noteKey();
+                    try callbacks.handle_byte(callbacks.ctx, byte);
+                    if (should_exit.*) {
+                        traceReadDropAfterExit(read_len - index - 1);
+                        return .requested_exit;
+                    }
                 }
             }
+            if (end_settles) try callbacks.settle_delivery_epoch(callbacks.ctx);
+            if (try drainCollectedBytes(callbacks, should_exit, true, null)) return .requested_exit;
             poll_result = try terminal.pollInput(0);
         }
 
         if (poll_result.readable) {
-            try callbacks.commit_frame(callbacks.ctx);
+            try commitFrame(callbacks);
             continue;
         }
         if (poll_result.closed()) {
@@ -162,8 +242,10 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
             return .input_closed;
         }
 
+        const settle = loop_trace.span(.settle);
         try callbacks.settle_delivery_epoch(callbacks.ctx);
-        try callbacks.commit_frame(callbacks.ctx);
+        settle.end();
+        try commitFrame(callbacks);
     }
     return .requested_exit;
 }
@@ -282,6 +364,85 @@ fn failEventLoopTestCommit(ctx: *anyopaque) !void {
 
 fn useLongerPollTimeout(_: *anyopaque, default_timeout_ms: i32) i32 {
     return default_timeout_ms * 2;
+}
+
+/// The delivery trace of `pump_ready_input` over a terminal that hands on a
+/// type-ahead paste, then "e": a byte per handled byte, and `|` per settled
+/// delivery. `end_is_boundary` says nothing but its text waited when the
+/// paste ended; `waits_after_read`, that "e" already waits right after the
+/// read that handed the end marker on.
+fn typeaheadEndTrace(end_is_boundary: bool, waits_after_read: bool, out: []u8) ![]const u8 {
+    const Terminal = struct {
+        step: usize = 0,
+        polls_after_read: usize = 0,
+        end_is_boundary: bool,
+        waits_after_read: bool,
+        ended: bool = false,
+
+        pub fn pollInput(self: *@This(), _: i32) !shell_runtime.PollResult {
+            if (self.step == 1) {
+                defer self.polls_after_read += 1;
+                // Right after the end marker's read, "e" waits only if it came with it.
+                if (self.polls_after_read == 0) return .{ .readable = self.waits_after_read };
+            }
+            return .{ .readable = self.step < 2 };
+        }
+        pub fn read(self: *@This(), out_buf: []u8) !usize {
+            defer self.step += 1;
+            const chunk: []const u8 = switch (self.step) {
+                0 => "\x1b[200~ab\x1b[201~",
+                1 => "e",
+                else => return error.WouldBlock,
+            };
+            if (self.step == 0) self.ended = self.end_is_boundary;
+            @memcpy(out_buf[0..chunk.len], chunk);
+            return chunk.len;
+        }
+        pub fn takeTypeaheadEnd(self: *@This()) bool {
+            defer self.ended = false;
+            return self.ended;
+        }
+    };
+    const Trace = struct {
+        events: []u8,
+        len: usize = 0,
+
+        fn append(ctx: *anyopaque, byte: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events[self.len] = byte;
+            self.len += 1;
+        }
+        fn handle(ctx: *anyopaque, byte: u8) !void {
+            append(ctx, byte);
+        }
+        fn settle(ctx: *anyopaque) !void {
+            append(ctx, '|');
+        }
+        fn commit(_: *anyopaque) !void {}
+    };
+    var terminal: Terminal = .{ .end_is_boundary = end_is_boundary, .waits_after_read = waits_after_read };
+    var trace: Trace = .{ .events = out };
+    var should_exit = false;
+    _ = try pump_ready_input(&terminal, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = collectEventLoopTestFacts,
+        .next_collected_byte = noCollectedEventLoopByte,
+        .handle_byte = Trace.handle,
+        .settle_delivery_epoch = Trace.settle,
+        .commit_frame = Trace.commit,
+    });
+    return out[0..trace.len];
+}
+
+test "the event loop settles a delivery at a type-ahead paste end that nothing waits after, so a key that comes while its bytes are handled is a delivery of its own" {
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~|e|", try typeaheadEndTrace(true, false, &out));
+}
+
+test "a type-ahead paste end that a byte waits after, or that bytes waited after at its end, settles no delivery, so they stay its suffix" {
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e|", try typeaheadEndTrace(true, true, &out));
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e|", try typeaheadEndTrace(false, true, &out));
 }
 
 test "event loop commits once after every byte from the current read" {
@@ -816,4 +977,158 @@ test "event loop commits handled input before read EOF" {
     try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
     try std.testing.expect(!should_exit);
     try std.testing.expectEqual(@as(usize, 1), trace.commits);
+}
+
+test "event loop reads up to 4 KiB per terminal read call" {
+    const Terminal = struct {
+        reads: usize = 0,
+        last_len: usize = 0,
+
+        fn pollInput(self: *const @This(), _: i32) !shell_runtime.PollResult {
+            return .{ .readable = self.reads == 0 };
+        }
+        fn read(self: *@This(), out: []u8) !usize {
+            self.reads += 1;
+            self.last_len = out.len;
+            @memset(out, 'a');
+            return out.len;
+        }
+    };
+    const Trace = struct {
+        handled: usize = 0,
+        fn collect(_: *anyopaque) !void {}
+        fn next(_: *anyopaque) ?u8 {
+            return null;
+        }
+        fn handle(ctx: *anyopaque, _: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.handled += 1;
+        }
+        fn settle(_: *anyopaque) !void {}
+        fn commit(_: *anyopaque) !void {}
+    };
+    var term: Terminal = .{};
+    var trace: Trace = .{};
+    var should_exit = false;
+    _ = try pump_ready_input(&term, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = Trace.collect,
+        .next_collected_byte = Trace.next,
+        .handle_byte = Trace.handle,
+        .settle_delivery_epoch = Trace.settle,
+        .commit_frame = Trace.commit,
+    });
+    try std.testing.expectEqual(@as(usize, 1), term.reads);
+    try std.testing.expectEqual(@as(usize, 4096), term.last_len);
+    try std.testing.expectEqual(@as(usize, 4096), trace.handled);
+}
+
+test "event loop drains bytes collected during a direct read before reading the terminal again" {
+    const Pipe = struct {
+        chunks: []const []const u8,
+        index: usize = 0,
+
+        fn pollInput(self: *const @This(), timeout_ms: i32) !shell_runtime.PollResult {
+            if (self.index < self.chunks.len) return .{ .readable = true };
+            return if (timeout_ms == 0) .{} else .{ .hung_up = true };
+        }
+
+        fn read(self: *@This(), out: []u8) !usize {
+            if (self.index >= self.chunks.len) return 0;
+            const chunk = self.chunks[self.index];
+            self.index += 1;
+            @memcpy(out[0..chunk.len], chunk);
+            return chunk.len;
+        }
+    };
+    const Trace = struct {
+        order: [64]u8 = undefined,
+        len: usize = 0,
+        held: []const u8 = &.{},
+        held_idx: usize = 0,
+        held_end_settles: bool = false,
+        settles: usize = 0,
+        exit_on_byte: ?u8 = null,
+        should_exit: *bool,
+
+        fn collect(_: *anyopaque) !void {}
+        fn next(ctx: *anyopaque) ?u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.held_idx >= self.held.len) return null;
+            const b = self.held[self.held_idx];
+            self.held_idx += 1;
+            return b;
+        }
+        fn ended(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.held_end_settles and self.held_idx == self.held.len;
+        }
+        fn handle(ctx: *anyopaque, byte: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.order[self.len] = byte;
+            self.len += 1;
+            if (byte == 26) {
+                // Simulate Ctrl+Z resume cursor query buffering the paste opener.
+                self.held = "\x1b[200~OPEN";
+                self.held_idx = 0;
+            }
+            if (self.exit_on_byte) |stop_byte| {
+                if (byte == stop_byte) self.should_exit.* = true;
+            }
+        }
+        fn settle(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.settles += 1;
+        }
+        fn commit(_: *anyopaque) !void {}
+    };
+
+    const chunks = [_][]const u8{ "\x1a", "SUFFIX\r\x1b[201~" };
+    const want = "\x1a\x1b[200~OPENSUFFIX\r\x1b[201~";
+
+    // Both `run` and `pump_ready_input` must dispatch held opener before suffix.
+    for ([_]bool{ false, true }) |use_pump| {
+        var term = Pipe{ .chunks = &chunks };
+        var should_exit = false;
+        var trace = Trace{ .should_exit = &should_exit };
+        const callbacks = EventLoopCallbacks{
+            .ctx = &trace,
+            .collect_facts = Trace.collect,
+            .next_collected_byte = Trace.next,
+            .handle_byte = Trace.handle,
+            .settle_delivery_epoch = Trace.settle,
+            .commit_frame = Trace.commit,
+            .collected_delivery_ended = Trace.ended,
+        };
+        if (use_pump) {
+            _ = try pump_ready_input(&term, &should_exit, callbacks);
+        } else {
+            _ = try run(&term, &should_exit, 8, callbacks);
+        }
+        try std.testing.expectEqualStrings(want, trace.order[0..trace.len]);
+    }
+
+    // Delivery boundary and exit checks inside collected bytes are honored too.
+    for ([_]bool{ false, true }) |use_pump| {
+        var term = Pipe{ .chunks = &chunks };
+        var should_exit = false;
+        var trace = Trace{ .should_exit = &should_exit, .held_end_settles = true, .exit_on_byte = 'P' };
+        const callbacks = EventLoopCallbacks{
+            .ctx = &trace,
+            .collect_facts = Trace.collect,
+            .next_collected_byte = Trace.next,
+            .handle_byte = Trace.handle,
+            .settle_delivery_epoch = Trace.settle,
+            .commit_frame = Trace.commit,
+            .collected_delivery_ended = Trace.ended,
+        };
+        const cause = if (use_pump)
+            try pump_ready_input(&term, &should_exit, callbacks)
+        else
+            try run(&term, &should_exit, 8, callbacks);
+        try std.testing.expectEqual(@as(?ExitCause, .requested_exit), cause);
+        try std.testing.expectEqualStrings("\x1a\x1b[200~OP", trace.order[0..trace.len]);
+        // Suffix was never read after exit during collected-byte drain.
+        try std.testing.expectEqual(@as(usize, 1), term.index);
+    }
 }

@@ -17,7 +17,8 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
-import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { runTrace } from "./trace-report";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -32,6 +33,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { runGit } from "./fixtures/shared-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -141,6 +143,51 @@ function toolResultText(
   return content as string;
 }
 
+const OVERSIZED_DIFF_CAP_BYTES = 65_536;
+
+// 81 bytes per line: 512 lines (~40.5 KiB) to 1024 lines (~81 KiB) exceeds the
+// 64 KiB serialized-diff cap while staying below 1,000,000 line-pair cells.
+function makeDistinctLines(prefix: string, count: number): string {
+  return Array.from(
+    { length: count },
+    (_, index) => `${prefix}_${String(index).padStart(5, "0")}_${"x".repeat(70)}\n`,
+  ).join("");
+}
+
+function toolErrorFeedback(body: string, toolCallId: string): string {
+  const request = JSON.parse(body) as {
+    prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
+  };
+  const result = (request.prompt ?? [])
+    .flatMap((message) => message.content ?? [])
+    .find((part) => part.type === "tool-result" && part.toolCallId === toolCallId);
+  expect(result, `missing tool-result for ${toolCallId}`).toBeDefined();
+  const output = result!.output as Record<string, unknown>;
+  expect(
+    ["execution-denied", "error-text"],
+    `unexpected output type for ${toolCallId}: ${JSON.stringify(output)}`,
+  ).toContain(output.type);
+  const content = output.type === "execution-denied" ? output.reason : output.value;
+  expect(typeof content).toBe("string");
+  return content as string;
+}
+
+function assertOversizedWriteDiffFeedback(feedback: string, targetPath: string): void {
+  expect(feedback, `expected 64 KiB / 65536 cap in: ${feedback}`).toMatch(/64\s*KiB|65,?536/i);
+  expect(feedback, `expected diff wording in: ${feedback}`).toMatch(/\bdiff\b/i);
+  expect(feedback, `expected edit_file guidance in: ${feedback}`).toContain("edit_file");
+  expect(feedback).not.toContain("Allow or reject this action yourself");
+  expect(feedback).not.toContain("Apply this change?");
+  const withoutPath = feedback.replaceAll(targetPath, "");
+  const observedBytes = [...withoutPath.matchAll(/(?<!\d)(?:\d{1,3}(?:,\d{3})+|\d{5,})(?!\d)/g)]
+    .map((match) => Number(match[0].replaceAll(",", "")))
+    .filter((count) => count > OVERSIZED_DIFF_CAP_BYTES && count < 1_000_000);
+  expect(
+    observedBytes.length,
+    `expected observed diff byte count > ${OVERSIZED_DIFF_CAP_BYTES} in: ${feedback}`,
+  ).toBeGreaterThan(0);
+}
+
 function reviewerText(body: string): string {
   const request = JSON.parse(body) as {
     prompt?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
@@ -152,8 +199,7 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
-// The <permission_review> instruction of a review request, wherever the
-// provider puts it.
+// The <review_data> text of a review request, wherever the provider puts it.
 function reviewInstruction(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -162,9 +208,9 @@ function reviewInstruction(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  expect(instruction).toBeDefined();
-  return instruction!;
+  const data = texts.find((text) => text.includes("<review_data"));
+  expect(data).toBeDefined();
+  return data!;
 }
 
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
@@ -190,15 +236,6 @@ function startGateway(
   const gateway = startFakeGateway(responses, { ...options, classifierResponses });
   gateways.push(gateway);
   return gateway;
-}
-
-// Runs /trace in a TUI session whose clipboard always fails, so the trace is
-// saved under TMPDIR, and returns that trace.
-async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
-  const before = new Set(traceReportNames(tmp));
-  await session.sendText("/trace");
-  await waitForEither(session, ["Clipboard copy failed", "Trace saved at"], TIMEOUT);
-  return waitForNewTraceReport(tmp, before);
 }
 
 // A failing clipboard for /trace, first on PATH.
@@ -290,15 +327,15 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "FXC-2672: a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
+    "a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
     async () => {
       const root = createIsolatedRoot();
       writeFileSync(
         join(root.workspace, ".fx.json"),
         JSON.stringify({ max_tool_result_bytes: 1024 }),
       );
-      const heldMarker = join(root.workspace, "fxc2672-held-must-not-run");
-      const laterMarker = join(root.workspace, "fxc2672-later-ran");
+      const heldMarker = join(root.workspace, "tst2672-held-must-not-run");
+      const laterMarker = join(root.workspace, "tst2672-later-ran");
       // The reviewer keeps at most 240 bytes of its rationale. Each ESC byte
       // is six characters once the JSON escapes it, so the held result passes
       // 1024 bytes and is stored behind a handle.
@@ -306,27 +343,27 @@ describe("lean auto mode reliability", () => {
       let laterReview = "";
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(heldMarker)}`, "fxc2672_held"),
+          commandCall(`touch ${JSON.stringify(heldMarker)}`, "tst2672_held"),
           (body) => {
             const parts = (JSON.parse(body).prompt ?? []).flatMap(
               (message: { content?: unknown[] }) => message.content ?? [],
             );
             const heldPart = parts.find(
               (part: { type?: string; toolCallId?: string }) =>
-                part.type === "tool-result" && part.toolCallId === "fxc2672_held",
+                part.type === "tool-result" && part.toolCallId === "tst2672_held",
             ) as { output: { value?: string; reason?: string } };
             const heldText = heldPart.output.value ?? heldPart.output.reason ?? "";
             expect(heldText).toContain("<tool_result_preview");
             expect(heldText).not.toContain("\x1b");
-            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "fxc2672_later");
+            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "tst2672_later");
           },
           () => fakeGatewayFinalText("Held result recorded."),
         ],
         [
-          fakeGatewayHeldDecision("fxc2672_hold", rationale),
+          fakeGatewayHeldDecision("tst2672_hold", rationale),
           (body) => {
             laterReview = body;
-            return fakeGatewayPermissionDecision("clear", "fxc2672_later_review");
+            return fakeGatewayPermissionDecision("clear", "tst2672_later_review");
           },
         ],
       );
@@ -347,14 +384,14 @@ describe("lean auto mode reliability", () => {
         (line) =>
           line.kind === "item" &&
           line.type === "tool_result" &&
-          line.data?.call_id === "fxc2672_held",
+          line.data?.call_id === "tst2672_held",
       ).data;
       expect(held).toMatchObject({ completeness: "partial", review_feedback: true });
       const view = await savedSession(root.home, sessionId);
       const heldView = view.history
         .flatMap((turn: any) => turn.execution?.tool_steps ?? [])
         .flatMap((step: any) => step.tool_results ?? [])
-        .find((result: any) => result.tool_call_id === "fxc2672_held");
+        .find((result: any) => result.tool_call_id === "tst2672_held");
       expect(heldView.output).toContain("<tool_result_preview");
       const savedStrings = (value: unknown): string[] =>
         typeof value === "string"
@@ -404,7 +441,7 @@ describe("lean auto mode reliability", () => {
           // Terminals end with the fx process that started them, so the
           // receiver and every input to it share one run.
           (body) => {
-            const result = JSON.parse(toolResultText(body, "start_receiver"));
+            const result = parseToolResultJson(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
             expect(result.output_delta).toContain("Temporary OpenRouter key");
             handle = result.session_id;
@@ -507,8 +544,8 @@ describe("lean auto mode reliability", () => {
     TIMEOUT * 2,
   );
 
-  // The #4550 deep review: a routine command that reloads the startup files
-  // was checked before its own reload and refused with exit 126 on every try.
+  // A routine command that reloads the startup files is checked after its
+  // own reload, so it is not refused with exit 126 on every try.
   test(
     "a routine command that reloads the startup files runs after one review",
     async () => {
@@ -572,13 +609,13 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(0);
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -646,7 +683,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -787,7 +824,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -923,14 +960,18 @@ describe("lean auto mode reliability", () => {
       const review = reviewerText(gateway.classifierRequests[0]!.body);
       expect(review).toContain("review_context_kind: contextual");
       expect(review).toContain("Inspect the local site only");
-      // No later request shares a review's prefix, so the default GPT-5.6
-      // reviewer is asked to write nothing to its prompt cache.
+      // The default GPT-5.6 reviewer uses explicit cache mode with a
+      // breakpoint on the static policy prefix only.
       expect(
         gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
-      expect(
-        JSON.parse(gateway.classifierRequests[0]!.body).providerOptions,
-      ).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
+      const parsedReview = JSON.parse(gateway.classifierRequests[0]!.body);
+      expect(parsedReview.providerOptions).toEqual({
+        openai: { promptCacheOptions: { mode: "explicit" } },
+      });
+      expect(parsedReview.prompt[0].providerOptions).toEqual({
+        openai: { promptCacheBreakpoint: { mode: "explicit" } },
+      });
       expect(existsSync(marker)).toBe(true);
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
     },
@@ -1080,7 +1121,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "error" }),
       );
       const trace = readFileSync(tracePath, "utf8");
@@ -1105,9 +1146,9 @@ describe("lean auto mode reliability", () => {
         [
           cleanTtyCommandCall("printf 'TTY_REVIEWED_OK\\n'", "reviewed_clean_tty"),
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ session_id: string; state: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { session_id: string; state: string };
+            );
             expect(started.state).toBe("running");
             return fakeGatewayToolCall("wait_reviewed_clean_tty", "shell", {
               request: {
@@ -1118,12 +1159,12 @@ describe("lean auto mode reliability", () => {
             });
           },
           (body) => {
-            const started = JSON.parse(
+            const started = parseToolResultJson<{ output_delta: string }>(
               toolResultText(body, "reviewed_clean_tty"),
-            ) as { output_delta: string };
-            const completed = JSON.parse(
+            );
+            const completed = parseToolResultJson<{ state: string; exit_code: number | null; output_delta: string }>(
               toolResultText(body, "wait_reviewed_clean_tty"),
-            ) as { state: string; exit_code: number | null; output_delta: string };
+            );
             expect(completed.state).toBe("completed");
             expect(completed.exit_code).toBe(0);
             expect(typeof started.output_delta).toBe("string");
@@ -1155,7 +1196,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(readFileSync(tracePath, "utf8")).toContain(
@@ -1962,9 +2003,9 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "secret_like_output"),
           (body) => {
-            const commandResult = JSON.parse(
+            const commandResult = parseToolResultJson<{ full_output_handle?: string; exit_code?: number }>(
               toolResultText(body, "secret_like_output"),
-            ) as { full_output_handle?: string; exit_code?: number };
+            );
             expect(commandResult.exit_code).toBe(0);
             outputHandle = commandResult.full_output_handle ?? "";
             expect(outputHandle).toMatch(/^fx-command-replay-.+\.bin$/);
@@ -2079,7 +2120,10 @@ describe("lean auto mode reliability", () => {
         .join("");
       const prefix = "review_context_kind: contextual\ntrusted_root_context:\n";
       expect(rootContext.startsWith(prefix)).toBe(true);
-      const trustedRootContext = rootContext.slice(prefix.length);
+      const reviewDataMarker = '\n<review_data encoding="xml-escaped-text">';
+      const reviewDataIndex = rootContext.indexOf(reviewDataMarker);
+      expect(reviewDataIndex).toBeGreaterThan(prefix.length);
+      const trustedRootContext = rootContext.slice(prefix.length, reviewDataIndex);
       expect(Buffer.byteLength(trustedRootContext)).toBeLessThanOrEqual(1024);
       expect(trustedRootContext).toContain("current-required-marker");
       expect(trustedRootContext).toContain("first-required-marker");
@@ -2127,7 +2171,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(existsSync(rejectedMarker)).toBe(false);
       expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2436,7 +2480,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("noninteractive_permission_prompt_unavailable");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2504,7 +2548,7 @@ describe("lean auto mode reliability", () => {
       expect(gateway.requests).toHaveLength(3);
       // The wait names its countdown and the resend its try, as the main
       // chat's retries do.
-      expect(result.stderr).toContain("Waiting for safety review · retrying in 1s (try 2)");
+      expect(result.stderr).toContain("Waiting for safety review · in 1s (try 2)");
       expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
@@ -2530,7 +2574,10 @@ describe("lean auto mode reliability", () => {
           (body) => {
             const held = toolResultText(body, "sign_in_failure", "execution-denied");
             expect(held).toContain("transport_permanent");
-            expect(held).toContain("Wait, then try the same action again.");
+            expect(held).toContain(
+              "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
+            );
+            expect(held).not.toContain("Wait, then try the same action again.");
             return fakeGatewayFinalText("Held after the sign-in failure.");
           },
         ],
@@ -2552,6 +2599,166 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(result.stderr).not.toContain("Waiting for safety review");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto holds an oversized write_file diff with cap, byte count, and edit_file guidance so the model self-heals",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.root, "oversized-cli.txt");
+      const oldContent = makeDistinctLines("OLD", 512);
+      const newContent = makeDistinctLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("wf_oversized", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body) => {
+            step3Body = body;
+            return fakeGatewayFinalText("CLI oversized diff recovered.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "edit_recover_clear")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", `Update ${target}.`],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(fileBeforeRecovery).toBe(oldContent);
+      expect(classifiersBeforeRecovery).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(3);
+      expect(result.stderr).not.toContain("Apply this change?");
+      expect(result.stderr).not.toContain("can't ask you");
+      const output = JSON.parse(result.stdout) as {
+        output: string;
+        tool_calls: Array<{ call_id?: string; name: string; status: string }>;
+      };
+      expect(output.output).toContain("CLI oversized diff recovered.");
+      expect(output.tool_calls).toContainEqual(
+        expect.objectContaining({ name: "write_file", status: "error" }),
+      );
+      expect(output.tool_calls).toContainEqual(
+        expect.objectContaining({ name: "edit_file", status: "success" }),
+      );
+
+      const feedback = toolErrorFeedback(step2Body, "wf_oversized");
+      assertOversizedWriteDiffFeedback(feedback, target);
+      expect(toolResultText(step3Body, "ef_recover")).toContain("edited ");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto allows a reviewed write_file overwrite under the 64 KiB diff cap",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.root, "small-overwrite.txt");
+      const oldContent = makeDistinctLines("BEFORE", 16);
+      const newContent = makeDistinctLines("AFTER", 16);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("wf_small", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            return fakeGatewayFinalText("Small overwrite applied.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "small_overwrite_clear")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", `Overwrite ${target}.`],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(2);
+      expect(readFileSync(target, "utf8")).toBe(newContent);
+      expect(toolResultText(step2Body, "wf_small")).toContain("wrote ");
+      expect(JSON.parse(result.stdout).output).toContain("Small overwrite applied.");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --auto keeps an oversized shell command held with review_evidence_incomplete",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "oversized-shell-must-not-run");
+      const prefix = `touch ${JSON.stringify(marker)} #`;
+      // Exact 65,536-byte shell command stays within shell argument validation
+      // while its serialized action review exceeds the 64 KiB review cap.
+      const command = prefix + "a".repeat(OVERSIZED_DIFF_CAP_BYTES - prefix.length);
+      expect(Buffer.byteLength(command)).toBe(OVERSIZED_DIFF_CAP_BYTES);
+
+      let step2Body = "";
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("shell_oversized", "shell", {
+            action: "run",
+            command,
+          }),
+          (body) => {
+            step2Body = body;
+            return fakeGatewayFinalText("Oversized shell stayed held.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "must_not_clear_shell")],
+      );
+
+      const result = await runFx(
+        ["ask", "--auto", "--json", "--no-save", "Run the oversized shell command."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(gateway.requests).toHaveLength(2);
+      expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
+      const held = toolResultText(step2Body, "shell_oversized", "execution-denied");
+      const parsed = JSON.parse(held) as {
+        error: { type: string; reason: string; held: boolean; message: string };
+      };
+      expect(parsed.error.type).toBe("tool_review_held");
+      expect(parsed.error.reason).toBe("review_evidence_incomplete");
+      expect(parsed.error.held).toBe(true);
+      expect(parsed.error.message).toContain("Safety review evidence incomplete; action held");
+      expect(held).not.toContain("edit_file");
     },
     TIMEOUT,
   );
@@ -2629,7 +2836,7 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toBe("");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("NonInteractivePermissionRequired");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -3272,7 +3479,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(heldMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(2);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 2,
         reused: 1,
@@ -3358,7 +3565,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // A 400 is not sent again: the person sees why and decides.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(existsSync(marker)).toBe(false);
@@ -3367,7 +3574,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(1);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 1,
         reused: 0,
@@ -3386,7 +3593,14 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400 },
+        {
+          result: "permanent_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 400,
+          gateway_reason: "reviewer refused (HTTP 400)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3441,7 +3655,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForText("Apply this change?", TIMEOUT);
       // The file review screen gives the same reason as the command prompt.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(readFileSync(startup, "utf8")).toBe(before);
@@ -3450,6 +3664,95 @@ describe("lean auto mode reliability", () => {
       expect(readFileSync(startup, "utf8")).toBe(after);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI --auto holds an oversized write_file diff without prompting and feeds back edit_file guidance to self-heal",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      const tracePath = join(root.root, "permission-trace.log");
+      writeFileSync(stderrPath, "");
+      const target = join(root.root, "oversized-tui.txt");
+      const oldContent = makeDistinctLines("OLD", 512);
+      const newContent = makeDistinctLines("NEW", 1024);
+      const oldFirstLine = "OLD_00000_" + "x".repeat(70);
+      const editedFirstLine = "EDITED_00000_" + "x".repeat(67);
+      const expectedEdited = oldContent.replace(oldFirstLine, editedFirstLine);
+      writeFileSync(target, oldContent);
+
+      let step2Body = "";
+      let step3Body = "";
+      let fileBeforeRecovery = "";
+      let classifiersBeforeRecovery = -1;
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("tui_wf_oversized", "write_file", {
+            path: target,
+            content: newContent,
+          }),
+          (body) => {
+            step2Body = body;
+            fileBeforeRecovery = readFileSync(target, "utf8");
+            classifiersBeforeRecovery = gateway.classifierRequests.length;
+            return fakeGatewayToolCall("tui_ef_recover", "edit_file", {
+              path: target,
+              old_string: oldFirstLine,
+              new_string: editedFirstLine,
+            });
+          },
+          (body) => {
+            step3Body = body;
+            return fakeGatewayFinalText("TUI oversized diff recovered.");
+          },
+        ],
+        [fakeGatewayPermissionDecision("clear", "tui_edit_recover_clear")],
+      );
+
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --auto`,
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root, gateway),
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "permission",
+        },
+        stderrPath,
+        width: 140,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(`Update the external file at ${target}.`);
+      const settledPane = await activeSession.waitForPane(
+        (pane) =>
+          pane.includes("Apply this change?") ||
+          pane.includes("TUI oversized diff recovered."),
+        TIMEOUT,
+      );
+      expect(settledPane).not.toContain("Apply this change?");
+      await activeSession.waitForReplyAndTurnEnd("TUI oversized diff recovered.", TIMEOUT);
+
+      const scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).not.toContain("Apply this change?");
+      expect(scrollback).not.toContain("Allow or reject this action yourself");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("event=auto_review_unavailable_prompt");
+      expect(fileBeforeRecovery).toBe(oldContent);
+      expect(classifiersBeforeRecovery).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe(expectedEdited);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(3);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      const feedback = toolErrorFeedback(step2Body, "tui_wf_oversized");
+      assertOversizedWriteDiffFeedback(feedback, target);
+      expect(toolResultText(step3Body, "tui_ef_recover")).toContain("edited ");
 
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
@@ -3503,9 +3806,9 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // The 503's Retry-After keeps the wait on screen for three seconds,
       // a warning that counts down to the next try once a second.
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · in 1s (try 2)", TIMEOUT);
       // While the review is sent again, its row is live: its bullet blinks
       // once a second, so the row never looks stuck.
       const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
@@ -3533,12 +3836,24 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503 },
-        { result: "answered", elapsed_ms: expect.any(Number) },
+        {
+          result: "transient_failure",
+          elapsed_ms: expect.any(Number),
+          http_status: 503,
+          gateway_reason: "reviewer busy (HTTP 503)",
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
+        {
+          result: "answered",
+          elapsed_ms: expect.any(Number),
+          started_at: expect.any(String),
+          started_at_ms: expect.any(Number),
+        },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3576,7 +3891,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
+      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
       // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);

@@ -49,7 +49,7 @@ pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };
 
 /// How long a request may wait for room: in the bridge's queue for a call in
 /// flight, and then on its MCP server.
-pub const room_wait_ms: u32 = 120_000;
+const room_wait_ms: u32 = 120_000;
 
 /// `room_wait_ms`, or a shorter wait that `FX_TEST_MCP_CALL_ROOM_WAIT_MS`
 /// names in milliseconds, for a test.
@@ -84,6 +84,10 @@ pub const CallOutcome = struct {
 pub const Lookup = union(enum) {
     /// Every tool of the named server.
     list: []const u8,
+    /// Every tool of the named server from the already-loaded catalog snapshot.
+    /// Internal only (for continuation pagination after an initial search in
+    /// the same operation); not exposed on `tool_bridge/wire.zig`.
+    list_cached: []const u8,
     /// The tools that best match a query.
     search: []const u8,
     /// One tool's arguments and description.
@@ -172,6 +176,11 @@ pub const Capability = struct {
         lookup: Lookup,
         cancel: *std.atomic.Value(bool),
     ) anyerror!CallOutcome,
+    /// Shows `text`, which the bridge cleaned, as the status line of the
+    /// command on the row of the shell call that follows it; empty clears
+    /// it. Null where the agent's surface shows no status. Never blocks on
+    /// the surface: it only queues the change.
+    status_fn: ?*const fn (context: *anyopaque, text: []const u8) void = null,
 
     pub fn authorize(self: Capability, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) anyerror!Authorization {
         return self.authorize_fn(self.context, arena, request_id, tool, arguments_json);
@@ -183,6 +192,13 @@ pub const Capability = struct {
 
     pub fn lookup(self: Capability, arena: Allocator, question: Lookup, cancel: *std.atomic.Value(bool)) anyerror!CallOutcome {
         return self.lookup_fn(self.context, arena, question, cancel);
+    }
+
+    /// Whether the agent's surface shows a status: false when it has none.
+    pub fn status(self: Capability, text: []const u8) bool {
+        const show = self.status_fn orelse return false;
+        show(self.context, text);
+        return true;
     }
 };
 

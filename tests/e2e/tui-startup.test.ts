@@ -17,11 +17,15 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   runFx,
 } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
   startDynamicFakeGateway,
@@ -34,7 +38,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -80,7 +84,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 45", 5_000);
+      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -292,8 +296,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -312,12 +315,12 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         for (const command of ["/clear", "/reset", "/new"]) {
           await session.sendText("/allowlist");
-          await session.waitForText("* allowlist: effective", 5_000);
+          await session.waitForText("» allowlist: effective", 5_000);
           await session.sendText(command);
           const pane = await session.waitForPane(
             (value) =>
               value.includes(banner) &&
-              !value.includes("* allowlist:") &&
+              !value.includes("» allowlist:") &&
               hasEmptyComposer(value),
             5_000,
           );
@@ -352,8 +355,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -375,20 +377,20 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           await session.waitForComposer(5_000);
         }
         const before = await session.captureFullScrollback();
-        const lastNotice = before.slice(before.lastIndexOf("* allowlist:"));
-        expect(lastNotice).toContain("* allowlist: effective persistent allow rules: (none)");
+        const lastNotice = before.slice(before.lastIndexOf("» allowlist:"));
+        expect(lastNotice).toContain("» allowlist: effective persistent allow rules: (none)");
 
         await session.sendText("/new");
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           5_000,
         );
         const after = await session.captureFullScrollback();
-        const priorNotice = after.slice(after.lastIndexOf("* allowlist:"), after.lastIndexOf(banner)).trimEnd();
+        const priorNotice = after.slice(after.lastIndexOf("» allowlist:"), after.lastIndexOf(banner)).trimEnd();
         expect(priorNotice).toBe(lastNotice.split("\n┃")[0]?.trimEnd());
         expect(priorNotice).not.toContain("Commands 1");
         expect(priorNotice).not.toContain("run /login ·");
-        expect(await session.capturePane()).not.toContain("* allowlist:");
+        expect(await session.capturePane()).not.toContain("» allowlist:");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -412,8 +414,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -647,8 +648,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -668,27 +668,27 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         // Three local notices, one after another.
         for (const view of ["effective", "workspace", "global"]) {
           await session.sendText(`/allowlist view ${view}`);
-          await session.waitForPane((pane) => pane.includes(`* allowlist: ${view} persistent allow rules`), 5_000);
+          await session.waitForPane((pane) => pane.includes(`» allowlist: ${view} persistent allow rules`), 5_000);
         }
         const before = await session.captureFullScrollback();
-        const expectedNotice = before.slice(before.lastIndexOf("* allowlist: effective")).split("\n┃")[0]?.trimEnd();
-        expect(expectedNotice).toContain("* allowlist: global persistent allow rules: (none)");
+        const expectedNotice = before.slice(before.lastIndexOf("» allowlist: effective")).split("\n┃")[0]?.trimEnd();
+        expect(expectedNotice).toContain("» allowlist: global persistent allow rules: (none)");
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 18, 0);
         await Bun.sleep(40);
         session.sendKeysImmediate(["Enter"]);
 
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           10_000,
         );
         const history = await session.captureFullScrollback();
-        const oldNotice = history.slice(history.lastIndexOf("* allowlist: effective"), history.lastIndexOf(banner));
+        const oldNotice = history.slice(history.lastIndexOf("» allowlist: effective"), history.lastIndexOf(banner));
         let lastIndex = -1;
         for (const field of [
-          "* allowlist: effective persistent allow rules: (none)",
-          "* allowlist: workspace persistent allow rules: (none)",
-          "* allowlist: global persistent allow rules: (none)",
+          "» allowlist: effective persistent allow rules: (none)",
+          "» allowlist: workspace persistent allow rules: (none)",
+          "» allowlist: global persistent allow rules: (none)",
         ]) {
           const index = oldNotice.indexOf(field);
           expect(index).toBeGreaterThan(lastIndex);
@@ -699,7 +699,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(oldNotice).not.toContain("run /login ·");
         expect(session.isAlive()).toBe(true);
         await session.sendText("/allowlist");
-        await session.waitForPane((pane) => pane.includes("* allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
+        await session.waitForPane((pane) => pane.includes("» allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
@@ -734,7 +734,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("/allowlist");
-        await session.waitForText("* allowlist: effective persistent allow rules", 5_000);
+        await session.waitForText("» allowlist: effective persistent allow rules", 5_000);
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 3, 0);
         session.sendKeysImmediate(["Enter"]);
@@ -765,7 +765,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   test(
-    "an unresponsive MCP server blocks neither startup nor quitting",
+    "a launch starts no MCP server, and an unresponsive one blocks neither /mcp nor quitting",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-startup-")));
       const home = join(root, "home");
@@ -806,8 +806,10 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        // After the first frame the shell starts every server in the
-        // background; this one never answers. Quitting waits for no server.
+        // A launch starts no server: nothing reached this one by the time the composer is up. The first `/mcp`
+        // command starts it in the background; it never answers, and quitting waits for no server.
+        expect(requests).toBe(0);
+        await session.sendText("/mcp list");
         const connectDeadline = Date.now() + 5_000;
         while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
@@ -822,6 +824,59 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         }
         server.stop(true);
         endPending(pending);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "after the first frame the status line names a stdio MCP server whose command is missing, and starts no server",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-missing-")));
+      const home = join(root, "home");
+      const pidPath = join(root, "works-mcp.pid");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            works: {
+              type: "local",
+              command: [process.execPath, MODERN_FIXTURE],
+              enabled: true,
+              environment: { FX_MCP_PID_PATH: pidPath, FX_MCP_MODE: "normal" },
+            },
+            broken: { type: "local", command: ["fx-e2e-no-such-mcp-program"], enabled: true },
+          },
+        }),
+      );
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: root,
+          env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(5_000);
+        await session.waitForText("broken command not found · /mcp", 5_000);
+        const pane = (await session.capturePaneGrid()).join("\n");
+        expect(pane).not.toContain("works command not found");
+        // The check reads only the file system: neither server started.
+        expect(existsSync(pidPath)).toBe(false);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(5_000)).toBe(true);
+        expect(existsSync(pidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
         rmSync(root, { recursive: true, force: true });
       }
     },
@@ -921,7 +976,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
         expect(loaded()).toBe(true);
         await session.sendKeys("Enter");
-        await session.waitForText("  Remove        /mcp remove remote", 5_000);
+        await session.waitForText("  Remove        /mcp remove --global remote", 5_000);
       } finally {
         holder.kill();
         if (session) {
@@ -1428,9 +1483,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
   test(
     "a /theme switch out of a pinned theme draws the variant for the terminal's mode, as a start in that theme does",
     async () => {
-      // From FXC-3652: a launch with the theme pinned never learns the
-      // terminal's mode, so in a light terminal `/theme geist` drew geist's
-      // dark variant. tmux answers OSC 11 only with a pane background, and
+      // A launch with the theme pinned never learns the terminal's mode, so
+      // in a light terminal `/theme geist` could draw geist's dark
+      // variant. tmux answers OSC 11 only with a pane background, and
       // then it sends its color-scheme report too, which fx followed before.
       let reply = "";
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
@@ -1443,15 +1498,15 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       // started in `theme`: once two reads 300 ms apart agree, or, given
       // `want`, once it matches or 5 s passed, since the terminal's replies
       // may redraw it.
-      const afterSwitch = async (theme: string, terminal: Terminal, heading: boolean, want?: string) => {
+      const afterSwitch = async (theme: string, terminal: Terminal, heading: boolean, task: boolean, want?: string) => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-unpin-")));
         roots.push(root);
         const tape = join(root, "unpin.fxtape");
-        reply = `${heading ? "## Head one two\n\n" : ""}text \`code a b\` and [link c d](https://example.com/x) words\n\nUNPIN_REPLY_DONE\n`;
+        reply = `${heading ? "## Head one two\n\n" : ""}text \`code a b\` and [link c d](https://example.com/x) words\n\n${task ? "- [x] done item\n\n" : ""}UNPIN_REPLY_DONE\n`;
         const { stderrPath } = await startThemedSession(root, {}, { settingsTheme: theme, ...terminal, gateway, tape });
         await session!.sendText("Show the styled reply.");
         await session!.waitForReplyAndTurnEnd("UNPIN_REPLY_DONE", TIMEOUT);
-        const startup = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString();
+        const startup = Buffer.concat((await readWholeStdoutFrames(tape, TIMEOUT)).map((frame) => frame.payload)).toString();
         await session!.sendText("/theme geist");
         await session!.waitForText("theme: geist", TIMEOUT);
         const capture = () => normal(session!.run(["capture-pane", "-t", session!.name, "-e", "-p", "-J"], { stdio: "pipe", encoding: "utf-8" }));
@@ -1466,7 +1521,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         } else {
           await waitForCondition(() => (escapes = capture()) === want, 5_000);
         }
-        const all = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString();
+        const all = Buffer.concat((await readWholeStdoutFrames(tape, TIMEOUT)).map((frame) => frame.payload)).toString();
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         await session!.kill();
         session = null;
@@ -1494,15 +1549,21 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           // report says light before any OSC 11 reply.
           { name: "off, dark terminal", start: "off", terminal: { colorFgBg: "15;0" }, heading: true },
           { name: "off, light pane", start: "off", terminal: { paneBackground: "#ffffff" }, heading: true },
-          // From #5298's gate: a dark terminal whose COLORFGBG still says
+          // A dark terminal whose COLORFGBG still says
           // light, as a tmux or ssh session started from a light terminal
           // keeps it. The terminal's own reply wins.
           { name: "off, dark pane, light COLORFGBG", start: "off", terminal: { colorFgBg: "0;15", paneBackground: "#000000" }, heading: true },
+          // On a dark 256-color terminal, a switch out of fx's own dark theme
+          // must not draw inline code in the hint color (38;5;254) or the
+          // check mark in the warning color (38;5;214), as it would if those
+          // builtin slots shared one escape.
+          { name: "dark, dark terminal", start: "dark", terminal: { colorFgBg: "15;0" }, heading: false, task: true },
         ]) {
-          const key = JSON.stringify([scenario.terminal, scenario.heading]);
-          if (!references.has(key)) references.set(key, (await afterSwitch("geist", scenario.terminal, scenario.heading)).escapes);
+          const task = "task" in scenario && scenario.task === true;
+          const key = JSON.stringify([scenario.terminal, scenario.heading, task]);
+          if (!references.has(key)) references.set(key, (await afterSwitch("geist", scenario.terminal, scenario.heading, task)).escapes);
           const want = references.get(key)!;
-          const got = await afterSwitch(scenario.start, scenario.terminal, scenario.heading, want);
+          const got = await afterSwitch(scenario.start, scenario.terminal, scenario.heading, task, want);
           expectSameCells(got.escapes, want, scenario.name);
           // A pinned start asks the terminal nothing; the switch reads its
           // background.
@@ -2026,7 +2087,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   test(
     "a new repository sends the launch prompt and starts profile MCP servers at once, and holds an unapproved project server",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-prompt-")));
+      const root = makeSkillFixtureRoot();
       const home = realpathSync(createIsolatedTestHome());
       const repo = join(root, "repo");
       const stderrPath = join(root, "stderr.log");
@@ -2260,6 +2321,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
 
         session = await startTrustSession(repo, home, restartStderrPath);
         await session.waitForComposer(15_000);
+        // The trust is remembered: the next launch starts no server, and `/mcp show` needs it, which starts it.
+        await session.sendText("/mcp show project");
         await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
         const restartGrid = await session.capturePaneGrid();
         expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");
@@ -2524,6 +2587,396 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         }
         rmSync(root, { recursive: true, force: true });
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
+  test(
+    "/exit while a reply streams clears the Generating row and matches the resumed conversation text",
+    async () => {
+      const home = createIsolatedTestHome();
+      const encoder = new TextEncoder();
+      let closeStream: (() => void) | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const sendChunk = (delta: string) => {
+              const payload = JSON.stringify({
+                type: "text-delta",
+                id: "answer_1",
+                delta,
+              });
+              controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+            };
+            sendChunk("streamed complete line 01\nstreamed complete line 02\n");
+            sendChunk("partial streamed line 99");
+            closeStream = () => {
+              try { controller.close(); } catch {}
+            };
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+        });
+      });
+
+      const sharedEnv = {
+        HOME: home,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        AI_GATEWAY_API_KEY: "test-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "ask",
+      };
+
+      const extractConversationLines = (pane: string) =>
+        pane
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => !line.startsWith("» session resumed:") && (line.includes("streamed") || line.includes("stream please")));
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)}; printf 'FX_EXITED\\n'; sleep 30`,
+          width: 90,
+          height: 26,
+          env: sharedEnv,
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("stream please");
+        await session.waitForText("partial streamed line 99", 10_000);
+        await session.sendText("/exit");
+        const finalPane = await session.waitForText("FX_EXITED", 10_000);
+        expect(finalPane).not.toContain("Generating");
+        expect(finalPane).toContain("Resume this session with:");
+        const resumeId = finalPane.match(/Resume this session with:\s*\n\s*fx --resume (\S+)/)?.[1];
+        expect(resumeId).toBeTruthy();
+        const exitConversation = extractConversationLines(finalPane);
+        expect(exitConversation).toEqual([
+          "┃ stream please",
+          "streamed complete line 01",
+          "streamed complete line 02",
+          "partial streamed line 99",
+        ]);
+        await session.kill();
+        session = null;
+
+        // Resume the saved session and verify the rendered conversation text matches exactly.
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(resumeId!)}`,
+          width: 90,
+          height: 26,
+          env: sharedEnv,
+        });
+        await session.waitForComposer(15_000);
+        const resumedPane = await session.waitForText("partial streamed line 99", 10_000);
+        expect(extractConversationLines(resumedPane)).toEqual(exitConversation);
+      } finally {
+        closeStream?.();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "idle SIGTERM preserves conversation and shell lines, clears footer, and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayFinalText("completed reply stays on screen"),
+      );
+      try {
+        session = await TmuxSession.create({
+          cmd: `/bin/sh -c 'printf "SHELL-ABOVE-SIGNAL\\n"; exec "$1"' _ ${shellQuote(FX_BIN)}`,
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("keep this turn");
+        await session.waitForReplyAndTurnEnd("completed reply stays on screen", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("SHELL-ABOVE-SIGNAL");
+        expect(finalPane).toContain("keep this turn");
+        expect(finalPane).toContain("completed reply stays on screen");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).toMatch(/fx --resume \S+/);
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+O SIGTERM leaves alternate screen, clears stale footer, and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayFinalText("reply before full transcript"),
+      );
+      try {
+        session = await TmuxSession.create({
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "ctrlo-sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("show full transcript");
+        await session.waitForReplyAndTurnEnd("reply before full transcript", 10_000);
+        await session.sendKeys("C-o");
+        await session.waitForText("esc close", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("reply before full transcript");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full-screen file approval SIGTERM clears stale Working row and footer and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const ws = mkdtempSync(join(tmpdir(), "fx-sig-edit-"));
+      writeFileSync(join(ws, "notes.txt"), "alpha\nbeta\ngamma\n");
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayToolCall("call_sig_edit_1", "edit_file", {
+          path: "notes.txt",
+          old_string: "beta",
+          new_string: "BETA",
+        }),
+      );
+      try {
+        session = await TmuxSession.create({
+          cwd: ws,
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "fileappr-sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("edit notes.txt");
+        await session.waitForText("Apply this change", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("edit notes.txt");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain("Working");
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+        rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "SIGTERM right after resize during streaming or file approval clears stale Generating and Working rows",
+    async () => {
+      // 1. Streaming + resize 80x24 -> 54x12 + immediate SIGTERM.
+      {
+        const home = createIsolatedTestHome();
+        const encoder = new TextEncoder();
+        let closeStream: (() => void) | null = null;
+        const gateway = startDynamicFakeGateway(() => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const payload = JSON.stringify({
+                type: "text-delta",
+                id: "rz_stream_1",
+                delta: "resize stream line 01\nresize stream line 02\nresize stream line 03\n",
+              });
+              controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+              closeStream = () => {
+                try { controller.close(); } catch {}
+              };
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+          });
+        });
+        try {
+          session = await TmuxSession.create({
+            width: 80,
+            height: 24,
+            remainOnExit: true,
+            stderrPath: join(home, "stream-rz-stderr.log"),
+            env: {
+              HOME: home,
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              AI_GATEWAY_API_KEY: "test-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+            },
+          });
+          await session.waitForComposer(15_000);
+          await session.sendText("stream before resize");
+          await session.waitForText("resize stream line 03", 10_000);
+          await session.resizeWindow(54, 12, 0);
+          process.kill(session.processPid(), "SIGTERM");
+          expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(143);
+          const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(finalPane).toContain("Resume this session with:");
+          expect(finalPane).not.toContain("Generating");
+          expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+        } finally {
+          closeStream?.();
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 2. Full-screen file approval + resize 80x24 -> 54x12 + SIGTERM after alt-screen resize.
+      {
+        const home = createIsolatedTestHome();
+        const ws = mkdtempSync(join(tmpdir(), "fx-sig-rz-edit-"));
+        writeFileSync(join(ws, "notes.txt"), "alpha\nbeta\ngamma\n");
+        const gateway = startDynamicFakeGateway(() =>
+          fakeGatewayToolCall("call_sig_rz_edit_1", "edit_file", {
+            path: "notes.txt",
+            old_string: "beta",
+            new_string: "BETA",
+          }),
+        );
+        try {
+          session = await TmuxSession.create({
+            cwd: ws,
+            width: 80,
+            height: 24,
+            remainOnExit: true,
+            stderrPath: join(home, "fileappr-rz-stderr.log"),
+            env: {
+              HOME: home,
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              AI_GATEWAY_API_KEY: "test-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+            },
+          });
+          await session.waitForComposer(15_000);
+          await session.sendText("edit after resize");
+          await session.waitForText("Apply this change", 10_000);
+          await session.resizeWindow(54, 12, 300);
+          process.kill(session.processPid(), "SIGTERM");
+          expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(143);
+          const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(finalPane).toContain("Resume this session with:");
+          expect(finalPane).not.toContain("Working");
+          expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+          rmSync(ws, { recursive: true, force: true });
+        }
       }
     },
     TIMEOUT,

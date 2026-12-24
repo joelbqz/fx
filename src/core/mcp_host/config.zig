@@ -10,10 +10,17 @@ const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const slack = @import("slack.zig");
+const saved_tool_names = @import("saved_tool_names.zig");
+const share_key = @import("share_key.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
+
+/// fx's OAuth Client ID Metadata Document, which fx.sh serves. Its URL is the
+/// client ID fx signs in with at an authorization server that supports such
+/// documents, when the config names no client ID and no document of its own.
+const fx_client_metadata_url = "https://fx.sh/oauth/client-metadata.json";
 
 /// Why a configured server is not given to the engine.
 pub const Held = enum {
@@ -37,7 +44,6 @@ pub const Server = struct {
     name: []const u8,
     source: mcp_contract.ConfigSource,
     scope: mcp_contract.ConfigScope,
-    mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
     /// An HTTP server's URL, which also keys its credential; null for stdio.
     url: ?[]const u8,
@@ -59,10 +65,13 @@ pub const Server = struct {
     /// for all of them (`isShared`); the runtime routes it to the owner once
     /// that lands (`src/core/mcp_host/share_key.zig`).
     shared: bool = false,
+    /// Which file keeps the names of its tools from the last list fx got
+    /// (`saved_tool_names.zig`): null for a server held back.
+    list_key: ?saved_tool_names.Key = null,
 
     /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
-        return .{ .name = s.name, .url = s.url.?, .workspace = s.workspace, .mod_name = s.mod_name };
+        return .{ .name = s.name, .url = s.url.?, .workspace = s.workspace };
     }
 };
 
@@ -153,7 +162,6 @@ pub fn resolve(
             .name = try arena.dupe(u8, c.name),
             .source = c.source,
             .scope = c.scope,
-            .mod_name = if (c.mod_name) |m| try arena.dupe(u8, m) else null,
             .transport = c.transport,
             .url = if (c.url) |u| try arena.dupe(u8, u) else null,
             .command = if (c.command) |command| try commandLine(arena, command, c.args) else null,
@@ -207,6 +215,7 @@ pub fn resolve(
                 auth.resource = try fmt_rt.allocPrint(arena, "{s}/", .{origin(url)});
             };
         }
+        if (s.url != null and auth.client_metadata_url == null) auth.client_metadata_url = fx_client_metadata_url;
         // Where fx keeps logins, it decides each refresh.
         if (s.url != null) auth.refresh_via_host = true;
         // The server's own limits: how long its start may take, and how long a
@@ -215,7 +224,16 @@ pub fn resolve(
         timeouts.start_ms = c.startup_timeout_ms;
         timeouts.idle_ms = c.operation_timeout_ms;
         timeouts.hard_ms = @max(timeouts.hard_ms, c.operation_timeout_ms);
-        try engine.append(arena, .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts });
+        const engine_config: mcp.engine.Config = .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts };
+        // A process lists tools for the folder it runs in: where its config says, else fx's own, the
+        // workspace's. An HTTP server lists them for the login it has, which a project server keeps for its
+        // workspace alone (`credentialKey`).
+        const scope: ?[]const u8 = switch (transport) {
+            .stdio => |p| p.cwd orelse workspace_root,
+            .http => s.workspace,
+        };
+        s.list_key = saved_tool_names.keyOf(share_key.of(engine_config), scope);
+        try engine.append(arena, engine_config);
         try engine_server.append(arena, i);
     }
     return .{ .servers = servers, .shared = shared, .engine = engine.items, .engine_server = engine_server.items };
@@ -232,7 +250,7 @@ pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Ser
         } else null;
         o.* = s;
         o.name = if (old) |p| p.name else try arena.dupe(u8, s.name);
-        inline for (.{ "url", "command", "missing", "workspace", "mod_name" }) |field| {
+        inline for (.{ "url", "command", "missing", "workspace" }) |field| {
             @field(o, field) = try reuse(arena, @field(s, field), if (old) |p| @field(p, field) else null);
         }
     }
@@ -269,7 +287,7 @@ fn heldFor(c: *const McpServerConfig) ?Held {
 /// and it does not opt out: one copy for every session whose launch config
 /// matches (`src/core/mcp_host/share_key.zig`).
 fn isShared(c: *const McpServerConfig, held: ?Held) bool {
-    return c.transport == .stdio and c.enabled and held == null and c.acp_server_id == null and c.shared and c.source != .mod;
+    return c.transport == .stdio and c.enabled and held == null and c.acp_server_id == null and c.shared;
 }
 
 /// What a stdio server gets of fx's environment, as the MCP SDKs give it:
@@ -427,6 +445,40 @@ test "stdio and HTTP servers become engine configs; the rest are held back with 
     try testing.expectEqualStrings("NOT_SET", r.servers[7].missing.?);
 }
 
+test "a server's saved tool names are keyed by its launch config and the folder or login it lists them for, and a held server has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const configs = [_]McpServerConfig{
+        .{ .name = "ctx", .command = "node", .args = &.{"ctx.js"}, .shared = false },
+        .{ .name = "ctx", .command = "node", .args = &.{"other.js"}, .shared = false },
+        .{ .name = "ctx", .command = "node", .args = &.{"ctx.js"}, .shared = false, .cwd = "/tmp" },
+        .{ .name = "docs", .transport = .http, .url = "https://docs.example/mcp" },
+        .{ .name = "kit", .command = "kit" },
+        .{ .name = "off", .command = "x", .enabled = false },
+        .{ .name = "team", .transport = .http, .url = "https://docs.example/mcp", .source = .workspace, .scope = .workspace, .workspace_admission = .approved },
+    };
+    const here = try resolve(arena, &configs, &inherited, "/Users/example/repo", "/Users/example");
+    const there = try resolve(arena, &configs, &inherited, "/Users/example/other", "/Users/example");
+
+    for (here.servers[0..5]) |s| try testing.expect(s.list_key != null);
+    try testing.expect(here.servers[5].list_key == null);
+    // Another command, or another folder, is another file: a server that runs in fx's folder runs in the workspace.
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &here.servers[1].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &here.servers[2].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &there.servers[0].list_key.?));
+    // A server whose folder its config names, an HTTP server, and a shared profile server, which runs in the
+    // user's home, are the same in every workspace.
+    try testing.expect(here.shared[4]);
+    for ([_]usize{ 2, 3, 4 }) |k| try testing.expectEqualStrings(&here.servers[k].list_key.?, &there.servers[k].list_key.?);
+    // A project HTTP server signs in for its workspace alone, so each workspace has its own names, and none are the
+    // profile server's at the same address.
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &there.servers[6].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &here.servers[3].list_key.?));
+}
+
 test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unless the config names its own app or port; no other server does" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -461,6 +513,27 @@ test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unles
     // A port the config names wins.
     try testing.expect(r.servers[4].slack_app);
     try testing.expectEqual(@as(?u16, 4242), r.servers[4].callback_port);
+}
+
+test "an HTTP server signs in with fx's client ID metadata document unless its config names one; a stdio server gets none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const configs = [_]McpServerConfig{
+        .{ .name = "plain", .transport = .http, .url = "https://mcp.example.com/mcp" },
+        .{ .name = "scoped", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .scopes = &.{} } },
+        .{ .name = "own", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .client_metadata_url = @constCast("https://client.example/fx.json") } },
+        .{ .name = "registered", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .client_id = @constCast("c1") } },
+        .{ .name = "local", .command = "node" },
+    };
+    const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
+    try testing.expectEqualStrings("https://fx.sh/oauth/client-metadata.json", r.engine[0].auth.client_metadata_url.?);
+    try testing.expectEqualStrings("https://fx.sh/oauth/client-metadata.json", r.engine[1].auth.client_metadata_url.?);
+    try testing.expectEqualStrings("https://client.example/fx.json", r.engine[2].auth.client_metadata_url.?);
+    // The engine signs in as a client ID the config names before any metadata document.
+    try testing.expectEqualStrings("c1", r.engine[3].auth.client_id.?);
+    try testing.expect(r.engine[4].auth.client_metadata_url == null);
 }
 
 test "a stdio server gets only the MCP SDKs' few variables of fx's, then its own env" {
@@ -602,24 +675,4 @@ test "a stdio server's command line quotes what a shell would split" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("node server.js --port 3", try commandLine(arena.allocator(), "node", &.{ "server.js", "--port", "3" }));
     try std.testing.expectEqualStrings("npx '' 'a b' 'it'\\''s' '$HOME'", try commandLine(arena.allocator(), "npx", &.{ "", "a b", "it's", "$HOME" }));
-}
-
-test "a mod server is never shared, carries mod_name on Server and credentialKey, and uses its cwd" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var inherited: std.process.Environ.Map = .init(testing.allocator);
-    defer inherited.deinit();
-    const configs = [_]McpServerConfig{
-        .{ .name = "fs", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = "/m/alpha/bin/fs", .cwd = "/m/alpha", .shared = true },
-        .{ .name = "web", .source = .mod, .scope = .profile, .mod_name = "alpha", .transport = .http, .url = "https://a.example/mcp", .allow_stored_credentials = true },
-    };
-    const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
-    try testing.expectEqual(@as(usize, 2), r.engine.len);
-    try testing.expect(!r.shared[0]);
-    try testing.expect(!r.servers[0].shared);
-    try testing.expectEqual(@as(?Held, null), r.servers[0].held);
-    try testing.expectEqualStrings("alpha", r.servers[0].mod_name.?);
-    try testing.expectEqualStrings("/m/alpha", r.engine[0].transport.stdio.cwd.?);
-    try testing.expectEqualStrings("alpha", r.servers[1].credentialKey().mod_name.?);
-    try testing.expectEqual(@as(?[]const u8, null), r.servers[1].credentialKey().workspace);
 }

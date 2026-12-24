@@ -37,6 +37,8 @@ class ReleaseDryRunError(Exception):
 
 RESULTS = ("success", "failure", "cancelled", "skipped")
 NOT_FINISHED = ("failure", "cancelled")
+FULL_PGSO_JOBS = frozenset({"build-linux-aarch64", "build-linux-x86_64", "build-macos-arm64"})
+FAST_PGSO_JOBS = frozenset({"build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"})
 
 
 def outcome(needs: Mapping[str, Mapping[str, object]]) -> tuple[str, list[str]]:
@@ -53,7 +55,18 @@ def outcome(needs: Mapping[str, Mapping[str, object]]) -> tuple[str, list[str]]:
     failed = sorted(job for job, result in results.items() if result in NOT_FINISHED)
     if failed:
         return "failed", failed
-    if all(result == "success" for result in results.values()):
+    inactive_jobs: frozenset[str] = frozenset()
+    select = needs.get("select")
+    outputs = select.get("outputs") if isinstance(select, Mapping) else None
+    mode = outputs.get("pgso_mode") if isinstance(outputs, Mapping) else None
+    if mode == "full" and FAST_PGSO_JOBS <= set(results):
+        inactive_jobs = FAST_PGSO_JOBS
+    elif mode == "fast" and FULL_PGSO_JOBS <= set(results):
+        inactive_jobs = FULL_PGSO_JOBS
+    if all(
+        result == ("skipped" if job in inactive_jobs else "success")
+        for job, result in results.items()
+    ):
         return "passed", []
     return "incomplete", []
 
@@ -99,13 +112,13 @@ def issue_number(issue: Mapping[str, object]) -> int:
     return number
 
 
-def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
-    """The open issues titled exactly ISSUE_TITLE, oldest first. The search
-    also matches longer titles, so each title is compared whole."""
+def open_issue_numbers(repo: str, gh: GhRunner, title: str = ISSUE_TITLE) -> list[int]:
+    """The open issues titled exactly `title`, oldest first. The search also
+    matches longer titles, so each title is compared whole."""
     listed = gh(
         [
             "issue", "list", "--repo", repo, "--state", "open",
-            "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title",
+            "--search", f'"{title}" in:title', "--json", "number,title",
             "--limit", str(ISSUE_LIST_LIMIT),
         ],
         None,
@@ -115,7 +128,7 @@ def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
         issues = json.loads(listed)
         if not isinstance(issues, list):
             raise TypeError
-        numbers = sorted(issue_number(issue) for issue in issues if issue["title"] == ISSUE_TITLE)
+        numbers = sorted(issue_number(issue) for issue in issues if issue["title"] == title)
     except (json.JSONDecodeError, TypeError, KeyError, ValueError):
         raise ReleaseDryRunError("gh issue list did not return a list of issues") from None
     return numbers

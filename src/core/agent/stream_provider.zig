@@ -7,6 +7,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -18,6 +19,7 @@ const Allocator = std.mem.Allocator;
 /// Transport parser callback shapes. Provider boundaries expose `EventSink`;
 /// concrete reducers may use these adapters internally.
 pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: []const u8) void;
+pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
 /// A streamed tool call's id and its arguments so far, which may stop
 /// anywhere. Both are borrowed for the call only.
 pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
@@ -32,6 +34,8 @@ pub const ToolStartCallback = *const fn (
 pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
+    /// A piece of the reply's text. An empty one says that a text part starts,
+    /// where the provider marks it.
     content_delta: []const u8,
     reasoning_delta: []const u8,
     tool_started: struct {
@@ -40,6 +44,12 @@ pub const Event = union(enum) {
         label: ?[]const u8 = null,
         /// Complete arguments borrowed only for synchronous event delivery.
         arguments_json: ?[]const u8 = null,
+        /// True when the adapter synthesized an early request notice without a
+        /// separate wire start event (standalone AI Gateway `tool-call` or
+        /// Chat Completions tool deltas).
+        early_request: bool = false,
+        /// True when the provider executes this tool call itself (`RULES.md` R3.3).
+        provider_executed: bool = false,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -53,6 +63,9 @@ pub const Event = union(enum) {
     /// reply may still stream text after it. Borrowed only for synchronous
     /// event delivery.
     provider_tool_result: types.ToolCall,
+    /// The provider began a reasoning block. It carries no text, so it also
+    /// comes for reasoning the provider encrypts or redacts.
+    reasoning_started,
 };
 
 pub const EventSink = struct {
@@ -74,6 +87,10 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .reasoning_delta = chunk });
     }
 
+    pub fn onReasoningStart(context: *anyopaque) void {
+        fromContext(context).emit(.reasoning_started);
+    }
+
     pub fn onToolInputChunk(context: *anyopaque, chunk: []const u8) void {
         fromContext(context).emit(.{ .tool_input_delta = chunk });
     }
@@ -92,12 +109,37 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
     }
 
+    pub fn onEarlyToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
+    }
+
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
         fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
+    pub fn onProviderToolStart(context: *anyopaque, name: []const u8) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = "", .name = name, .provider_executed = true } });
+    }
+
     fn fromContext(context: *anyopaque) *EventSink {
         return @ptrCast(@alignCast(context));
+    }
+};
+
+pub const TransportStage = enum(u8) { connecting, sending, waiting_for_reply };
+
+pub const StageSink = struct {
+    context: *anyopaque,
+    emit_fn: *const fn (context: *anyopaque, stage: TransportStage) void,
+
+    pub fn emit(self: StageSink, stage: TransportStage) void {
+        self.emit_fn(self.context, stage);
     }
 };
 
@@ -117,6 +159,8 @@ pub const Admission = struct {
 /// Core uses it to distinguish safe retries from potentially billed delivery.
 pub const DeliveryCertainty = struct {
     state: std.atomic.Value(State) = .init(.definitely_unsent),
+    /// Asked by `beginDelivery` each time the request is about to leave; false keeps it from leaving.
+    gate: ?DeliveryGate = null,
 
     pub const State = enum(u8) {
         definitely_unsent,
@@ -131,9 +175,41 @@ pub const DeliveryCertainty = struct {
         self.state.store(.possibly_sent, .seq_cst);
     }
 
+    /// The request is about to leave, right before its first byte: asks the gate, and when it lets the request
+    /// go, marks it as one that may have reached its provider. False when the gate refused; the caller then
+    /// sends nothing and ends the call as cancelled.
+    pub fn beginDelivery(self: *DeliveryCertainty) bool {
+        if (self.gate) |gate| {
+            if (!gate.may_send_fn(gate.context)) return false;
+        }
+        self.markPossiblySent();
+        return true;
+    }
+
+    /// The client judged that the attempt `beginDelivery` let go never reached the provider, and sends the
+    /// request again: tells the gate. The state stays `possibly_sent`, which a resend keeps.
+    pub fn withdrawDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.withdraw_fn) |withdraw| withdraw(gate.context);
+    }
+
+    /// A response byte came back: the provider has the request. Tells the gate.
+    pub fn confirmDelivery(self: *DeliveryCertainty) void {
+        const gate = self.gate orelse return;
+        if (gate.confirm_fn) |confirm| confirm(gate.context);
+    }
+
     pub fn load(self: *const DeliveryCertainty) State {
         return self.state.load(.seq_cst);
     }
+};
+
+/// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
+const DeliveryGate = struct {
+    context: *anyopaque,
+    may_send_fn: *const fn (context: *anyopaque) bool,
+    withdraw_fn: ?*const fn (context: *anyopaque) void = null,
+    confirm_fn: ?*const fn (context: *anyopaque) void = null,
 };
 
 /// Selects the layer that owns retries for a provider request.
@@ -183,7 +259,104 @@ pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
     expired_wait: ?ExpiredWait = null,
+    /// The adapter's words for a connection it could not make, such as a
+    /// gateway on this machine that is not running, so the person is not
+    /// told that the network is down. Borrowed until the attempt's failure is
+    /// handled.
+    unreachable_text: ?[]const u8 = null,
+    /// Confirmed price receipt kept when a stop ended the reply after finish.
+    /// Only AI Gateway's native transport sets it; the host transport returns such a reply.
+    stopped_receipt: ?session_usage.Receipt = null,
+    /// SHA-256 fingerprint of the cut stream when `GatewayStreamRepetition`
+    /// fires, used to relax the third identical retry to 64 KiB.
+    repetition_fingerprint: ?[32]u8 = null,
+    host_buf: [255]u8 = undefined,
+    host_len: u8 = 0,
+    dns_error_buf: [24]u8 = undefined,
+    dns_error_len: u8 = 0,
+    so_error_buf: [24]u8 = undefined,
+    so_error_len: u8 = 0,
+    x_vercel_id_buf: [64]u8 = undefined,
+    x_vercel_id_len: u8 = 0,
+    request_bytes: u32 = 0,
+
+    fn copyInline(buf: []u8, value: []const u8) u8 {
+        const len = @min(value.len, buf.len);
+        @memcpy(buf[0..len], value[0..len]);
+        return @intCast(len);
+    }
+
+    pub fn setHost(self: *AttemptEvidence, value: []const u8) void {
+        const safe = if (text_utils.textHoldsDelimitedKey(value)) "[redacted]" else value;
+        self.host_len = copyInline(&self.host_buf, safe);
+    }
+
+    pub fn host(self: *const AttemptEvidence) []const u8 {
+        return self.host_buf[0..self.host_len];
+    }
+
+    pub fn setDnsError(self: *AttemptEvidence, value: []const u8) void {
+        self.dns_error_len = copyInline(&self.dns_error_buf, value);
+    }
+
+    pub fn dnsError(self: *const AttemptEvidence) []const u8 {
+        return self.dns_error_buf[0..self.dns_error_len];
+    }
+
+    pub fn setSoError(self: *AttemptEvidence, value: []const u8) void {
+        self.so_error_len = copyInline(&self.so_error_buf, value);
+    }
+
+    pub fn soError(self: *const AttemptEvidence) []const u8 {
+        return self.so_error_buf[0..self.so_error_len];
+    }
+
+    pub fn setXVercelId(self: *AttemptEvidence, value: []const u8) void {
+        self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
+    }
+
+    pub fn xVercelId(self: *const AttemptEvidence) []const u8 {
+        return self.x_vercel_id_buf[0..self.x_vercel_id_len];
+    }
 };
+
+test "AttemptEvidence stores inline fields with truncation and copies by value" {
+    var ev: AttemptEvidence = .{};
+    try std.testing.expectEqualStrings("", ev.host());
+    try std.testing.expectEqualStrings("", ev.dnsError());
+    try std.testing.expectEqualStrings("", ev.soError());
+    try std.testing.expectEqualStrings("", ev.xVercelId());
+
+    ev.setHost("ai-gateway.vercel.sh");
+    ev.setDnsError("EAI_NONAME");
+    ev.setSoError("ECONNRESET");
+    ev.setXVercelId("sfo1::abc-123");
+    ev.request_bytes = 4096;
+
+    const copy = ev;
+    ev.setHost("changed.example");
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", copy.host());
+    try std.testing.expectEqualStrings("EAI_NONAME", copy.dnsError());
+    try std.testing.expectEqualStrings("ECONNRESET", copy.soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", copy.xVercelId());
+    try std.testing.expectEqual(@as(u32, 4096), copy.request_bytes);
+
+    const long_id: [80]u8 = @splat('x');
+    ev.setXVercelId(&long_id);
+    try std.testing.expectEqual(@as(usize, 64), ev.xVercelId().len);
+
+    const Capture = struct {
+        last: ?TransportStage = null,
+        fn emit(raw: *anyopaque, stage: TransportStage) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = stage;
+        }
+    };
+    var cap: Capture = .{};
+    const sink: StageSink = .{ .context = &cap, .emit_fn = Capture.emit };
+    sink.emit(.waiting_for_reply);
+    try std.testing.expectEqual(@as(?TransportStage, .waiting_for_reply), cap.last);
+}
 
 /// The words that name the connection, the bound, and the setting to raise,
 /// written to `buf`: the retry status shows them, and the failure text
@@ -249,6 +422,56 @@ pub const CooperativePulse = struct {
         try self.run(self.ctx);
     }
 };
+
+/// Whether the turn was cancelled, read after one run of `cooperative_pulse`.
+/// A one-thread host, such as the browser terminal, learns of a cancel such
+/// as `abort()` only in its pulse, and a host call such as a workspace
+/// `shell.run` waits with no pulse. So every check that decides whether work
+/// goes on after such a wait, a request about to open or the next tool call,
+/// runs the pulse first. A turn already cancelled stays cancelled whatever a
+/// pulse does, so it gets no pulse: an error from a host's pulse after its
+/// cancel would fail a turn that is already cancelled.
+pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cancel_flag.load(.seq_cst)) return true;
+    if (cooperative_pulse) |callback| try callback.pulse();
+    return cancel_flag.load(.seq_cst);
+}
+
+test "a cancel the pulse learns of counts, and a host with no pulse reads the flag alone" {
+    const CancellingPulse = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            self.cancel_flag.store(true, .seq_cst);
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!try cancelledAfterPulse(&cancel_flag, null));
+    var pulse: CancellingPulse = .{ .cancel_flag = &cancel_flag };
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = CancellingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 1), pulse.runs);
+    // The Node addon's cancel comes from another thread, with no pulse.
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
+
+test "a turn already cancelled counts as cancelled with no pulse" {
+    const FailingPulse = struct {
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            return error.TestPulseAfterCancel;
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var pulse: FailingPulse = .{};
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = FailingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 0), pulse.runs);
+}
 
 pub const VisionMode = enum {
     unavailable,
@@ -381,7 +604,7 @@ pub fn carryContextNotes(arena: Allocator, messages: []const types.ChatMessage) 
                 }
                 const bytes = if (message.content) |content| content.len else 0;
                 debug_trace.logf("agent", "context_note_sent_alone reason=no_tool_result_or_user_message_before_it bytes={d}", .{bytes});
-                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content });
+                carried.appendAssumeCapacity(.{ .role = .user, .content = message.content, .request_source = message.request_source });
                 continue;
             };
             const result = &carried.items[index];
@@ -560,9 +783,13 @@ pub const ModelRequest = struct {
     delivery: *DeliveryCertainty,
     attempt_evidence: *AttemptEvidence,
     events: EventSink,
+    stage: ?StageSink = null,
     admission: Admission = .{},
     cancel_flag: *std.atomic.Value(bool),
     provider_attempt_owner: ProviderAttemptOwner = .transport,
+    /// When true, raise the gateway repetition cut threshold from 8 KiB to
+    /// 64 KiB for this single attempt after two identical repetition cuts.
+    relaxed_repetition_limit: bool = false,
 
     pub fn data(self: ModelRequest) RequestData {
         return .{
@@ -582,7 +809,7 @@ pub const ModelRequest = struct {
     }
 };
 
-pub const ResultOwnership = enum {
+const ResultOwnership = enum {
     borrowed,
     owned,
 };
@@ -615,6 +842,15 @@ pub const FailureKind = enum {
             .service_unavailable => .unavailable,
             .gateway_timeout => .gateway_timeout,
             else => if (types.isRetryableServerStatus(@backingInt(status))) .server_error else .provider_error,
+        };
+    }
+
+    /// Whether the same request can succeed later: a rate limit or a failure
+    /// on the provider's side. Every other kind fails the same way again.
+    pub fn resendable(self: FailureKind) bool {
+        return switch (self) {
+            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
+            .invalid_request, .unauthorized, .forbidden, .request_too_large, .quota_exhausted, .provider_error => false,
         };
     }
 };
@@ -682,6 +918,66 @@ pub fn isContextOverflow(failure: Failure) bool {
     return false;
 }
 
+/// What tells whether a refusal that names no cause refused the request's length.
+const LengthEvidence = struct {
+    /// The error body gives no reason (`gateway_error_format.namesNoCause`).
+    names_no_cause: bool,
+    /// The catalog gives the model no context window.
+    window_unknown: bool,
+    request_bytes: usize,
+    /// The size of the last request this provider and model took, if known.
+    last_taken_bytes: ?usize,
+    /// Images the model has not taken before, a likelier cause.
+    untried_images: usize = 0,
+    out_of_credits: bool = false,
+};
+
+/// Whether a 400 that names no cause most likely refused the request's
+/// length: fx does not know the model's context window, and the request is
+/// larger than the last one the model took. Some providers refuse an
+/// overlong request with a bare "Bad Request", which `isContextOverflow`
+/// cannot tell.
+pub fn refusedForLength(failure: Failure, evidence: LengthEvidence) bool {
+    if (failure.kind != .invalid_request or failure.daily_limit or failure.needs_account_change) return false;
+    if (!evidence.names_no_cause) return false;
+    if (!evidence.window_unknown or evidence.untried_images > 0 or evidence.out_of_credits) return false;
+    const taken = evidence.last_taken_bytes orelse return false;
+    return evidence.request_bytes > taken;
+}
+
+test "a bare refusal counts as too long only when it outgrew what the model took and its window is unknown" {
+    const bare: Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    const grown: LengthEvidence = .{ .names_no_cause = true, .window_unknown = true, .request_bytes = 600_000, .last_taken_bytes = 450_000 };
+    try std.testing.expect(refusedForLength(bare, grown));
+
+    var gave_a_reason = grown;
+    gave_a_reason.names_no_cause = false;
+    try std.testing.expect(!refusedForLength(bare, gave_a_reason));
+
+    var not_grown = grown;
+    not_grown.request_bytes = 450_000;
+    try std.testing.expect(!refusedForLength(bare, not_grown));
+    var nothing_taken = grown;
+    nothing_taken.last_taken_bytes = null;
+    try std.testing.expect(!refusedForLength(bare, nothing_taken));
+    var window_known = grown;
+    window_known.window_unknown = false;
+    try std.testing.expect(!refusedForLength(bare, window_known));
+    var new_images = grown;
+    new_images.untried_images = 1;
+    try std.testing.expect(!refusedForLength(bare, new_images));
+    var no_credits = grown;
+    no_credits.out_of_credits = true;
+    try std.testing.expect(!refusedForLength(bare, no_credits));
+
+    // Refusals with a cause of their own.
+    for ([_]FailureKind{ .unauthorized, .forbidden, .rate_limited, .quota_exhausted, .server_error, .provider_error }) |kind| {
+        try std.testing.expect(!refusedForLength(.{ .kind = kind }, grown));
+    }
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .daily_limit = true }, grown));
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .needs_account_change = true }, grown));
+}
+
 test "a context overflow is recognized in each family's words, and nothing else is" {
     const overflows = [_][]const u8{
         "{\"error\":{\"code\":\"context_length_exceeded\"}}",
@@ -697,6 +993,27 @@ test "a context overflow is recognized in each family's words, and nothing else 
     try std.testing.expect(!isContextOverflow(.{ .kind = .invalid_request, .detail = @constCast("invalid tool schema") }));
     try std.testing.expect(!isContextOverflow(.{ .kind = .invalid_request }));
     try std.testing.expect(!isContextOverflow(.{ .kind = .rate_limited, .detail = @constCast("context_length_exceeded") }));
+}
+
+test "a reply whose provider removed the compaction block comes back as a refusal of it, with the provider's words" {
+    const alloc = std.testing.allocator;
+    const words = "provider_error: Amazon Bedrock cannot replay custom content of kind 'openai.compaction'.";
+    const removed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .removed_compaction_block, .provider_failure_detail = try alloc.dupe(u8, words) },
+        .ownership = .owned,
+    } };
+    var refusal = removed.removedBlockAsRefusal(alloc);
+    defer refusal.deinit(alloc);
+    try std.testing.expectEqual(FailureKind.invalid_request, refusal.failed.kind);
+    try std.testing.expectEqualStrings(words, refusal.failed.detail.?);
+
+    // Any other reply, failed or not, stays as it is.
+    const served: Result = .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } };
+    try std.testing.expectEqualStrings("ok", served.removedBlockAsRefusal(alloc).completed.completion.content.?);
+    const timed_out: Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .gateway_stream_timeout } } };
+    try std.testing.expectEqual(types.ProviderFailureCause.gateway_stream_timeout, timed_out.removedBlockAsRefusal(alloc).completed.completion.provider_failure_cause.?);
+    const refused: Result = .{ .failed = .{ .kind = .forbidden } };
+    try std.testing.expectEqual(FailureKind.forbidden, refused.removedBlockAsRefusal(alloc).failed.kind);
 }
 
 pub const Result = union(enum) {
@@ -725,7 +1042,7 @@ pub const Result = union(enum) {
                 copy.completed.ownership = .owned;
                 const dst = &copy.completed.completion;
                 const src = completed.completion;
-                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "provider_failure_detail", "provider_state_json" };
+                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "routed_model", "provider_failure_detail", "provider_state_json" };
                 inline for (strings) |field| @field(dst, field) = null;
                 dst.tool_calls = &.{};
                 errdefer copy.deinit(alloc);
@@ -735,6 +1052,27 @@ pub const Result = union(enum) {
                 dst.tool_calls = try types.dupeToolCallSlice(alloc, src.tool_calls);
                 return copy;
             },
+        }
+    }
+
+    /// A reply whose provider removed the request's compaction block, which
+    /// it cannot send (`types.ProviderFailureCause.removed_compaction_block`),
+    /// as the refusal of that block it stands for: an `invalid_request` with
+    /// the provider's words, which the turn answers by dropping the block
+    /// (`compactor.Request.drop_block`). Any other result comes back as it
+    /// is. Takes `self`, which must be owned when it changes.
+    pub fn removedBlockAsRefusal(self: Result, alloc: Allocator) Result {
+        var result = self;
+        switch (result) {
+            .completed => |*completed| {
+                if (completed.completion.provider_failure_cause != .removed_compaction_block) return result;
+                std.debug.assert(completed.ownership == .owned);
+                const detail = completed.completion.provider_failure_detail;
+                completed.completion.provider_failure_detail = null;
+                result.deinit(alloc);
+                return .{ .failed = .{ .kind = .invalid_request, .detail = if (detail) |text| @constCast(text) else null, .ownership = .owned } };
+            },
+            .failed => return result,
         }
     }
 
@@ -749,6 +1087,7 @@ pub const Result = union(enum) {
                 if (completed.completion.generation_id) |id| alloc.free(@constCast(id));
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
                 if (completed.completion.served_model) |model| alloc.free(@constCast(model));
+                if (completed.completion.routed_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
                 if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));
@@ -902,6 +1241,15 @@ pub const BuildRequestFn = *const fn (
     request: RequestData,
 ) anyerror![]u8;
 
+/// A provider that continued after its last tool returned kept two history
+/// messages in one reply. Both projections belong to the turn arena.
+pub const TerminalReplay = struct {
+    step: types.ProviderReplay,
+    reply: ?types.ProviderReplay = null,
+    step_end: usize,
+    reply_start: usize,
+};
+
 pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
@@ -914,26 +1262,48 @@ pub const Provider = struct {
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.
     project_replay_fn: ?*const fn (Allocator, ?types.ProviderReplay, []const types.ToolCall, bool, bool) anyerror!?types.ProviderReplay = null,
+    split_terminal_replay_fn: ?*const fn (Allocator, types.ProviderReplay, []const u8) anyerror!?TerminalReplay = null,
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
+    /// Models to name when the account cannot use the request's model, best
+    /// first. Static data; empty names none.
+    fallback_models: []const []const u8 = &.{},
     /// Whose own on-demand compaction writes `model`'s compaction block
-    /// through this provider; null when none does.
+    /// through this provider; null when none does. The only answer to
+    /// whether a compaction asks the provider for its block: callers ask
+    /// `providerCompaction` and never check the provider id themselves. Only
+    /// the AI Gateway stream sets it (`vercel_model_policy.providerCompaction`).
     provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    keeps_turns_after_block_fn: ?*const fn (model: []const u8) bool = null,
     /// A reply `model` wrote keeps its reasoning only after the exact
     /// messages it was written after, for any model whose replies a session
     /// on this provider may hold. A provider that also sets
     /// `provider_compaction_fn` answers true for every model whose
     /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
     binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
-    /// A reply's provider replay parts hold one compaction block.
-    holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
+    /// A reply's provider replay parts, with its text, hold one whole
+    /// compaction block of the `expected` provider.
+    holds_compaction_block_fn: ?*const fn (alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool = null,
     /// `model` takes a change of reasoning effort as a message in the
     /// conversation through this provider (D106).
     effort_updates_fn: ?*const fn (model: []const u8) bool = null,
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// The only effort levels this provider sends for `model`, known without
+    /// a model catalog, in the provider's order; none for a model that takes
+    /// none. Google's adapter fixes them in its code, and a custom
+    /// connection's settings declare them. Null when the provider reads them
+    /// from its catalog.
+    fixed_efforts_fn: ?*const fn (context: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions = null,
+
+    /// The levels `model` takes on this provider, when its adapter or its
+    /// settings fix them, so they are known without waiting for a catalog.
+    pub fn fixedEfforts(self: Provider, model: []const u8) ?model_capabilities.ReasoningEffortOptions {
+        const fixed = self.fixed_efforts_fn orelse return null;
+        return fixed(self.context, model);
+    }
 
     pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
         const made = self.from_openai_or_anthropic_fn orelse return false;
@@ -950,6 +1320,12 @@ pub const Provider = struct {
         return find(model);
     }
 
+    /// Whether turns stay unchanged after `model`'s own compaction block.
+    pub fn keepsTurnsAfterBlock(self: Provider, model: []const u8) bool {
+        const keeps = self.keeps_turns_after_block_fn orelse return true;
+        return keeps(model);
+    }
+
     /// A reply `model` wrote keeps its reasoning only after the exact
     /// messages it was written after, for any model whose replies a session
     /// on this provider may hold, so fx's own summary keeps no such reply.
@@ -958,9 +1334,9 @@ pub const Provider = struct {
         return self.providerCompaction(model) != null;
     }
 
-    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, parts_json: []const u8) bool {
+    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
         const holds = self.holds_compaction_block_fn orelse return false;
-        return holds(alloc, parts_json);
+        return holds(alloc, expected, parts_json, text);
     }
     /// Borrows unchanged payloads; projected payloads live in the caller's arena.
     pub fn projectReplay(self: Provider, arena: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
@@ -1125,6 +1501,10 @@ test "event sink callback adapters emit the matching events" {
     const on_reasoning: StreamCallback = EventSink.onReasoningChunk;
     on_reasoning(&sink, "thought");
     try std.testing.expectEqualStrings("thought", capture.last.?.reasoning_delta);
+
+    const on_reasoning_start: ReasoningStartCallback = EventSink.onReasoningStart;
+    on_reasoning_start(&sink);
+    try std.testing.expect(capture.last.? == .reasoning_started);
 
     const on_tool_input: StreamCallback = EventSink.onToolInputChunk;
     on_tool_input(&sink, "{\"a\"");

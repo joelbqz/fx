@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { strict as assert } from "node:assert";
-import { closeSync } from "node:fs";
+import { closeSync, rmSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -26,6 +26,7 @@ assert.equal(typeof listModels, "function");
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const realNativeAddon = resolve(scriptDir, "../../zig-out/lib/libfx.node");
 const dir = await mkdtemp(resolve(tmpdir(), "libfx-loader-"));
+process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
 const nativePath = resolve(dir, "native.mjs");
 await writeFile(nativePath, `
   export const libfxApiVersion = 3;
@@ -107,6 +108,23 @@ await assert.rejects(
   }),
   (error) => error?.code === "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE" &&
     !String(error.cause).includes("old addon must not receive google"),
+);
+
+await assert.rejects(
+  createFxEngine({
+    backend: "native",
+    nativeAddon: {
+      libfxApiVersion: 4,
+      supportsGoogle: true,
+      createCore() { throw new Error("old addon must not receive googlePlan"); },
+    },
+    provider: "google",
+    googlePlan: true,
+    model: "gemini-4-hydrogen",
+    credentials: () => ({ accessToken: "ya29.plan" }),
+  }),
+  (error) => error?.code === "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE" &&
+    !String(error.cause).includes("old addon must not receive googlePlan"),
 );
 
 for (const gatewayChatUrl of [
@@ -214,7 +232,7 @@ for (const [name] of versionFixtures) {
 await assert.rejects(
   createFxEngine({ nativeAddon: pathToFileURL(matchingVersionPath), backend: "native", apiKey: "loader-key" }),
   (error) => error?.code === "MATCHING_VERSION_INVOKED",
-  "matching v3 low-level addon must reach createCore",
+  "matching v4 low-level addon must reach createCore",
 );
 
 const addon = createRequire(import.meta.url)(realNativeAddon);

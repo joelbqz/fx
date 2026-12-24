@@ -1,5 +1,4 @@
 const std = @import("std");
-const experiments = @import("../core/config/experiments.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -8,6 +7,7 @@ const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const mcp_health = @import("../core/mcp/health.zig");
 const project_config = @import("../core/mcp/project_config.zig");
 const workspace_config = @import("../core/mcp/workspace_config.zig");
+const config_stamp = @import("../core/mcp/config_stamp.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const config_file = @import("../core/mcp_host/config_file.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -15,7 +15,6 @@ const build_options = @import("build_options");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
@@ -34,157 +33,166 @@ pub fn configPathFromHome(alloc: Allocator, home: []const u8) ![]u8 {
 pub const NativeConfigs = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
-    mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null,
-    mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null,
 
     pub fn deinit(self: *NativeConfigs, alloc: Allocator) void {
         freeConfigs(alloc, &self.configs);
         for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
         self.diagnostics.deinit(alloc);
-        if (comptime !build_options.libfx) {
-            if (self.mod_pins) |*pins| pins.deinit(alloc);
-            if (self.mods_root) |root| alloc.free(root);
-        }
         self.* = undefined;
     }
 };
 
-/// Shared helper used by `loadNativeConfigs`, `inspectLocalConfig`, and ACP
-/// `appendMcpConfigs` to load enabled mods' `"mcp"` servers under pins,
-/// skipping profile-shadowed servers and cross-mod clashes. Broken mods trace
-/// to `debug_trace` only so PR 2's notes are never repeated.
-pub fn loadModServersForProfile(
-    alloc: Allocator,
-    home: []const u8,
-    profile: []const McpServerConfig,
-    diagnostics: ?*std.ArrayList(project_config.WorkspaceDiagnostic),
-    out_pins: if (build_options.libfx) struct {} else *?mods_mod.ModPins,
-    out_mods_root: if (build_options.libfx) struct {} else *?[]u8,
-) error{OutOfMemory}!std.ArrayList(McpServerConfig) {
-    if (comptime build_options.libfx) {
-        _ = .{ home, profile, diagnostics, out_pins, out_mods_root };
-        return .empty;
+/// The names of the trusted servers `workspace_root` configures
+/// (`loadNativeConfigs`): every one but a workspace server nobody approved or
+/// the person rejected. Read from their files without starting any. Each
+/// name and the slice are owned by `alloc`.
+pub fn configuredServerNames(alloc: Allocator, workspace_root: []const u8) anyerror![][]u8 {
+    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    defer loaded.deinit(alloc);
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
     }
-    if (!experiments.on(.mods)) return .empty;
-    const mods_dir = try profile_paths.modsDir(alloc, home);
-    errdefer alloc.free(mods_dir);
-
-    var pinned = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("mcp", "mod MCP pins unavailable err={t}", .{err});
-            alloc.free(mods_dir);
-            return .empty;
-        },
-    };
-    errdefer pinned.deinit(alloc);
-
-    var loaded_mods = try mods_mod.loadModMcpServersFromPins(alloc, &pinned, profile);
-    errdefer loaded_mods.deinit(alloc);
-
-    if (diagnostics) |diag_list| {
-        for (loaded_mods.clashes) |clash| {
-            const server_name = try alloc.dupe(u8, clash.server);
-            errdefer alloc.free(server_name);
-            var mod_list: std.Io.Writer.Allocating = .init(alloc);
-            defer mod_list.deinit();
-            for (clash.mods, 0..) |mod_name, idx| {
-                if (idx > 0) mod_list.writer.writeAll(", ") catch return error.OutOfMemory;
-                mod_list.writer.writeAll(mod_name) catch return error.OutOfMemory;
-            }
-            const joined = mod_list.toOwnedSlice() catch return error.OutOfMemory;
-            errdefer alloc.free(joined);
-            try diag_list.append(alloc, .{
-                .profile = true,
-                .server_name = server_name,
-                .mod_list = joined,
-                .cause = .mod_clash,
-            });
-        }
+    for (loaded.configs.items) |server| {
+        if (server.source == .workspace) if (server.workspace_admission) |admission| switch (admission) {
+            .pending, .rejected => continue,
+            .approved => {},
+        };
+        try names.append(alloc, try alloc.dupe(u8, server.name));
     }
-    for (loaded_mods.clashes) |*clash| clash.deinit(alloc);
-    if (loaded_mods.clashes.len > 0) alloc.free(loaded_mods.clashes);
-    loaded_mods.clashes = &.{};
-
-    if (out_pins.*) |*old| old.deinit(alloc);
-    out_pins.* = pinned;
-    if (out_mods_root.*) |old| alloc.free(old);
-    out_mods_root.* = mods_dir;
-    return loaded_mods.configs;
+    return names.toOwnedSlice(alloc);
 }
 
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
+    return loadNativeConfigsStamped(alloc, workspace_root, null);
+}
+
+/// `loadNativeConfigs`, which also sets `stamp` to the stamp of what it read (`config_stamp.zig`): each input's bytes
+/// as it read them, so a change after a read, such as a server another session removes before the load finishes,
+/// reads as a change at the next check (`configStamp`). A load that fails stamps what it read, and the inputs it did
+/// not get to as they are then, so the next check loads again only after a change, and the failure is said once. A
+/// load that a cancel ends stamps nothing and reads nothing more: its caller keeps no stamp of a cancelled reload.
+fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
+    var parts: config_stamp.Parts = .{};
+    const home = io_mod.homeDir();
+    return loadStampedParts(alloc, workspace_root, home, stamp, &parts) catch |err| {
+        if (err != error.Canceled) if (stamp) |out| {
+            out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
+        };
+        return err;
+    };
+}
+
+/// The body of `loadNativeConfigsStamped`, which notes in `parts` the stamp of each input it read.
+fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const u8, stamp: ?*?u64, parts: *config_stamp.Parts) !NativeConfigs {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);
-    var mod_configs: std.ArrayList(McpServerConfig) = .empty;
-    errdefer freeConfigs(alloc, &mod_configs);
     // A profile entry fx can't read is skipped with a note, ahead of the
     // project's notes.
     var loaded: NativeConfigs = .{};
     errdefer loaded.deinit(alloc);
-    if (io_mod.homeDir()) |home| {
-        const config_path = try configPathFromHome(alloc, home);
+    if (home) |dir| {
+        const config_path = try configPathFromHome(alloc, dir);
         defer alloc.free(config_path);
-        profile = try readProfile(alloc, config_path, &loaded.diagnostics);
-        if (comptime !build_options.libfx) {
-            mod_configs = try loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
-        }
+        profile = try readProfileStamped(alloc, config_path, &loaded.diagnostics, &parts.profile);
     }
 
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        keepCancel(err);
         debug_trace.logf("mcp", "workspace MCP choices unavailable err={s}", .{@errorName(err)});
-        var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
-        loaded.configs = try project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace);
-        try project_config.noteIgnoredKeys(alloc, &loaded.diagnostics, loaded.configs.items);
+        if (home != null) parts.choices = config_stamp.failure(err);
+        var empty_workspace: project_config.WorkspaceParseResult = .{};
+        try mergeNativeConfigs(alloc, &loaded, &profile, &empty_workspace);
+        // Without the choices the project's file is not read; it stamps as it is now.
+        if (stamp) |out| out.* = partsOnDisk(alloc, home, workspace_root, parts.*).final();
         return loaded;
     };
     defer choice_load.deinit(alloc);
     traceChoiceDiagnostics(choice_load.diagnostics.items);
+    if (home != null) parts.choices = choicesStamp(choice_load.choices);
 
-    var workspace = try workspace_config.load(
+    var workspace = try workspace_config.loadStamped(
         alloc,
         workspace_root,
         .workspace,
         choice_load.choices,
+        &parts.project,
     );
     defer workspace.deinit(alloc);
     traceWorkspaceDiagnostics(workspace.diagnostics.items);
-    try mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &workspace);
+    try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
+    if (stamp) |out| out.* = parts.final();
     return loaded;
 }
 
-/// Merges the profile's servers and the project's into `loaded`.
+/// The stamp of the MCP config files of `workspace_root` as they are now, read the way `loadNativeConfigsStamped`
+/// reads them: equal to the stamp of a load that read what they hold now. `home` is the home folder the load reads
+/// the profile from.
+pub fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) u64 {
+    return partsOnDisk(alloc, home, workspace_root, .{}).final();
+}
+
+/// `read`, with each input it has no stamp of stamped as it is now.
+fn partsOnDisk(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8, read: config_stamp.Parts) config_stamp.Parts {
+    var parts = read;
+    if (parts.project == null) parts.project = projectOnDisk(alloc, workspace_root);
+    const dir = home orelse return parts;
+    if (parts.profile == null) parts.profile = profileOnDisk(alloc, dir);
+    if (parts.choices == null) parts.choices = choicesOnDisk(alloc, dir, workspace_root);
+    return parts;
+}
+
+fn profileOnDisk(alloc: Allocator, home: []const u8) u64 {
+    const path = configPathFromHome(alloc, home) catch |err| return config_stamp.failure(err);
+    defer alloc.free(path);
+    const read = config_file.read(alloc, path);
+    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |err| keepCancel(err);
+    return config_stamp.file(read);
+}
+
+fn projectOnDisk(alloc: Allocator, workspace_root: []const u8) u64 {
+    const read = workspace_config.readFile(alloc, workspace_root);
+    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |err| keepCancel(err);
+    return config_stamp.file(read);
+}
+
+fn choicesOnDisk(alloc: Allocator, home: []const u8, workspace_root: []const u8) u64 {
+    var load = config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
+        keepCancel(err);
+        return config_stamp.failure(err);
+    };
+    defer load.deinit(alloc);
+    return choicesStamp(load.choices);
+}
+
+fn choicesStamp(choices: project_config.ProjectMcpChoices) u64 {
+    return config_stamp.choices(choices.enable_all, choices.approved, choices.rejected);
+}
+
+/// For a catch on the MCP config reload that goes on after an `std.Io` call: a cancel of the reload's task stays
+/// requested, so its next wait ends at it (Zig reports a cancel once).
+fn keepCancel(err: anyerror) void {
+    if (err == error.Canceled) io_mod.getIo().recancel();
+}
+
+/// Merges the profile's servers and the project's into `loaded`: profile wins
+/// over the project. Both lists are consumed and the project's notes move with
+/// them so `workspace.deinit` frees only its list. Both the terminal app and an
+/// ACP session that asks for the profile's servers merge here (R1.4).
 pub fn mergeNativeConfigs(
     alloc: Allocator,
     loaded: *NativeConfigs,
     profile: *std.ArrayList(McpServerConfig),
     workspace: *project_config.WorkspaceParseResult,
 ) !void {
-    var empty_mods: std.ArrayList(McpServerConfig) = .empty;
-    return mergeNativeConfigsWithMods(alloc, loaded, profile, &empty_mods, workspace);
-}
-
-/// Merges the profile's servers, enabled mods' servers, and the project's into
-/// `loaded`: profile wins over mods, and mods win over the project. All lists
-/// are consumed and the project's notes move with them so `workspace.deinit`
-/// frees only its list. Both the terminal app and an ACP session that asks for
-/// the profile's servers merge here (R1.4).
-pub fn mergeNativeConfigsWithMods(
-    alloc: Allocator,
-    loaded: *NativeConfigs,
-    profile: *std.ArrayList(McpServerConfig),
-    mod_configs: *std.ArrayList(McpServerConfig),
-    workspace: *project_config.WorkspaceParseResult,
-) !void {
     try loaded.diagnostics.appendSlice(alloc, workspace.diagnostics.items);
     workspace.diagnostics.clearRetainingCapacity();
-    loaded.configs = try project_config.mergeNativeWithMods(alloc, profile, mod_configs, &workspace.configs);
+    loaded.configs = try project_config.mergeNative(alloc, profile, &workspace.configs);
     // Empty, not freed memory, so a caller that frees it again on a later error frees nothing.
     profile.deinit(alloc);
     profile.* = .empty;
-    mod_configs.deinit(alloc);
-    mod_configs.* = .empty;
     try project_config.noteIgnoredKeys(alloc, &loaded.diagnostics, loaded.configs.items);
 }
 
@@ -231,8 +239,7 @@ fn skipUnprintableNames(
         try diagnostics.ensureUnusedCapacity(alloc, 1);
         const name = try alloc.dupe(u8, c.name);
         errdefer alloc.free(name);
-        const mod_name = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
-        diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .mod_name = mod_name, .server_name = name, .cause = .invalid_entry, .problem = .name });
+        diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .server_name = name, .cause = .invalid_entry, .problem = .name });
         var removed = configs.orderedRemove(i);
         removed.deinit(alloc);
     }
@@ -247,7 +254,7 @@ pub fn loadHost(
     builtins: tool_dispatch.Registry,
     extras: mcp_host.Extras,
 ) !?*mcp_host.Host {
-    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    var loaded = try loadNativeConfigsStamped(alloc, workspace_root, extras.read_stamp);
     defer loaded.deinit(alloc);
     const home = io_mod.homeDir() orelse return null;
     // Read only while the host starts.
@@ -256,37 +263,25 @@ pub fn loadHost(
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
     // A host with no servers still carries the notes saying why. Returning null
     // leaves a reused host alone so `replaceHost(null)` retires it without stopping
-    // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost); when it
-    // stops after its leases end, `Runtime.shutdown` collects its mod versions
-    // (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
+    // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost).
+    // A load cancelled while reading changes no host.
+    if (extras.before_change) |hook| try hook.wait(hook.context);
     if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
-    if (extras.reuse) |h| reuse: {
+    if (extras.reuse) |h| {
         // Only the servers whose config changed restart. The host owns the
         // notes either way.
-        var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-        defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(h.gpa);
-        if (comptime !build_options.libfx) {
-            // Without its own copy of the pins, the reloaded host would start
-            // mod servers that no pin protects, so a new host takes `loaded`'s
-            // pins instead (`tests/tla/mods/ModServe.tla` ServersPinned).
-            if (loaded.mod_pins) |*p| cloned_pins = p.clone(h.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s} reason=mod pins not copied", .{@errorName(err)});
-                    break :reuse;
-                },
-            };
-        }
-        if (h.reloadWithPins(
+        if (h.reload(
             loaded.configs.items,
             &inherited,
             try renderNotes(alloc, loaded.diagnostics.items),
-            if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
-            if (build_options.libfx) .{} else loaded.mods_root,
         )) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
     }
+    // Once more right before a new host is built, on every way out of the
+    // in-place reload above, so a reload that fx cancelled meanwhile builds
+    // no host.
+    if (extras.reuse != null) if (extras.before_change) |hook| try hook.wait(hook.context);
     const notes = try renderNotes(alloc, loaded.diagnostics.items);
     errdefer {
         for (notes) |note| alloc.free(note);
@@ -300,6 +295,8 @@ pub fn loadHost(
         break :blk null;
     };
     defer if (fx_home) |path| alloc.free(path);
+    const tool_names_dir: ?[]u8 = if (fx_home != null) try profile_paths.mcpToolNamesDir(alloc, home) else null;
+    defer if (tool_names_dir) |path| alloc.free(path);
     const h = try mcp_host.Host.create(alloc, io_mod.getIo(), loaded.configs.items, &inherited, .{
         .client_version = build_options.app_version,
         .credentials = .{ .detect = home },
@@ -309,8 +306,7 @@ pub fn loadHost(
         .slash_commands = extras.slash_commands,
         .idle_ms = mcp_host.idleMs(),
         .share = if (fx_home) |path| .{ .fx_home = path } else null,
-        .mod_pins = if (build_options.libfx) .{} else if (loaded.mod_pins != null) &loaded.mod_pins.? else null,
-        .mods_root = if (build_options.libfx) .{} else loaded.mods_root,
+        .tool_names_dir = tool_names_dir,
     }, builtins);
     h.notes = notes;
     return h;
@@ -401,12 +397,6 @@ pub fn inspectLocalConfig(
 ) error{OutOfMemory}!mcp_health.LocalConfigInspection {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     defer freeConfigs(alloc, &profile);
-    var mod_configs: std.ArrayList(McpServerConfig) = .empty;
-    defer freeConfigs(alloc, &mod_configs);
-    var mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-    defer if (comptime !build_options.libfx) if (mod_pins) |*p| p.deinit(alloc);
-    var mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null;
-    defer if (comptime !build_options.libfx) if (mods_root) |root| alloc.free(root);
 
     // The profile entries fx skips, as the runtime skips them, ahead of the project's notes.
     var profile_notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
@@ -432,41 +422,66 @@ pub fn inspectLocalConfig(
             profile_diagnostic = .{ .failed = err };
             inspection_error = @errorName(err);
         }
-        if (comptime !build_options.libfx) {
-            mod_configs = try loadModServersForProfile(alloc, home, profile.items, null, &mod_pins, &mods_root);
-        }
     }
 
-    var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
-        var fallback = project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace) catch return error.OutOfMemory;
-        defer freeConfigs(alloc, &fallback);
-        try composeForInspection(alloc, &fallback, &profile_notes);
-        return localInspectionFromConfigs(
-            alloc,
-            fallback.items,
-            profile_notes.items,
-            profile_diagnostic,
-            inspection_error,
-        );
+    // Check `.mcp.json` before reading profile `settings.json` for project MCP
+    // choices: when the workspace has no `.mcp.json`, those choices are unused.
+    var workspace_read_err: ?anyerror = null;
+    const workspace_bytes: ?[]u8 = workspace_config.readFile(alloc, workspace_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => blk: {
+            workspace_read_err = err;
+            break :blk null;
+        },
     };
-    defer choice_load.deinit(alloc);
-    var workspace = workspace_config.load(
-        alloc,
-        workspace_root,
-        .workspace,
-        choice_load.choices,
-    ) catch |err| workspace: {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        inspection_error = inspection_error orelse @errorName(err);
-        break :workspace project_config.WorkspaceParseResult{};
-    };
+    defer if (workspace_bytes) |bytes| alloc.free(bytes);
+
+    var workspace: project_config.WorkspaceParseResult = .{};
     defer workspace.deinit(alloc);
-    var configs = project_config.mergeNativeWithMods(
+    if (workspace_bytes != null or workspace_read_err != null) {
+        var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
+            var fallback = project_config.mergeNative(alloc, &profile, &empty_workspace) catch return error.OutOfMemory;
+            defer freeConfigs(alloc, &fallback);
+            try composeForInspection(alloc, &fallback, &profile_notes);
+            return localInspectionFromConfigs(
+                alloc,
+                fallback.items,
+                profile_notes.items,
+                profile_diagnostic,
+                inspection_error,
+            );
+        };
+        defer choice_load.deinit(alloc);
+        if (workspace_bytes) |bytes| {
+            workspace = workspace_config.loadBytes(
+                alloc,
+                bytes,
+                .workspace,
+                choice_load.choices,
+            ) catch |err| workspace: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                inspection_error = inspection_error orelse @errorName(err);
+                break :workspace project_config.WorkspaceParseResult{};
+            };
+        } else switch (workspace_read_err.?) {
+            error.ConfigNotRegularFile, error.ConfigTooLarge, error.UnreadableConfig => |err| {
+                workspace = workspace_config.invalidFileResult(alloc, switch (err) {
+                    error.ConfigNotRegularFile => .not_regular_file,
+                    error.ConfigTooLarge => .too_large,
+                    error.UnreadableConfig => .unreadable,
+                    else => unreachable,
+                }) catch return error.OutOfMemory;
+            },
+            else => |err| {
+                inspection_error = inspection_error orelse @errorName(err);
+            },
+        }
+    }
+    var configs = project_config.mergeNative(
         alloc,
         &profile,
-        &mod_configs,
         &workspace.configs,
     ) catch return error.OutOfMemory;
     defer freeConfigs(alloc, &configs);
@@ -539,12 +554,10 @@ fn localInspectionFromConfigs(
     for (configs, 0..) |config, index| {
         var encoded_name = try text_utils.encodeTerminalSafe(alloc, config.name, 256);
         errdefer encoded_name.deinit(alloc);
-        const mod_name = if (config.mod_name) |m| try alloc.dupe(u8, m) else null;
         servers[index] = .{
             .configured_name = encoded_name.bytes,
             .source = config.source,
             .scope = config.scope,
-            .mod_name = mod_name,
             .workspace_admission = config.workspace_admission,
             .required = config.required,
             .transport = config.transport,
@@ -562,11 +575,9 @@ fn localInspectionFromConfigs(
     for (diagnostics, 0..) |diagnostic, index| {
         const message = try project_config.renderWorkspaceDiagnostic(alloc, diagnostic);
         errdefer alloc.free(message);
-        const mod_name = if (diagnostic.mod_name) |m| try alloc.dupe(u8, m) else null;
         issues[index] = .{
             .message = message,
             .profile = diagnostic.profile,
-            .mod_name = mod_name,
         };
         issues_initialized += 1;
     }
@@ -582,7 +593,15 @@ fn localInspectionFromConfigs(
 
 /// With `skipped`, see `project_config.parseProfileServers`.
 pub fn readProfile(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
-    const json_text = (config_file.read(alloc, path) catch |err| {
+    var stamp: ?u64 = null;
+    return readProfileStamped(alloc, path, skipped, &stamp);
+}
+
+/// `readProfile`, which also sets `stamp` to the stamp of the bytes it read (`config_stamp.file`), also when it fails.
+fn readProfileStamped(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic), stamp: *?u64) !std.ArrayList(McpServerConfig) {
+    const read = config_file.read(alloc, path);
+    stamp.* = config_stamp.file(read);
+    const json_text = (read catch |err| {
         logConfigFailure("read", path, err);
         // Named for this file, so a caller that has only the error, such as
         // `fx ask` at startup, can say what's wrong with ~/.fx/mcp.json.
@@ -1504,281 +1523,128 @@ test "freeConfigs accepts an empty ArrayList" {
     freeConfigs(alloc, &configs);
 }
 
-test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project in order with clash and missing env notes" {
+test "a reload waits at its hook after it read the config, and one cancelled there fails with error.Canceled and changes no host" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "home/.fx");
     try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-alpha");
-    try tmp.dir.createDirPath(io, "src-beta");
-
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
-    defer alloc.free(alpha_src);
-    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
-    defer alloc.free(beta_src);
-
     var home_guard = try TestHome.install(alloc, home);
     defer home_guard.deinit();
 
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "home/.fx/mcp.json",
-        .data = "{\"mcp\":{\"win_prof\":{\"command\":\"prof-cmd\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "workspace/.mcp.json",
-        .data = "{\"mcpServers\":{\"win_mod\":{\"command\":\"proj-cmd\"},\"proj_only\":{\"command\":\"only-cmd\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-alpha/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"win_prof\":{\"command\":\"alpha-prof\"},\"win_mod\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"},\"needs_env\":{\"command\":\"node\",\"args\":[\"${FX_MISSING_MOD_ENV}\"]}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-beta/mod.json",
-        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
-    });
-
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
-
-    var loaded = try loadNativeConfigs(alloc, workspace);
-    defer loaded.deinit(alloc);
-
-    var inherited = std.process.Environ.Map.init(alloc);
-    defer inherited.deinit();
-    try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
-
-    // Order: win_prof (profile), win_mod (alpha, shadows .mcp.json), proj_only (workspace).
-    // `clash` loads from neither; `needs_env` is held back by ${FX_MISSING_MOD_ENV}.
-    try std.testing.expectEqual(@as(usize, 3), loaded.configs.items.len);
-    try std.testing.expectEqualStrings("win_prof", loaded.configs.items[0].name);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.profile, loaded.configs.items[0].source);
-    try std.testing.expectEqualStrings("win_mod", loaded.configs.items[1].name);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, loaded.configs.items[1].source);
-    try std.testing.expectEqualStrings("alpha", loaded.configs.items[1].mod_name.?);
-    try std.testing.expect(std.mem.find(u8, loaded.configs.items[1].command.?, "/.store/alpha-") != null);
-    try std.testing.expectEqualStrings("proj_only", loaded.configs.items[2].name);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.workspace, loaded.configs.items[2].source);
-
-    const notes = try renderNotes(alloc, loaded.diagnostics.items);
-    defer {
-        for (notes) |note| alloc.free(note);
-        alloc.free(notes);
-    }
-    var saw_clash = false;
-    var saw_missing_env = false;
-    for (notes) |note| {
-        if (std.mem.find(u8, note, "MCP server 'clash' is defined by multiple mods (alpha, beta), so neither loads.") != null) saw_clash = true;
-        if (std.mem.find(u8, note, "mods/alpha/mod.json server 'needs_env' field argument requires environment variable 'FX_MISSING_MOD_ENV'") != null) saw_missing_env = true;
-    }
-    try std.testing.expect(saw_clash);
-    try std.testing.expect(saw_missing_env);
-
-    // inspectLocalConfig sees the servers the host runs: `needs_env` is held
-    // back with the same note, and mod_clash is not duplicated into
-    // configuration_issues.
-    var inspected = try inspectLocalConfig(alloc, workspace);
-    defer inspected.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 3), inspected.snapshot.servers.len);
-    for (inspected.snapshot.servers, [_][]const u8{ "win_prof", "win_mod", "proj_only" }) |server, name| {
-        try std.testing.expectEqualStrings(name, server.configured_name);
-    }
-    try std.testing.expectEqual(@as(usize, 1), inspected.snapshot.configuration_issues.len);
-    try std.testing.expect(std.mem.find(u8, inspected.snapshot.configuration_issues[0].message, "server 'needs_env' field argument requires environment variable 'FX_MISSING_MOD_ENV'") != null);
-}
-
-test "with experimental.mods off, no mod MCP server loads and the mods folder gets no pin" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
-    try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-alpha");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
-    defer alloc.free(alpha_src);
-
-    var home_guard = try TestHome.install(alloc, home);
-    defer home_guard.deinit();
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcp\":{\"prof\":{\"command\":\"prof-cmd\"}}}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"from_mod\":{\"command\":\"bin/srv\"}}}" });
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-    const pins_path = "home/.fx/mods/.locks/" ++ mods_mod.pins.pins_dir_name;
-
-    {
-        experiments.forceForTest(.mods, false);
-        defer experiments.forceForTest(.mods, true);
-        var loaded = try loadNativeConfigs(alloc, workspace);
-        defer loaded.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
-        try std.testing.expectEqualStrings("prof", loaded.configs.items[0].name);
-        try std.testing.expect(loaded.mod_pins == null);
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, pins_path, .{}));
-    }
-
-    var loaded = try loadNativeConfigs(alloc, workspace);
-    defer loaded.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
-    try tmp.dir.access(io, pins_path, .{});
-}
-
-test "a broken mod MCP manifest in the store skips only that mod and keeps profile servers" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
-    try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-bad");
-    try tmp.dir.createDirPath(io, "src-good");
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const bad_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-bad");
-    defer alloc.free(bad_src);
-    const good_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-good");
-    defer alloc.free(good_src);
-
-    var home_guard = try TestHome.install(alloc, home);
-    defer home_guard.deinit();
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "home/.fx/mcp.json",
-        .data = "{\"mcp\":{\"prof_srv\":{\"command\":\"prof-cmd\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-bad/mod.json",
-        .data = "{\"name\":\"badmod\",\"version\":\"1.0.0\",\"mcp\":{\"badsrv\":{\"command\":\"node\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-good/mod.json",
-        .data = "{\"name\":\"goodmod\",\"version\":\"1.0.0\",\"mcp\":{\"goodsrv\":{\"command\":\"node\"}}}",
-    });
-
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "badmod", bad_src));
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "goodmod", good_src));
-
-    // Tamper the installed store manifest for `badmod` with an invalid mcp object.
-    var bad_link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var mods_d = try std.Io.Dir.cwd().openDir(io, mods_dir, .{});
-    defer mods_d.close(io);
-    const target_len = try mods_d.readLink(io, "badmod", &bad_link_buf);
-    var bad_store_dir = try mods_d.openDir(io, bad_link_buf[0..target_len], .{});
-    defer bad_store_dir.close(io);
-    try bad_store_dir.writeFile(io, .{
-        .sub_path = "mod.json",
-        .data = "{\"name\":\"badmod\",\"version\":\"1.0.0\",\"mcp\":{\"badsrv\":{\"command\":\"../outside\"}}}",
-    });
-
-    var loaded = try loadNativeConfigs(alloc, workspace);
-    defer loaded.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
-    try std.testing.expectEqualStrings("prof_srv", loaded.configs.items[0].name);
-    try std.testing.expectEqualStrings("goodsrv", loaded.configs.items[1].name);
-}
-
-test "loadHost reuse when last mod server is removed clears pins so host stop collects the version" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
-    try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-alpha");
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
-    defer alloc.free(alpha_src);
-
-    var home_guard = try TestHome.install(alloc, home);
-    defer home_guard.deinit();
-
-    const server_body = "const rl = require('readline').createInterface({ input: process.stdin });\n" ++
-        "rl.on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'a', version: '1' } } }) + '\\n'); else if (m.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [] } }) + '\\n'); });\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/srv.js", .data = server_body });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-alpha/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"modsrv\":{\"command\":[\"node\",\"srv.js\"]}}}",
-    });
-
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-
-    const store_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".store" });
-    defer alloc.free(store_path);
-    const pins_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".locks", "pins" });
-    defer alloc.free(pins_path);
-
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
     const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
-    // Start the stdio server so its slot holds a pin on v1.
-    var tools_arena = std.heap.ArenaAllocator.init(alloc);
-    defer tools_arena.deinit();
-    _ = try h.runtime.tools(tools_arena.allocator(), "modsrv", null);
-
-    // Remove the mod while its server is running.
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.remove(alloc, mods_dir, "alpha"));
-
-    // Reloading with `reuse = h` returns null without closing the reused host's
-    // servers, so an in-flight tool list / call stays alive until `retire` + `destroy`
-    // (`replaceHost(null)` -> `Host.stop`) drops the pin and collects the version.
-    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h });
-    try std.testing.expect(next == null);
-
-    var store_dir = try std.Io.Dir.cwd().openDir(io, store_path, .{ .iterate = true });
-    defer store_dir.close(io);
-    var pins_dir = try std.Io.Dir.cwd().openDir(io, pins_path, .{ .iterate = true });
-    defer pins_dir.close(io);
-
-    // Server still responds while the retired host waits for leases to end.
-    var tools_after = std.heap.ArenaAllocator.init(alloc);
-    defer tools_after.deinit();
-    const res_after = try h.runtime.tools(tools_after.allocator(), "modsrv", null);
-    try std.testing.expect(res_after == .tools);
-
-    h.retire();
-    h.destroy();
-
-    var collected = false;
-    for (0..100) |_| {
-        var store_count: usize = 0;
-        var sit = store_dir.iterate();
-        while (try sit.next(io)) |_| store_count += 1;
-        var pin_count: usize = 0;
-        var pit = pins_dir.iterate();
-        while (try pit.next(io)) |_| pin_count += 1;
-        if (store_count == 0 and pin_count == 0) {
-            collected = true;
-            break;
-        }
-        io_mod.sleep(20 * std.time.ns_per_ms);
+    defer {
+        h.retire();
+        h.destroy();
     }
-    try std.testing.expect(collected);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+
+    // The hook a reload off the UI thread waits at: here it says fx closes, as it does once exit cancels the reload.
+    const Hook = struct {
+        cancelled: bool,
+        calls: usize = 0,
+
+        fn wait(context: *anyopaque) error{Canceled}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (self.cancelled) return error.Canceled;
+        }
+    };
+    var hook: Hook = .{ .cancelled = true };
+    const extras: mcp_host.Extras = .{ .reuse = h, .before_change = .{ .context = &hook, .wait = Hook.wait } };
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, extras));
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
+
+    // A config with no server left is not taken either.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{}" });
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, extras));
+    try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
+
+    // Once the hook lets it go, the same reload takes the change in place.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+    hook.cancelled = false;
+    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, extras);
+    try std.testing.expect(next == h);
+    try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
+}
+
+test "a load stamps the bytes it read: the files' stamp while they stay so, not once a server goes after the read, and also when it fails" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    // No file yet.
+    var empty: ?u64 = null;
+    var none = try loadNativeConfigsStamped(alloc, workspace, &empty);
+    none.deinit(alloc);
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), empty.?);
+
+    // Every input: the profile, and the project's file and its approval.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
+    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{workspace});
+    defer alloc.free(approved);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = approved });
+    const before = configStamp(alloc, home, workspace);
+
+    // Once the load read the config, before it applies the change, `fx mcp remove b` runs in another session.
+    const Remove = struct {
+        dir: std.Io.Dir,
+
+        fn wait(context: *anyopaque) error{Canceled}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" }) catch return error.Canceled;
+        }
+    };
+    var remove: Remove = .{ .dir = tmp.dir };
+    var read: ?u64 = null;
+    const extras: mcp_host.Extras = .{ .before_change = .{ .context = &remove, .wait = Remove.wait }, .read_stamp = &read };
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, extras)) orelse return error.TestExpectedNonNull;
+    defer {
+        h.retire();
+        h.destroy();
+    }
+    // The host runs `b`, and its stamp says it read `b`: the files' stamp is not it now, so the next check loads.
+    const has_b = for (h.runtime.servers()) |s| {
+        if (std.mem.eql(u8, s.name, "b")) break true;
+    } else false;
+    try std.testing.expect(has_b);
+    try std.testing.expectEqual(before, read.?);
+    try std.testing.expect(configStamp(alloc, home, workspace) != before);
+
+    // A profile that is not JSON fails the load, which still stamps it: the files' stamp while it stays so.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{" });
+    var failed: ?u64 = null;
+    if (loadNativeConfigsStamped(alloc, workspace, &failed)) |loaded| {
+        var unexpected = loaded;
+        unexpected.deinit(alloc);
+        return error.TestExpectedError;
+    } else |_| {}
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), failed.?);
+
+    // Settings fx can't read: the choices stamp as their error, and the project's file, not read then, as it is.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "[]" });
+    var no_choices: ?u64 = null;
+    var without = try loadNativeConfigsStamped(alloc, workspace, &no_choices);
+    without.deinit(alloc);
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), no_choices.?);
 }
 
 test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
@@ -1814,4 +1680,206 @@ test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
     const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(enabled_trace);
     try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
+}
+
+const testing_cancel = struct {
+    /// `file_read` answers both a positional read and a streaming one.
+    const Call = enum { open_dir, stat_file, file_read };
+
+    const Plan = struct {
+        /// The first call of this kind whose path contains `cancel_path`, or is `cancel_path` when `exact`, reports
+        /// `error.Canceled`, or with `answer` `.denied` a plain error.
+        cancel: Call,
+        cancel_path: []const u8 = "",
+        exact: bool = false,
+        answer: enum { canceled, denied } = .canceled,
+        canceled: bool = false,
+        recancels: u32 = 0,
+        /// The calls this Io answered after it reported the cancel or the plain error.
+        calls_after_cancel: u32 = 0,
+    };
+
+    var plan: *Plan = undefined;
+    var vtable: std.Io.VTable = undefined;
+
+    /// The plan stays in use until the next call.
+    fn io(p: *Plan) std.Io {
+        plan = p;
+        vtable = std.testing.io.vtable.*;
+        vtable.recancel = recancel;
+        vtable.dirOpenDir = dirOpenDir;
+        vtable.dirStatFile = dirStatFile;
+        vtable.fileReadPositional = fileReadPositional;
+        vtable.operate = operate;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    const Answer = enum { pass, cancel, fail };
+
+    fn answer(call: Call, path: []const u8) Answer {
+        if (plan.canceled) plan.calls_after_cancel += 1;
+        const matches = if (plan.exact) std.mem.eql(u8, path, plan.cancel_path) else std.mem.find(u8, path, plan.cancel_path) != null;
+        if (!plan.canceled and call == plan.cancel and matches) {
+            plan.canceled = true;
+            return if (plan.answer == .canceled) .cancel else .fail;
+        }
+        return .pass;
+    }
+
+    const base = std.testing.io;
+
+    /// The plan's answer for a stat of `path` where the stat skips the Io's own `dirStatFile`
+    /// (`io_mod.stat_check_for_test`, as on macOS), as `dirStatFile` gives it.
+    fn statCheck(path: []const u8) std.Io.Dir.StatFileError!void {
+        return switch (answer(.stat_file, path)) {
+            .pass => {},
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+
+    fn recancel(_: ?*anyopaque) void {
+        plan.recancels += 1;
+    }
+
+    fn dirOpenDir(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        return switch (answer(.open_dir, sub_path)) {
+            .pass => base.vtable.dirOpenDir(u, dir, sub_path, options),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+
+    fn dirStatFile(u: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        return switch (answer(.stat_file, sub_path)) {
+            .pass => base.vtable.dirStatFile(u, dir, sub_path, options),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+
+    fn fileReadPositional(u: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+        return switch (answer(.file_read, "")) {
+            .pass => base.vtable.fileReadPositional(u, file, data, offset),
+            .cancel => error.Canceled,
+            .fail => error.AccessDenied,
+        };
+    }
+
+    fn operate(u: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        if (operation == .file_read_streaming) switch (answer(.file_read, "")) {
+            .pass => {},
+            .cancel => return error.Canceled,
+            .fail => return .{ .file_read_streaming = error.InputOutput },
+        };
+        return base.vtable.operate(u, operation);
+    }
+};
+
+test "the MCP config reload keeps a cancel at every catch it goes on from, and passes it up from the project's file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    const Case = struct {
+        name: []const u8,
+        plan: testing_cancel.Plan,
+        /// Runs `configStamp` in place of the load.
+        stamp: bool = false,
+        /// The load ends with the cancel in place of going on.
+        passes_up: bool = false,
+        /// With a plain error in place of the cancel, the load fails too.
+        denied_fails: bool = false,
+        /// The case writes the profile's `mcp.json`, or `settings.json`, first, so the load reads it.
+        profile: bool = false,
+        settings: bool = false,
+    };
+    const cases = [_]Case{
+        // The project's MCP choices: the settings store opens the home folder first.
+        .{ .name = "choices", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true } },
+        // A regular file's open (`io_mod.openExistingRegularFile`) checks the file first, with a stat.
+        .{ .name = "project file open", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .passes_up = true },
+        // The profile's `mcp.json` is the load's first read; it passes the cancel up.
+        .{ .name = "profile read", .plan = .{ .cancel = .file_read }, .passes_up = true, .denied_fails = true, .profile = true },
+        // `settings.json`, the first read of the choices, passes the cancel up to the choices catch.
+        .{ .name = "settings read", .plan = .{ .cancel = .file_read }, .settings = true },
+        .{ .name = "project file read", .plan = .{ .cancel = .file_read }, .passes_up = true },
+        // The stamps of the files as they are now: the project's, the profile's, and the choices.
+        .{ .name = "project stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .stamp = true },
+        .{ .name = "profile stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".fx/mcp.json" }, .stamp = true },
+        .{ .name = "choices stamp", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true }, .stamp = true },
+    };
+    // Where a stat skips the Io's own `dirStatFile`, as on macOS, the same plan answers it.
+    io_mod.stat_check_for_test = &testing_cancel.statCheck;
+    defer io_mod.stat_check_for_test = null;
+    for (cases) |case| for ([_]@TypeOf(case.plan.answer){ .canceled, .denied }) |answer| {
+        errdefer std.debug.print("case: {s}, answer: {t}\n", .{ case.name, answer });
+        if (case.profile) try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{}}" });
+        if (case.settings) try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}" });
+        var plan = case.plan;
+        plan.answer = answer;
+        const previous = io_mod.replaceIoForTest(testing_cancel.io(&plan));
+        defer io_mod.restoreIoForTest(previous);
+        const ends = (case.passes_up and answer == .canceled) or (case.denied_fails and answer == .denied);
+        // The reload job always asks for the stamp of what the load read (`app_mcp_reload_job.zig`).
+        var read_stamp: ?u64 = null;
+        if (case.stamp) {
+            _ = configStamp(alloc, home, workspace);
+        } else if (loadNativeConfigsStamped(alloc, workspace, &read_stamp)) |loaded| {
+            var done = loaded;
+            done.deinit(alloc);
+            try std.testing.expect(!ends);
+            try std.testing.expect(read_stamp != null);
+        } else |err| {
+            try std.testing.expect(ends);
+            if (answer == .canceled) {
+                // A load that a cancel ends stamps nothing and touches the disk no more.
+                try std.testing.expectEqual(error.Canceled, err);
+                try std.testing.expectEqual(@as(?u64, null), read_stamp);
+                try std.testing.expectEqual(@as(u32, 0), plan.calls_after_cancel);
+            } else {
+                // A load that fails otherwise stamps what it read, and the inputs it did not get to as they are now.
+                try std.testing.expect(err != error.Canceled);
+                try std.testing.expect(read_stamp != null);
+            }
+        }
+        try std.testing.expect(plan.canceled);
+        // A catch that goes on asks for the cancel again; one that passes it up leaves that to its caller.
+        try std.testing.expectEqual(@as(u32, if (answer == .canceled and !case.passes_up) 1 else 0), plan.recancels);
+        // The next case reads no file of this one.
+        if (case.profile) try tmp.dir.deleteFile(io, "home/.fx/mcp.json");
+        if (case.settings) try tmp.dir.deleteFile(io, "home/.fx/settings.json");
+    };
+}
+
+test "inspectLocalConfig suppresses .mcp.json file diagnostics when profile settings.json fails to load" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace/.mcp.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{not json" });
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    var inspection = try inspectLocalConfig(alloc, workspace);
+    defer inspection.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), inspection.snapshot.configuration_issues.len);
 }

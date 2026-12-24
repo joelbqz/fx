@@ -1,17 +1,25 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
+const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
+const app_hook_job_runtime = if (experiment_build.included) @import("app_hook_job_runtime.zig") else struct {};
+const app_monitor_runtime = if (experiment_build.included) @import("app_monitor_runtime.zig") else struct {};
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_host_calls = @import("app_host_calls.zig");
+const app_theme_runtime = @import("app_theme_runtime.zig");
+const app_skills_install_job_runtime = @import("app_skills_install_job_runtime.zig");
+const monitor = if (experiment_build.included) @import("../monitor/monitor.zig") else struct {};
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -31,7 +39,7 @@ const themes = @import("../themes/themes.zig");
 const copy_targets = @import("copy_targets.zig");
 const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const runner = @import("../runner/runner.zig");
+const runner = if (experiment_build.included) @import("../runner/runner.zig") else struct {};
 const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -46,6 +54,7 @@ const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -67,6 +76,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+const status_note = @import("../output/status_note.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
@@ -90,16 +100,17 @@ else
 
 const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
+/// Shows how `/trace` went in the status line, where "Preparing trace…" showed while it ran, so the flow starts
+/// and ends in one place.
 fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
-    try app.writeDomainNotice(.{ .topic = "", .tone = tone, .body = body }, true);
-    app.shell.render_requests.request(.transcript);
+    try status_note.showOn(app, .{ .topic = "trace", .tone = tone, .body = body });
 }
 
 /// Where a finished `/trace` job left the trace, as its notice says it.
 fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
     return switch (outcome) {
         .cancelled, .build_failed => null,
-        .write_failed => .unavailable,
+        .write_failed => |failed| .{ .unavailable = failed },
         .written => |written| if (written.copied)
             .{ .copied_file = written.path }
         else if (@import("builtin").target.os.tag == .macos)
@@ -113,7 +124,7 @@ const TraceReportDisposition = union(enum) {
     copied_file: []const u8,
     copy_failed: []const u8,
     saved: []const u8,
-    unavailable,
+    unavailable: app_trace_job_runtime.WriteFailed,
 };
 
 /// Returns an owned trace notice whose bytes belong to the caller. When the
@@ -128,13 +139,61 @@ fn format_trace_notice(
 
     switch (disposition) {
         .copied_file => try out.writer.writeAll("Trace copied to clipboard. Review and redact it before sharing."),
-        .copy_failed => |path| try out.writer.print("Clipboard copy failed. Trace saved at {s}. Review and redact it before sharing.", .{path}),
-        .saved => |path| try out.writer.print("Trace saved at {s}. Review and redact it before sharing.", .{path}),
-        .unavailable => try out.writer.writeAll("Could not create trace."),
+        // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
+        .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
+        .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
+        .unavailable => |failed| try writeTraceFailure(&out.writer, failed),
     }
     // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
     return out.toOwnedSlice();
+}
+
+/// The transcript line that names a saved trace's file, or the folder it could not be written in, its cause, and
+/// the fix; null when the trace was copied. The person may need these after the status line's note has gone, so
+/// the transcript keeps them. The path comes from `TMPDIR` or `HOME`, outside text, so it is drawn terminal-safe
+/// (R4.6). The caller owns the returned bytes.
+fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
+    return switch (disposition) {
+        .copy_failed, .saved => |path| try alloc.print("Trace saved at {f}.", .{text_utils.terminalSafe(path)}),
+        .copied_file => null,
+        .unavailable => |failed| try alloc.print(
+            "Could not create trace in {f}: {s}. {s}",
+            .{ text_utils.terminalSafe(trace_report.traceFolder()), failureDetail(failed), failureFix(failed.reason) },
+        ),
+    };
+}
+
+/// The status line's words for a trace that could not be written: the short cause. The transcript line from
+/// `tracePathLine` names the folder and the fix, since the status line is short and goes.
+fn writeTraceFailure(writer: *std.Io.Writer, failed: app_trace_job_runtime.WriteFailed) !void {
+    switch (failed.reason) {
+        .missing_folder => try writer.writeAll("Could not create trace: the temp folder does not exist."),
+        .not_folder => try writer.writeAll("Could not create trace: the temp path is not a folder."),
+        .no_permission => try writer.writeAll("Could not create trace: fx cannot write to the temp folder."),
+        .disk_full => try writer.writeAll("Could not create trace: the disk is full."),
+        .other => try writer.print("Could not create trace (error: {s}).", .{failed.error_name}),
+    }
+}
+
+/// Why the write failed, for the transcript line: the cause in words, or the error's name.
+fn failureDetail(failed: app_trace_job_runtime.WriteFailed) []const u8 {
+    return switch (failed.reason) {
+        .missing_folder => "the folder does not exist",
+        .not_folder => "it is not a folder",
+        .no_permission => "fx cannot write to it",
+        .disk_full => "the disk is full",
+        .other => failed.error_name,
+    };
+}
+
+/// The step that lets the next `/trace` write its file.
+fn failureFix(reason: trace_report.WriteFailure) []const u8 {
+    return switch (reason) {
+        .disk_full => "Free some disk space, then run /trace again.",
+        .other => "Run /trace again. If it fails again, set TMPDIR to another folder.",
+        else => "Set TMPDIR to a folder that you can write to, then run /trace again.",
+    };
 }
 
 fn writeIncludedCrash(writer: *std.Io.Writer, included: trace_report.IncludedCrash) !void {
@@ -301,11 +360,11 @@ fn handleWorkspaceCommand(app: anytype, rest: []const u8) !void {
     };
 
     if (!tryBeginWorkspaceMutation(app)) {
-        try app.writeDomainNotice(.{
+        try status_note.showOn(app, .{
             .topic = "workspace",
             .tone = .neutral,
             .body = "Workspace changes are unavailable until the active and queued work finishes.",
-        }, true);
+        });
         return;
     }
     defer agents.screenAgentOf(app).worker.releaseTurnStartHold();
@@ -378,8 +437,7 @@ fn writeWorkspaceSnapshot(
 
 fn requestResumeExit(app: anytype) void {
     const App = @TypeOf(app.*);
-    app_session_runtime.Runtime(App).requestResumeHandoff(agents.screenAgentOf(app));
-    app.should_exit = true;
+    app_agents_runtime.Runtime(App).decideExit(app, agents.screenAgentOf(app));
 }
 
 pub fn Handlers(comptime App: type) type {
@@ -418,9 +476,8 @@ pub fn Handlers(comptime App: type) type {
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
-                .handle_hook = commandHandleHook,
+                .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
                 .trust = commandTrustFolder,
-                .handle_mods = commandHandleMods,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -437,7 +494,8 @@ pub fn Handlers(comptime App: type) type {
                 .handle_theme = commandHandleTheme,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
-                .handle_sandbox = commandHandleSandbox,
+                .handle_sandbox = if (comptime experiment_build.included) commandHandleSandbox else commandUnknown,
+                .handle_monitor = if (comptime experiment_build.included) commandHandleMonitor else commandUnknown,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -446,7 +504,7 @@ pub fn Handlers(comptime App: type) type {
         /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_gate")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
             var taken = app.hook_gate.take() orelse return;
             defer taken.deinit();
             switch (taken.change) {
@@ -460,9 +518,13 @@ pub fn Handlers(comptime App: type) type {
 
         /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
         pub fn collectHookVerbFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_job")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
-            defer app.hook_job.finish();
+            defer {
+                const finished_wait = input_loop_guard.beginFinishedWait(app.hook_job.finished() != null);
+                app.hook_job.finish();
+                finished_wait.end();
+            }
             // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
             if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
@@ -493,31 +555,7 @@ pub fn Handlers(comptime App: type) type {
                 std.heap.c_allocator.free(notices);
             }
             for (notices) |n| try app.writeDomainNotice(.{ .topic = "mcp", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            app.refreshMcpCompletion();
-            app.refreshMcpHostMenu();
-            app.refreshMcpHostStatus();
-        }
-
-        pub fn collectModFacts(app: *App) !void {
-            if (comptime !@hasDecl(App, "takeModNotices")) return;
-            const notices = app.takeModNotices();
-            defer {
-                for (notices) |n| std.heap.c_allocator.free(n.text);
-                std.heap.c_allocator.free(notices);
-            }
-            for (notices) |n| try app.writeDomainNotice(.{ .topic = "mods", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            if (comptime @hasDecl(App, "takeModSkillsRefresh") and @hasDecl(App, "requestSkillsRefresh")) {
-                if (app.takeModSkillsRefresh()) {
-                    _ = app.requestSkillsRefresh() catch |err| {
-                        debug_trace.logf("mods", "skills_refresh_failed err={s}", .{@errorName(err)});
-                    };
-                }
-            }
-            if (comptime @hasDecl(App, "takeModMcpReload") and @hasDecl(App, "requestMcpHostReload")) {
-                if (app.takeModMcpReload()) {
-                    app.requestMcpHostReload();
-                }
-            }
+            app.refreshMcpHostViews();
         }
 
         pub fn collectShellSnapshotFacts(app: *App) !void {
@@ -526,25 +564,46 @@ pub fn Handlers(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "shell", .tone = .warning, .body = notice }, true);
         }
 
+        /// `/feedback` opens https://fx.sh/feedback off the input loop
+        /// (`app_host_calls.zig`), and the tick says how it went once it
+        /// ended (`collectFeedbackFacts`). While an open still runs, another
+        /// starts nothing. A test app with no jobs opens in place.
         fn handleFeedback(app: *App) !void {
-            try app.flushBeforeBlockingExternalWork();
-            const opened = if (comptime @hasDecl(App, "urlOpener"))
-                app.urlOpener().open(app.alloc, feedback_runtime.url) catch false
-            else
-                false;
+            if (comptime !@hasDecl(App, "urlOpener")) return writeFeedbackNotice(app, false);
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), feedback_runtime.url);
+                app.host_calls.feedback_open.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "feedback open not started err={s}", .{@errorName(err)});
+                    if (err != error.JobBusy) try writeFeedbackNotice(app, false);
+                };
+                return;
+            }
+            try writeFeedbackNotice(app, app.urlOpener().open(app.alloc, feedback_runtime.url) catch false);
+        }
+
+        /// Says how `/feedback`'s open went, once it ended.
+        pub fn collectFeedbackFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.feedback_open.take() orelse return;
+            defer call.deinit();
+            try writeFeedbackNotice(app, call.opened);
+        }
+
+        fn writeFeedbackNotice(app: *App, opened: bool) !void {
             if (opened) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "",
                     .tone = .neutral,
                     .body = "Opened https://fx.sh/feedback.",
-                }, true);
+                });
                 return;
             }
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "",
                 .tone = .@"error",
                 .body = "Could not open https://fx.sh/feedback. Open it manually.",
-            }, true);
+            });
         }
 
         /// Takes the trace's snapshot here, with reads that never wait, and
@@ -570,6 +629,7 @@ pub fn Handlers(comptime App: type) type {
                 try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
+            if (comptime @hasField(App, "status_note")) app.status_note.clear();
             app.shell.render_requests.request(.footer);
         }
 
@@ -577,10 +637,18 @@ pub fn Handlers(comptime App: type) type {
         pub fn collectTraceFacts(app: *App) !void {
             if (comptime !@hasField(App, "trace_job")) return;
             const result = app.trace_job.finished() orelse return;
-            defer app.trace_job.finish();
+            defer {
+                const finished_wait = input_loop_guard.beginFinishedWait(app.trace_job.finished() != null);
+                app.trace_job.finish();
+                finished_wait.end();
+            }
             app.shell.render_requests.request(.footer);
             if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
             const disposition = traceDisposition(result.outcome) orelse return;
+            if (try tracePathLine(app.alloc, disposition)) |line| {
+                defer app.alloc.free(line);
+                try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
+            }
             const body = try format_trace_notice(app.alloc, disposition, result.crash);
             defer app.alloc.free(body);
             const tone: types.NoticeTone = switch (disposition) {
@@ -645,13 +713,12 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            closeFooterMenus(app);
-            setDraftAsideForQueryMenu(app);
             // A picker that does not open, such as while a response streams,
             // gives the draft back at once.
-            defer if (!agents.screenAgentOf(app).session_persistence.session_picker.active) {
-                _ = giveBackQueryMenuDraft(app, "menu_not_opened");
-            };
+            try openQueryMenuOverDraft(app, openSessionPickerOnScreen, .{});
+        }
+
+        fn openSessionPickerOnScreen(app: *App) !void {
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
@@ -754,9 +821,10 @@ pub fn Handlers(comptime App: type) type {
                 return true;
             }
             if (app.isModelCacheLoading()) return false;
+            const wait_gen = app.model_cache.heldModelQueryWaitGen();
             const query = app.model_cache.takeHeldModelQuery() orelse return false;
             defer app.alloc.free(query);
-            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query, wait_gen);
             return true;
         }
 
@@ -898,9 +966,16 @@ pub fn Handlers(comptime App: type) type {
                         return true;
                     };
                     debug_trace.logf("permission", "event=rule_management_prepare_done kind={s}", .{@tagName(prepared.key.kind)});
+                    const key = prepared.keyFor(decision);
+                    if (decision == .allow) {
+                        if (try overridingDenyNotice(arena_state.allocator(), snapshot, prepared, key)) |notice| {
+                            try writePermissionManagementNotice(app, .warning, notice);
+                            return true;
+                        }
+                    }
                     const existing = session_permission_state.ruleForKey(
                         snapshot,
-                        prepared.key,
+                        key,
                     );
                     try agent.approval_prompt.syncRuleManagement(
                         app.alloc,
@@ -919,7 +994,7 @@ pub fn Handlers(comptime App: type) type {
                             .confirmation_only = true,
                         },
                         .{ .set = .{
-                            .key = prepared.key,
+                            .key = key,
                             .display_identity = prepared.display_identity,
                             .decision = decision,
                             .expected_generation = if (existing) |rule|
@@ -929,7 +1004,7 @@ pub fn Handlers(comptime App: type) type {
                         } },
                     );
                     debug_trace.logf("permission", "event=rule_management_prompt_published", .{});
-                    app.shell.render_requests.request(.footer);
+                    showNewApprovalPrompt(app);
                     return true;
                 }
 
@@ -971,9 +1046,18 @@ pub fn Handlers(comptime App: type) type {
                         .expected_generation = rule.generation,
                     } },
                 );
-                app.shell.render_requests.request(.footer);
+                showNewApprovalPrompt(app);
                 return true;
             }
+        }
+
+        /// A rule prompt is a new approval: what a frame showed of an
+        /// earlier one, whose id can be the same number, says nothing about
+        /// it, and its Confirm waits for its own frame
+        /// (`render_request.reasonsAffectApproval`).
+        fn showNewApprovalPrompt(app: *App) void {
+            if (comptime @hasField(App, "approval_screen")) app.approval_screen.clear();
+            app.shell.render_requests.request(.modal);
         }
 
         const PermissionWord = struct {
@@ -998,6 +1082,45 @@ pub fn Handlers(comptime App: type) type {
                 .tone = .@"error",
                 .body = "usage: /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>",
             }, true);
+        }
+
+        /// Why fx refuses to remember an allow for `prepared`, or null: a saved
+        /// deny under another key it is checked under (`deny_keys`), such as
+        /// a deny remembered for every shell, refuses it first, so the allow
+        /// would never apply, and would apply with no new question once the
+        /// deny is revoked. A deny under the allow's own `key` is replaced as
+        /// any rule under that key is, after its own confirmation.
+        fn overridingDenyNotice(
+            arena: std.mem.Allocator,
+            snapshot: session_permission_state.State,
+            prepared: anytype,
+            key: session_permission_state.RuleKey,
+        ) !?[]const u8 {
+            var ids: std.ArrayList(u64) = .empty;
+            for (prepared.deny_keys) |deny_key| {
+                if (deny_key.eql(key)) continue;
+                const rule = session_permission_state.ruleForKey(snapshot, deny_key) orelse continue;
+                if (rule.decision != .deny) continue;
+                if (std.mem.findScalar(u64, ids.items, rule.id.value) != null) continue;
+                try ids.append(arena, rule.id.value);
+            }
+            if (ids.items.len == 0) return null;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            const out = &text.writer;
+            try out.writeAll("fx did not save this allow. Saved ");
+            try out.writeAll(if (ids.items.len == 1) "rule " else "rules ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("{d}", .{id});
+            }
+            try out.writeAll(if (ids.items.len == 1) " denies" else " deny");
+            try out.writeAll(" this action, and a saved deny wins over a saved allow. To allow it, run ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("/permissions revoke {d}", .{id});
+            }
+            try out.writeAll(", then remember the allow again.");
+            return text.written();
         }
 
         fn writePermissionManagementNotice(
@@ -1170,6 +1293,43 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
+        fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            const enabled = if (comptime monitor.supported and @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            if (!enabled) {
+                try app.writeDomainNotice(.{
+                    .topic = "monitor",
+                    .tone = .neutral,
+                    .body = "Monitors are off. Turn them on with `fx config set experimental.monitor true`.",
+                }, true);
+                return;
+            }
+            const shown = agents.screenAgentOf(app);
+            if (comptime !@hasField(@TypeOf(shown.*), "monitors")) {
+                try app.writeDomainNotice(.{
+                    .topic = "monitor",
+                    .tone = .neutral,
+                    .body = "Monitors are only available in terminal UI instances.",
+                }, true);
+                return;
+            }
+            switch (monitor.schedule.parseSlashCommand(rest)) {
+                .list => {
+                    try openQueryMenuOverDraft(app, openMonitorMenu, .{});
+                },
+                .stop => |id| {
+                    try app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
+                },
+                .invalid => {
+                    try app.writeDomainNotice(.{
+                        .topic = "monitor",
+                        .tone = .warning,
+                        .body = "Usage: /monitor [list|stop <id>]",
+                    }, true);
+                },
+            }
+        }
+
         fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
             if (comptime !@hasField(App, "user_hooks")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
@@ -1222,7 +1382,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
                 return;
             }
-            try app.hook_job.start(io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
+            try app.hook_job.start(std.heap.c_allocator, io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1256,10 +1416,15 @@ pub fn Handlers(comptime App: type) type {
             // `fx mcp` has. The router trimmed `rest` and kept a blank after
             // a `\`, which is part of the last word.
             if (rest.len > 0) return app.runMcpVerbs(rest);
-            closeFooterMenus(app);
-            setDraftAsideForQueryMenu(app);
+            try openQueryMenuOverDraft(app, openMcpMenu, .{});
+        }
+
+        fn openMcpMenu(app: *App) !void {
             app.openMcpHostMenu();
-            app.shell.render_requests.request(.footer);
+        }
+
+        fn openMonitorMenu(app: *App) !void {
+            try app_monitor_runtime.Runtime(App).openMenu(app);
         }
 
         fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
@@ -1277,22 +1442,8 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, if (comptime experiment_build.included) hooksEnabled(app) else false);
             app.shell.render_requests.request(.footer);
-        }
-
-        fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
-            if (comptime !@hasDecl(App, "runModVerbs")) return;
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .mods)) {
-                try app.writeDomainNotice(.{
-                    .topic = "mods",
-                    .tone = .warning,
-                    .body = "Mods are unavailable in this host because filesystem access is not provided.",
-                }, true);
-                return;
-            }
-            return app.runModVerbs(rest);
         }
 
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
@@ -1307,6 +1458,15 @@ pub fn Handlers(comptime App: type) type {
             }
             const provider = app.skillsCommandProvider();
             const command = provider.parseCommand(rest);
+
+            // An install that may clone runs as a job, so the composer stays
+            // live while it runs (R2.1).
+            if (comptime @hasField(App, "skills_install_job")) switch (command) {
+                .install => |install| if (provider.install_fn) |install_fn| {
+                    return startSkillsInstall(app, agents.screenAgentOf(app), install_fn, install);
+                },
+                else => {},
+            };
 
             if (comptime @hasDecl(App, "requestSkillsRefresh")) switch (command) {
                 .list => {
@@ -1328,6 +1488,51 @@ pub fn Handlers(comptime App: type) type {
                 .install, .create, .remove, .path, .usage => {},
             };
             try executeSkillsCommand(app, agents.screenAgentOf(app), provider, command);
+            try collectSkillsRefreshFacts(app, agents.screenAgentOf(app));
+        }
+
+        /// Says the install started and starts its job (app_skills_install_job_runtime.zig). The tick shows its
+        /// result (`collectSkillsInstallFacts`).
+        fn startSkillsInstall(
+            app: *App,
+            agent: *AppAgent,
+            install_fn: skill_commands.InstallFn,
+            install: skill_commands.InstallCommand,
+        ) !void {
+            try writeSkillDiagnosticNotice(app, agent);
+            const install_notice = try app.alloc.print("Installing from {s}...", .{install.source});
+            defer app.alloc.free(install_notice);
+            try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = install_notice }, true);
+            app.skills_install_job.start(app.alloc, install_fn, app.skills.dir, install) catch |err| {
+                debug_trace.logf("skills", "skill install not started err={s}", .{@errorName(err)});
+                try app.writeDomainNotice(.{
+                    .topic = "skills",
+                    .tone = .@"error",
+                    .body = "Failed to install. fx could not start the install.",
+                }, true);
+            };
+        }
+
+        /// Shows the result of the install job that ended, and frees retired jobs, whose results are dropped.
+        pub fn collectSkillsInstallFacts(app: *App) !void {
+            // A host without skills starts no install (`commandHandleSkills`).
+            if (comptime !@hasField(App, "skills_install_job") or !runtime_profile.allows(App, .skills)) return;
+            const job = &app.skills_install_job;
+            job.reapRetired();
+            const outcome = job.finished() orelse return;
+            defer job.finish();
+            switch (outcome.*) {
+                .running => unreachable,
+                .done => |*result| try applySkillsCommandResult(app, result),
+                .failed => |err| {
+                    debug_trace.logf("skills", "skill install failed err={s}", .{@errorName(err)});
+                    try app.writeDomainNotice(.{
+                        .topic = "skills",
+                        .tone = .@"error",
+                        .body = "Failed to install. Check the source path or URL and try again.",
+                    }, true);
+                },
+            }
             try collectSkillsRefreshFacts(app, agents.screenAgentOf(app));
         }
 
@@ -1387,16 +1592,10 @@ pub fn Handlers(comptime App: type) type {
                 },
                 .show => |name| switch (skill_runtime.resolveSkill(app.skills.items, name, null)) {
                     .ambiguous_name => {
-                        closeFooterMenus(app);
                         // The name is the menu's query, so the draft is set
                         // aside first and comes back when the menu closes, or
                         // at once when the menu does not open.
-                        setDraftAsideForQueryMenu(app);
-                        errdefer _ = giveBackQueryMenuDraft(app, "menu_not_opened");
-                        try app.input_runtime.textReplacementState().replace(app.alloc, name);
-                        app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
-                        app.shell.render_requests.request(.footer);
-                        return;
+                        return openQueryMenuOverDraft(app, openSkillsMenuOn, .{name});
                     },
                     .found, .not_found, .name_location_mismatch => {},
                 },
@@ -1433,7 +1632,7 @@ pub fn Handlers(comptime App: type) type {
         fn skillInfoForProvider(skill: skill_runtime.Skill) skill_commands.SkillInfo {
             return .{
                 .path = skill.path,
-                .source_label = skill.mod_label orelse skill_runtime.skillSourceLabel(skill.source),
+                .source_label = skill_runtime.skillSourceLabel(skill.source),
                 .managed_install = skill_runtime.isManagedInstallSkill(skill),
             };
         }
@@ -1446,34 +1645,37 @@ pub fn Handlers(comptime App: type) type {
             try skill_runtime.writeDiagnosticSummary(app.alloc, &out.writer, app.skills.diagnostics);
             const body = try out.toOwnedSlice();
             defer app.alloc.free(body);
-            if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, body);
-            }
+            const claimed = if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice"))
+                try agent.session.claimContextNotice(app.alloc, body)
+            else
+                true;
+            const inline_notice = claimed and skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
             try app.writeDomainNotice(.{
                 .topic = "skills",
                 .tone = .warning,
                 .body = body,
-                .visibility = .full_only,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
             }, true);
+        }
+
+        fn openSkillsMenu(app: *App) !void {
+            app.skills.openMenu(app.input_runtime.edit_state.input.items);
+        }
+
+        /// Opens the skills menu with `query`, such as a name two skills share.
+        fn openSkillsMenuOn(app: *App, query: []const u8) !void {
+            try app.input_runtime.textReplacementState().replace(app.alloc, query);
+            app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
+        }
+
+        fn openSkillsMenuFocusedOn(app: *App, name: []const u8) !void {
+            _ = app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items);
         }
 
         fn applySkillsCommandResult(app: *App, result: *const skill_commands.CommandResult) !void {
             switch (result.*) {
-                .open_menu => {
-                    closeFooterMenus(app);
-                    setDraftAsideForQueryMenu(app);
-                    app.skills.openMenu(app.input_runtime.edit_state.input.items);
-                    app.shell.render_requests.request(.footer);
-                },
-                .focus_menu => |name| {
-                    closeFooterMenus(app);
-                    setDraftAsideForQueryMenu(app);
-                    if (app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items)) {
-                        app.shell.render_requests.request(.footer);
-                    } else {
-                        _ = giveBackQueryMenuDraft(app, "menu_not_opened");
-                    }
-                },
+                .open_menu => try openQueryMenuOverDraft(app, openSkillsMenu, .{}),
+                .focus_menu => |name| try openQueryMenuOverDraft(app, openSkillsMenuFocusedOn, .{name}),
                 .notice => |notice| {
                     if (notice.reload and comptime @hasDecl(App, "requestSkillsRefresh")) {
                         try queueSkillsNoticeAfterRefresh(app, notice.text);
@@ -1543,26 +1745,60 @@ pub fn Handlers(comptime App: type) type {
 
         /// Closes the model picker that set the person's draft aside, because
         /// another surface takes the composer (`closeComposerMenus`), and gives
-        /// the draft back. What the composer still holds is the picker's
-        /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
-        /// with a trace when there is any. A picker opened for an agent's
-        /// model lets go of that agent, so its card comes back. False when no
-        /// picker holds a draft.
+        /// the draft back (`giveBackModelPickerDraftOf`). What the composer
+        /// still holds is the picker's query, or a Ctrl+P stage once its
+        /// catalog closed, so it is dropped, with a trace when there is any.
+        /// A worker's Gemini API key prompt closes only once its field takes
+        /// no more keys; a field that still takes them is the sign-in
+        /// picker's, and closes with it
+        /// (`provider_picker_runtime.closeKeyColumnPastEntry`). False when no
+        /// picker gave a draft back.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
-            if (comptime !@hasField(App, "input_runtime") or
-                !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
+            if (comptime !inputRuntimeHas("model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
+            if (picker == .google_api_key) return provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app);
             const query_bytes = app.input_runtime.edit_state.input.items.len;
             if (query_bytes > 0) {
                 debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            // Cleared before the draft comes back: a draft that itself reads
-            // `/model ...` would keep the picker's target, so the card would
-            // never return.
+            return giveBackModelPickerDraftOf(app, picker);
+        }
+
+        /// Gives back the draft that `picker` set aside, or that any model
+        /// picker set aside when `picker` is null, drops what the picker left
+        /// in the composer, and paints the footer with the draft. A picker
+        /// opened for an agent's model lets go of that agent first, so its
+        /// card comes back: a draft that itself reads `/model ...` would keep
+        /// the target. A draft a newer picker set aside stays, since it would
+        /// land in that picker's query box. False when no such draft waits.
+        /// Every model picker's draft comes back through here.
+        pub fn giveBackModelPickerDraftOf(app: *App, picker: ?core_input_runtime.ModelPicker) bool {
+            if (comptime !inputRuntimeHas("model_picker_draft")) return false;
+            const holder = app.input_runtime.modelPickerHoldingDraft() orelse return false;
+            if (picker != null and picker.? != holder) return false;
             if (comptime @hasField(App, "model_choice_target")) {
-                if (picker == .agent_choice) app.model_choice_target = null;
+                if (holder == .agent_choice) app.model_choice_target = null;
             }
-            return app.input_runtime.giveBackModelPickerDraft(app.alloc);
+            const given_back = app.input_runtime.giveBackModelPickerDraft(app.alloc);
+            std.debug.assert(given_back);
+            requestFooterPaint(app);
+            return true;
+        }
+
+        /// Opens a model picker that borrows the composer as its query box:
+        /// sets the person's draft aside for `picker`, then calls `open` with
+        /// `app` and `args`. When `open` fails, the draft comes back
+        /// (`giveBackModelPickerDraftOf`), and a picker for an agent's model
+        /// lets go of the agent the caller named, so no draft is left aside
+        /// with no picker open. Every model picker opens through here.
+        pub fn openModelPickerOverDraft(app: *App, picker: core_input_runtime.ModelPicker, comptime open: anytype, args: anytype) !void {
+            app.input_runtime.setDraftAsideForModelPicker(picker);
+            errdefer _ = giveBackModelPickerDraftOf(app, picker);
+            try @call(.auto, open, .{app} ++ args);
+        }
+
+        fn requestFooterPaint(app: *App) void {
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
         }
 
         /// Closes `menu`, which holds the composer, so the surface that
@@ -1618,6 +1854,11 @@ pub fn Handlers(comptime App: type) type {
                     app.mcp.closeHostMenu();
                     clearQueryAndGiveBackDraft(app, reason, "mcp");
                 },
+                .monitors => {
+                    if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
+                    app_monitor_runtime.Runtime(App).closeMenu(app);
+                    clearQueryAndGiveBackDraft(app, reason, "monitors");
+                },
                 .skills => {
                     if (comptime !@hasField(App, "skills")) return false;
                     app.skills.closeMenu();
@@ -1633,10 +1874,24 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes the menus that hold `agent`'s composer but those that keep
-        /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
-        /// picker opening and an agent switch do.
+        /// their own draft (`composer_menu.own_draft_menus`), and the panels
+        /// a typed command opens, as the sign-in picker opening does: a panel
+        /// left open would draw over the picker and take its Esc.
         pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+            closePanelsIfPresent(app);
+        }
+
+        /// Closes what the footer shows for `agent` before it leaves the
+        /// screen, the one list of what an agent switch closes (R1.8): every
+        /// menu that holds its composer but the agent list, so each gives the
+        /// draft it set aside back to `agent`
+        /// (`composer_menu.agent_switch_keeps`), and the panels, which showed
+        /// that agent's screen, as the agent list's open closes them
+        /// (`closeFooterMenus`). A `$` skill list follows the draft instead.
+        pub fn closeFooterMenusForSwitch(app: *App, agent: anytype) void {
+            _ = closeComposerMenus(app, agent, "agent_switched", composer_menu.agent_switch_keeps);
+            closePanelsIfPresent(app);
         }
 
         fn inputRuntimeHas(comptime field: []const u8) bool {
@@ -1655,9 +1910,13 @@ pub fn Handlers(comptime App: type) type {
         /// picker opened for an agent's model, gives it back too, so no menu
         /// closed here leaves state behind: left set aside, the next key or
         /// paste would be dropped to bring it back (`settleModelPickerDraft`),
-        /// and Ctrl+C would back out of a picker that is no longer open. Every
-        /// path that replaces such a menu closes it here. True when one closed
-        /// or a picker gave its draft back. `agent` is the agent whose
+        /// and Ctrl+C would back out of a picker that is no longer open. The
+        /// `/provider ... api-key` key column closes too, with its line, once
+        /// its field takes no more keys, as while its key saves
+        /// (`provider_picker_runtime.closeKeyColumnPastEntry`). Every path that
+        /// replaces such a menu, sets the composer aside, or switches agents
+        /// closes it here. True when one closed, the key column closed, or a
+        /// picker gave its draft back. `agent` is the agent whose
         /// session picker counts, of any runtime's agent type; an app without
         /// session pickers passes `{}`.
         pub fn closeComposerMenus(app: *App, agent: anytype, reason: []const u8, keep: composer_menu.ComposerMenuSet) bool {
@@ -1667,8 +1926,15 @@ pub fn Handlers(comptime App: type) type {
                 if (menu == .agents or keep.contains(menu)) continue;
                 if (Menus.isOpen(app, agent, menu) and closeComposerMenu(app, agent, menu, reason)) closed = true;
             }
+            // The key column's line is the column's, never the person's draft:
+            // it goes now, before the surface that takes the composer sets
+            // the composer aside, and a key that saves goes on.
+            if (provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app)) closed = true;
             if (giveBackModelPickerDraft(app, reason)) closed = true;
             if (!keep.contains(.agents) and Menus.isOpen(app, agent, .agents) and closeComposerMenu(app, agent, .agents, reason)) closed = true;
+            // Before the surface that replaces them acts, such as
+            // `closeFooterMenus` closing the `$` list for a panel.
+            if (comptime @hasDecl(App, "syncSkillListToGivenBackDraft")) app.syncSkillListToGivenBackDraft();
             return closed;
         }
 
@@ -1683,19 +1949,36 @@ pub fn Handlers(comptime App: type) type {
             pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
         }
 
-        /// A menu that searches with the composer never takes the person's
-        /// draft as its query: one opened over a draft, such as the images a
-        /// command typed after them keeps, sets it aside first, as `/help`,
-        /// `/effort`, and `/usage` do, and gets it back when it closes
-        /// (`giveBackQueryMenuDraft`). The images stay staged meanwhile.
-        pub fn setDraftAsideForQueryMenu(app: *App) void {
-            if (comptime !@hasField(App, "input_runtime") or
-                !@hasDecl(@TypeOf(app.input_runtime), "setDraftAsideForQueryMenu")) return;
-            app.input_runtime.setDraftAsideForQueryMenu();
+        /// Opens a menu that searches with the composer. It never takes the
+        /// person's draft as its query: the footer's menus close, and a
+        /// draft, such as the images a command typed after them keeps, is set
+        /// aside, as `/help`, `/effort`, and `/usage` do. Then `open` runs
+        /// with `app` and `args`. When no menu holds the composer after it,
+        /// because `open` failed or did not open one, the draft comes back at
+        /// once (`giveBackQueryMenuDraft`); otherwise it comes back when the
+        /// menu closes. The images stay staged meanwhile. Every query menu
+        /// opens through here.
+        fn openQueryMenuOverDraft(app: *App, comptime open: anytype, args: anytype) !void {
+            closeFooterMenus(app);
+            if (comptime @hasField(App, "input_runtime") and @hasDecl(@FieldType(App, "input_runtime"), "setDraftAsideForQueryMenu")) {
+                app.input_runtime.setDraftAsideForQueryMenu();
+            }
+            defer if (!queryMenuOpen(app)) {
+                _ = giveBackQueryMenuDraft(app, "menu_not_opened");
+            };
+            try @call(.auto, open, .{app} ++ args);
+            requestFooterPaint(app);
         }
 
-        /// Gives back the draft a closed query menu set aside, with a trace.
-        /// False when none waits.
+        fn queryMenuOpen(app: *App) bool {
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            return composer_menu.Menus(App).active(app, agent) != null;
+        }
+
+        /// Gives back the draft a closed query menu set aside, drops the
+        /// query the menu left in the composer, and paints the footer with
+        /// the draft, with a trace. False when none waits. Every query menu's
+        /// draft comes back through here.
         pub fn giveBackQueryMenuDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return false;
@@ -1705,7 +1988,52 @@ pub fn Handlers(comptime App: type) type {
                 app.input_runtime.edit_state.input.items.len,
                 app.input_runtime.entities.image_tokens.items.len,
             });
+            requestFooterPaint(app);
             return true;
+        }
+
+        /// Copies one reply for `/copy` off the input loop
+        /// (`app_host_calls.zig`), and the tick says whether the clipboard
+        /// took it (`collectCopyFacts`). A test app with no jobs copies in
+        /// place.
+        fn copyReply(app: *App, text: []const u8) !void {
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.CopyText.init(app.clipboard(), text);
+                app.host_calls.copy.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "copy not started err={s}", .{@errorName(err)});
+                    if (err == error.JobBusy) {
+                        return status_note.showOn(app, .{ .topic = "clipboard", .tone = .warning, .body = "/copy is still running. Wait for it to finish." });
+                    }
+                    return writeCopyNotice(app, false);
+                };
+                return;
+            }
+            try writeCopyNotice(app, app.clipboard().copy(text) catch false);
+        }
+
+        /// Says whether `/copy`'s clipboard took the reply, once it ended.
+        pub fn collectCopyFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.copy.take() orelse return;
+            defer call.deinit();
+            try writeCopyNotice(app, call.copied);
+        }
+
+        fn writeCopyNotice(app: *App, copied: bool) !void {
+            if (!copied) {
+                try status_note.showOn(app, .{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = composer_clipboard.copy_failed_note,
+                });
+                return;
+            }
+            try status_note.showOn(app, .{
+                .topic = "clipboard",
+                .tone = .neutral,
+                .body = "Copied to clipboard.",
+            });
         }
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
@@ -1713,43 +2041,24 @@ pub fn Handlers(comptime App: type) type {
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
             if (replies.len == 0) {
-                try app.writeDomainNotice(.{
+                try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .neutral,
                     .body = "No assistant reply to copy.",
-                }, true);
+                });
                 return;
             }
-            const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
-                app.clipboard().copy(replies[0]) catch false
-            else blk: {
-                const targets = try copy_targets.collect(app.alloc, replies);
-                defer copy_targets.free(app.alloc, targets);
-                for (targets) |candidate| {
-                    if (std.mem.eql(u8, candidate.name, target)) {
-                        break :blk app.clipboard().copy(candidate.text) catch false;
-                    }
-                }
-                try app.writeDomainNotice(.{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Copy target not found. Type /copy followed by a space to see targets.",
-                }, true);
-                return;
-            };
-            if (!copied) {
-                try app.writeDomainNotice(.{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Failed to copy to clipboard.",
-                }, true);
-                return;
+            if (target.len == 0 or std.mem.eql(u8, target, "all")) return copyReply(app, replies[0]);
+            const targets = try copy_targets.collect(app.alloc, replies);
+            defer copy_targets.free(app.alloc, targets);
+            for (targets) |candidate| {
+                if (std.mem.eql(u8, candidate.name, target)) return copyReply(app, candidate.text);
             }
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "clipboard",
-                .tone = .neutral,
-                .body = "Copied to clipboard.",
-            }, true);
+                .tone = .@"error",
+                .body = "Copy target not found. Type /copy followed by a space to see targets.",
+            });
         }
 
         fn commandSubmitFeedback(ctx: *anyopaque) !void {
@@ -1783,13 +2092,13 @@ pub fn Handlers(comptime App: type) type {
                     return;
                 };
                 settings.deinit(app.alloc);
-                closeFooterMenus(app);
-                setDraftAsideForQueryMenu(app);
-                app.input_runtime.settings_menu.open();
-                app.shell.render_requests.request(.footer);
-                return;
+                return openQueryMenuOverDraft(app, openSettingsMenu, .{});
             }
             try session_commands.Commands(App).handleSettings(app, rest);
+        }
+
+        fn openSettingsMenu(app: *App) !void {
+            app.input_runtime.settings_menu.open();
         }
 
         fn commandShowCredits(ctx: *anyopaque) !void {
@@ -2169,7 +2478,7 @@ test "workspace list reports refresh rejection without replacing access" {
             return false;
         }
 
-        noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.last_tone = notice.tone;
             try self.transcript.appendSlice(self.alloc, notice.body);
         }
@@ -2191,6 +2500,11 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const SessionRuntime = app_session_runtime.Runtime(App);
     const agent = agents.screenAgentOf(app);
+    if (std.mem.trim(u8, rest, " \t\r\n").len == 0) {
+        const start = try SessionRuntime.startTitleRename(app, agent);
+        try SessionRuntime.announceTitleRenameStart(app, agent, start);
+        return;
+    }
     // A rename to the current title is still saved, so it pins the title;
     // only the notice changes.
     const previous_title: ?[]u8 = if (SessionRuntime.cachedSessionTitle(agent)) |title|
@@ -2202,7 +2516,7 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
         if (err == error.EmptyTitle) {
             // Usage lines name the command; a topic tag would repeat it.
             try app.writeDomainNotice(
-                .{ .topic = "", .tone = .@"error", .body = "usage: /rename <title>" },
+                .{ .topic = "", .tone = .@"error", .body = "usage: /rename [title]" },
                 true,
             );
             return;
@@ -2337,7 +2651,7 @@ fn applyStatuslineItemNow(app: anytype, item: config_runtime.StatuslineItem, ena
                 .{ @tagName(item), if (enabled) "on" else "off" },
             );
             defer app.alloc.free(message);
-            try app.writeDomainNotice(.{ .topic = "statusline", .tone = .neutral, .body = message }, true);
+            try status_note.showNamedOn(app, .{ .topic = "statusline", .tone = .neutral, .body = message });
         },
         .silent => try persistUserPreferencesSilently(app, "statusline", patch, runtime_changed),
     }
@@ -2455,11 +2769,11 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
         ),
     }
 
-    try app.writeDomainNotice(.{
+    try status_note.showNamedOn(app, .{
         .topic = "sound",
         .tone = .neutral,
         .body = level.label(),
-    }, true);
+    });
 }
 
 /// The theme list `/theme` reads: the app's live catalog, or, for an app
@@ -2470,10 +2784,10 @@ fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
     return &held.*.?;
 }
 
-/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
-/// as `fx config set theme <name>` does. Bare `/theme` names the current
-/// theme and the choices. A theme file that does not load says why, and the
-/// current theme stays.
+/// `/theme <name>` applies a theme now, or once no finalize reads the theme,
+/// and saves it as the `theme` setting, as `fx config set theme <name>` does.
+/// Bare `/theme` names the current theme and the choices. A theme file that
+/// does not load says why, and the current theme stays.
 fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
@@ -2490,43 +2804,94 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         }
         try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
         if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
+        // The list of themes is an answer the person reads, so it stays in the transcript.
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
     };
-    if (parsed == .named) {
-        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
-        if (result != .loads) {
-            var held: ?themes.Catalog = null;
-            defer if (held) |*list| list.deinit();
-            const list = try themeCatalog(app, &held);
-            // The list also holds files whose name /theme cannot take.
-            const broken: ?themes.Broken = switch (result) {
-                .broken => |found| found,
-                else => broken: {
-                    // The list keeps such a name escaped.
-                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
-                    defer app.alloc.free(escaped);
-                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
-                },
-            };
-            var body: std.Io.Writer.Allocating = .init(app.alloc);
-            defer body.deinit();
-            if (broken) |*found| {
-                try themes.writeBroken(&body.writer, found);
-                try body.writer.writeAll(", so ");
-                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
-                try body.writer.writeAll(" · fix the file, or pick another with /theme");
-            } else {
-                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
-                try themes.writeChoices(&body.writer, list);
-            }
-            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) return;
+    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
+
+    if (comptime @hasDecl(App, "sessionPickerOpenHoldsTheme")) {
+        if (app.sessionPickerOpenHoldsTheme()) {
+            // A finalize reads the theme on its worker, so the switch waits
+            // for it, as the terminal's and another surface's do
+            // (`tests/tla/session_picker/SessionOpen.tla` ThemeChange).
+            app.theme_sync.holdChoice(parsed.text());
+            debug_trace.logf("theme", "event=theme_choice_held reason=session_picker_open", .{});
+            try saveThemeChoice(app, parsed);
+            const held_body = try app.alloc.print("{f} · applies once the session open ends", .{text_utils.terminalSafe(parsed.text())});
+            defer app.alloc.free(held_body);
+            try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = held_body });
             return;
         }
     }
-    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
-
     const named_applied = try app.applyThemeSetting(parsed.text());
+    try saveThemeChoice(app, parsed);
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Applies the theme `/theme` chose while a finalize held the theme, once
+/// the hold ended (`main.zig` `collectThemeFacts`).
+pub fn applyHeldThemeChoice(app: anytype) !void {
+    const App = @TypeOf(app.*);
+    const choice = app.theme_sync.takeHeldChoice() orelse return;
+    const parsed = themes.parseValue(choice.text()) orelse return;
+    // The note that the choice waits ends with the hold, whatever comes of it.
+    if (comptime @hasField(App, "status_note")) {
+        app.status_note.clear();
+        app.shell.render_requests.request(.footer);
+    }
+    // A theme file can change while the choice waits.
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) {
+        debug_trace.logf("theme", "event=theme_choice_refused reason=does_not_load", .{});
+        app_theme_runtime.Runtime(App).noteSettingsNaming(app, parsed.text()) catch |err| {
+            // The next settings check may say it again; nothing else depends on it.
+            debug_trace.logf("theme", "theme_settings_note_failed err={s}", .{@errorName(err)});
+        };
+        return;
+    }
+    debug_trace.logf("theme", "event=theme_choice_applied", .{});
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Whether the named theme `name` loads. When it does not, says why, and the
+/// current theme stays.
+fn namedThemeLoads(app: anytype, name: []const u8) !bool {
+    const result = try themes.check(app.alloc, name, ui_render.themeModeLight());
+    if (result == .loads) return true;
+    var held: ?themes.Catalog = null;
+    defer if (held) |*list| list.deinit();
+    const list = try themeCatalog(app, &held);
+    // The list also holds files whose name /theme cannot take.
+    const broken: ?themes.Broken = switch (result) {
+        .broken => |found| found,
+        else => broken: {
+            // The list keeps such a name escaped.
+            const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(name)});
+            defer app.alloc.free(escaped);
+            break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+        },
+    };
+    var body: std.Io.Writer.Allocating = .init(app.alloc);
+    defer body.deinit();
+    if (broken) |*found| {
+        try themes.writeBroken(&body.writer, found);
+        try body.writer.writeAll(", so ");
+        try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
+        try body.writer.writeAll(" · fix the file, or pick another with /theme");
+    } else {
+        try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(name)});
+        try themes.writeChoices(&body.writer, list);
+    }
+    try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    return false;
+}
+
+/// Saves `/theme`'s choice as the `theme` setting, and says what keeps it
+/// from showing now or at the next start.
+fn saveThemeChoice(app: anytype, parsed: themes.Value) !void {
+    const App = @TypeOf(app.*);
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
@@ -2550,18 +2915,21 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         defer app.alloc.free(env_body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     }
+}
 
+/// Says which theme `/theme`'s choice shows now.
+fn reportThemeApplied(app: anytype, parsed: themes.Value, named_applied: bool) !void {
     if (parsed == .named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
-        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(parsed.named), mode, mode });
         defer app.alloc.free(body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
     }
     const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.text())});
     defer app.alloc.free(applied_body);
-    try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = applied_body }, true);
+    try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = applied_body });
 }
 
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
@@ -2704,7 +3072,7 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) {
                 const message = try effortUnavailableText(app.alloc, effort, provider_runtime.model(app));
                 defer app.alloc.free(message);
-                try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+                try status_note.showNamedOn(app, .{ .topic = "effort", .tone = .neutral, .body = message });
                 return;
             }
             try session_commands.Commands(@TypeOf(app.*)).selectEffortFromSettings(app, agents.screenAgentOf(app), effort);
@@ -2802,7 +3170,7 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
 /// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
 /// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
 /// effort, once allowed, changes its model too.
-pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
+fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
     const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
         .agent => |agent| agent,
@@ -2912,7 +3280,7 @@ const CreditsCommandFakeApp = struct {
         return .{ .balance = alloc.dupe(u8, "10") catch null };
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *CreditsCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,
@@ -2989,7 +3357,7 @@ const HookJobFakeApp = struct {
         fn request(_: *RenderRequestsFake, _: anytype) void {}
     };
 
-    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
+    pub noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
         try self.shown.appendSlice(self.alloc, notice.body);
         try self.shown.append(self.alloc, '\n');
     }
@@ -3011,7 +3379,7 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     var app = HookJobFakeApp{ .alloc = alloc };
     defer app.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try app.hook_job.start(home, home, true, &test_words);
+    try app.hook_job.start(alloc, home, home, true, &test_words);
     const job = app.hook_job.job.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
     // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
@@ -3083,7 +3451,7 @@ const ClipboardCommandFakeApp = struct {
         if (self.copied_text) |text| self.alloc.free(text);
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *ClipboardCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,
@@ -3099,7 +3467,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    main_agent: struct {} = .{},
+    main_agent: struct {
+        session: @FieldType(agents.Agent, "session") = @FieldType(agents.Agent, "session").init(0),
+    } = .{},
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
@@ -3113,6 +3483,7 @@ const SkillsInstallReplayApp = struct {
     }
 
     fn deinit(self: *SkillsInstallReplayApp) void {
+        self.main_agent.session.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
     }
@@ -3133,6 +3504,121 @@ const SkillsInstallReplayApp = struct {
     }
 };
 
+/// A `/skills install` whose clone holds until it is released or cancelled, as a clone from a remote that stalls does.
+const HeldSkillInstall = struct {
+    var calls: std.atomic.Value(usize) = .init(0);
+    var released: std.atomic.Value(bool) = .init(false);
+    /// The thread that runs the command, set before it runs. An install that runs there, as one on the input loop
+    /// does, returns at once and says so in `ran_on_command_thread`, so a test of it fails instead of hanging.
+    var command_thread: ?std.Thread.Id = null;
+    var ran_on_command_thread: std.atomic.Value(bool) = .init(false);
+
+    const provider = skill_commands.Provider{
+        .parse_command_fn = test_builtin_skills.command_provider.parse_command_fn,
+        .execute_command_fn = execute,
+        .install_fn = install,
+    };
+
+    fn reset() void {
+        calls.store(0, .seq_cst);
+        released.store(false, .seq_cst);
+        command_thread = null;
+        ran_on_command_thread.store(false, .seq_cst);
+    }
+
+    fn install(
+        alloc: std.mem.Allocator,
+        _: []const u8,
+        command: skill_commands.InstallCommand,
+        stop: skill_commands.InstallStop,
+    ) anyerror!skill_commands.CommandResult {
+        _ = calls.fetchAdd(1, .seq_cst);
+        if (command_thread) |thread| if (std.Thread.getCurrentId() == thread) {
+            ran_on_command_thread.store(true, .seq_cst);
+            return .{ .notice = .{ .text = try alloc.print("Installed: {s}", .{command.source}), .reload = true } };
+        };
+        while (!released.load(.seq_cst)) {
+            if (stop.cancel) |cancel| if (cancel.load(.seq_cst)) {
+                return .{ .notice = .{ .text = try alloc.print("Stopped installing from {s}.", .{command.source}) } };
+            };
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
+        return .{ .notice = .{ .text = try alloc.print("Installed: {s}", .{command.source}), .reload = true } };
+    }
+
+    /// The install where the command runs, as `/skills install` ran on the input loop.
+    fn execute(
+        alloc: std.mem.Allocator,
+        command: skill_commands.Command,
+        request: skill_commands.CommandRequest,
+    ) anyerror!skill_commands.CommandResult {
+        return switch (command) {
+            .install => |value| install(alloc, request.skills_dir, value, .{}),
+            else => test_builtin_skills.command_provider.executeCommand(alloc, command, request),
+        };
+    }
+
+    fn waitCalls(target: usize) !void {
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (calls.load(.seq_cst) < target) {
+            if (io_mod.awakeMilliTimestamp() >= until) return error.TestInstallNeverStarted;
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+/// `SkillsInstallReplayApp` with the `/skills install` job the terminal app has.
+const SkillsInstallJobApp = struct {
+    main_agent: struct {} = .{},
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    skills: skill_runtime.Runtime = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{},
+    skills_install_job: app_skills_install_job_runtime.State = .{},
+    reload_count: usize = 0,
+
+    fn skillsCommandProvider(_: *const SkillsInstallJobApp) skill_commands.Provider {
+        return HeldSkillInstall.provider;
+    }
+
+    fn deinit(self: *SkillsInstallJobApp) void {
+        self.skills_install_job.deinit();
+        self.input_runtime.deinit(self.alloc);
+        self.shell.deinit(self.alloc);
+    }
+
+    pub fn requestSkillsRefresh(self: *SkillsInstallJobApp) !u64 {
+        self.reload_count += 1;
+        self.skills.fresh_through_generation = self.reload_count;
+        return self.reload_count;
+    }
+
+    pub noinline fn writeDomainNotice(self: *SkillsInstallJobApp, notice: types.SemanticNotice, _: bool) !void {
+        _ = try self.shell.appendSemanticNotice(self.alloc, notice);
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    fn shows(self: *const SkillsInstallJobApp, body: []const u8) bool {
+        for (self.shell.notebook.entries.items) |entry| switch (entry) {
+            .semantic_notice => |notice| if (std.mem.eql(u8, notice.body, body)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// One tick of the input loop, as the terminal's thread runs it.
+    fn tick(self: *SkillsInstallJobApp) !void {
+        input_loop_guard.enter();
+        defer input_loop_guard.leave();
+        try Handlers(SkillsInstallJobApp).collectSkillsInstallFacts(self);
+    }
+};
+
 const ChangeCommandFakeApp = struct {
     alloc: std.mem.Allocator,
     main_agent: struct {
@@ -3145,7 +3631,7 @@ const ChangeCommandFakeApp = struct {
         self.transcript.deinit(self.alloc);
     }
 
-    noinline fn writeDomainNotice(
+    pub noinline fn writeDomainNotice(
         self: *ChangeCommandFakeApp,
         notice: types.SemanticNotice,
         _: bool,
@@ -3183,15 +3669,15 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
         },
         .{
             .disposition = .{ .copy_failed = report_path },
-            .expected = "Clipboard copy failed. Trace saved at /tmp/trace.jsonl. Review and redact it before sharing.",
+            .expected = "Clipboard copy failed. Trace saved. Review and redact it before sharing.",
         },
         .{
             .disposition = .{ .saved = report_path },
-            .expected = "Trace saved at /tmp/trace.jsonl. Review and redact it before sharing.",
+            .expected = "Trace saved. Review and redact it before sharing.",
         },
         .{
-            .disposition = .unavailable,
-            .expected = "Could not create trace.",
+            .disposition = .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } },
+            .expected = "Could not create trace: the temp folder does not exist.",
         },
     };
 
@@ -3204,19 +3690,75 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
     }
 }
 
+test "only a saved trace gets a transcript line, which names its whole path" {
+    const report_path = "/Users/example/.fx/traces/fx-trace-2026-12-12-185952-cb5dae1b0061.jsonl";
+    for ([_]TraceReportDisposition{ .{ .saved = report_path }, .{ .copy_failed = report_path } }) |disposition| {
+        const line = (try tracePathLine(std.testing.allocator, disposition)).?;
+        defer std.testing.allocator.free(line);
+        try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
+    }
+    try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
+}
+
+test "a trace that could not be written names its cause in the status line and its folder and fix in the transcript" {
+    const folder = trace_report.traceFolder();
+    const set_tmpdir = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+    const cases = [_]struct {
+        failed: app_trace_job_runtime.WriteFailed,
+        status: []const u8,
+        detail: []const u8,
+        fix: []const u8,
+    }{
+        .{ .failed = .{ .reason = .missing_folder, .error_name = "FileNotFound" }, .status = "Could not create trace: the temp folder does not exist.", .detail = "the folder does not exist", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .not_folder, .error_name = "NotDir" }, .status = "Could not create trace: the temp path is not a folder.", .detail = "it is not a folder", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .no_permission, .error_name = "AccessDenied" }, .status = "Could not create trace: fx cannot write to the temp folder.", .detail = "fx cannot write to it", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .disk_full, .error_name = "NoSpaceLeft" }, .status = "Could not create trace: the disk is full.", .detail = "the disk is full", .fix = "Free some disk space, then run /trace again." },
+        .{ .failed = .{ .reason = .other, .error_name = "InputOutput" }, .status = "Could not create trace (error: InputOutput).", .detail = "InputOutput", .fix = "Run /trace again. If it fails again, set TMPDIR to another folder." },
+    };
+    for (cases) |case| {
+        const body = try format_trace_notice(std.testing.allocator, .{ .unavailable = case.failed }, null);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(case.status, body);
+        const line = (try tracePathLine(std.testing.allocator, .{ .unavailable = case.failed })).?;
+        defer std.testing.allocator.free(line);
+        const expected = try std.testing.allocator.print("Could not create trace in {s}: {s}. {s}", .{ folder, case.detail, case.fix });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, line);
+    }
+}
+
+test "a trace's path and folder reach the transcript with their terminal escapes shown, not sent" {
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try environ.put("TMPDIR", "/tmp/\x1b[31mred");
+
+    const saved = (try tracePathLine(std.testing.allocator, .{ .saved = "/tmp/\x1b[31mred/fx-trace.jsonl" })).?;
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings("Trace saved at /tmp/\\x1b[31mred/fx-trace.jsonl.", saved);
+
+    const failed = (try tracePathLine(std.testing.allocator, .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } })).?;
+    defer std.testing.allocator.free(failed);
+    try std.testing.expectEqualStrings(
+        "Could not create trace in /tmp/\\x1b[31mred: the folder does not exist. Set TMPDIR to a folder that you can write to, then run /trace again.",
+        failed,
+    );
+}
+
 test "trace notice says when the trace includes a crash report and when it was saved" {
     const report_path = "/tmp/trace.jsonl";
     const timed: trace_report.IncludedCrash = .{ .at_ms = 1_794_966_120_000 };
     const saved = try format_trace_notice(std.testing.allocator, .{ .saved = report_path }, timed);
     defer std.testing.allocator.free(saved);
     try std.testing.expectEqualStrings(
-        "Trace saved at /tmp/trace.jsonl. Review and redact it before sharing. Includes the crash report from 2026-11-18 01:42 UTC.",
+        "Trace saved. Review and redact it before sharing. Includes the crash report from 2026-11-18 01:42 UTC.",
         saved,
     );
 
-    const unavailable = try format_trace_notice(std.testing.allocator, .unavailable, timed);
+    const unavailable = try format_trace_notice(std.testing.allocator, .{ .unavailable = .{ .reason = .not_folder, .error_name = "NotDir" } }, timed);
     defer std.testing.allocator.free(unavailable);
-    try std.testing.expectEqualStrings("Could not create trace.", unavailable);
+    try std.testing.expectEqualStrings("Could not create trace: the temp path is not a folder.", unavailable);
 
     const copied = try format_trace_notice(std.testing.allocator, .{ .copied_file = report_path }, timed);
     defer std.testing.allocator.free(copied);
@@ -3298,7 +3840,7 @@ const TokenPassReplyFakeApp = struct {
 
     fn adoptRenewedCredential(_: *TokenPassReplyFakeApp, _: *const credentials.Credential) !void {}
 
-    fn writeDomainNotice(self: *TokenPassReplyFakeApp, _: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TokenPassReplyFakeApp, _: types.SemanticNotice, _: bool) !void {
         self.notices += 1;
     }
 
@@ -3475,9 +4017,76 @@ test "skills install groups command notice fragments for entry replay" {
 
     const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "* skills: Installing from "));
-    try std.testing.expect(std.mem.find(u8, rendered, "\n\n* skills: Installed: root-skill") != null);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "» skills: Installing from "));
+    try std.testing.expect(std.mem.find(u8, rendered, "\n\n» skills: Installed: root-skill") != null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "  Installed: nested-skill"));
+}
+
+test "skills install: the input loop never waits for a held clone, and the tick shows its result" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    HeldSkillInstall.reset();
+    var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // On a failed check, before the App's end, so no held install outlives the test.
+    errdefer HeldSkillInstall.released.store(true, .seq_cst);
+
+    const reports = input_loop_guard.reportCountForTest();
+    HeldSkillInstall.command_thread = std.Thread.getCurrentId();
+    input_loop_guard.enter();
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install held/pack");
+    input_loop_guard.leave();
+    // The install runs on a task of its own, so the loop did not wait for it.
+    try std.testing.expect(!HeldSkillInstall.ran_on_command_thread.load(.seq_cst));
+    try std.testing.expect(app.shows("Installing from held/pack..."));
+    try HeldSkillInstall.waitCalls(1);
+    try app.tick();
+    try std.testing.expect(!app.shows("Installed: held/pack"));
+
+    HeldSkillInstall.released.store(true, .seq_cst);
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.shows("Installed: held/pack"));
+    try std.testing.expect(!app.skills_install_job.running());
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "skills install: a newer install drops the older result, and an interrupt stops the running clone" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    HeldSkillInstall.reset();
+    var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // On a failed check, before the App's end: it can leave a job that nothing cancels, such as an older job that was
+    // never retired, and that job must end so that the test ends. A passing run ends with a held clone that the
+    // App's end cancels.
+    errdefer HeldSkillInstall.released.store(true, .seq_cst);
+
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install old/pack");
+    try HeldSkillInstall.waitCalls(1);
+    const older = app.skills_install_job.job.?;
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install new/pack");
+    try HeldSkillInstall.waitCalls(2);
+    // The newer install stopped the older clone; its result never shows.
+    try std.testing.expect(waitFor(&older.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.skills_install_job.retired == null);
+    try std.testing.expect(!app.shows("Stopped installing from old/pack."));
+    try std.testing.expect(app.skills_install_job.running());
+
+    // Esc twice stops the newer clone, and the tick says so.
+    try std.testing.expect(app.skills_install_job.cancelable());
+    try std.testing.expect(app.skills_install_job.cancel());
+    try std.testing.expect(!app.skills_install_job.cancelable());
+    try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.shows("Stopped installing from new/pack."));
+    try std.testing.expect(!app.shows("Installed: new/pack"));
+    try std.testing.expect(!app.skills_install_job.cancel());
+
+    // The App's end stops a clone that still holds, and waits for it.
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install last/pack");
+    try HeldSkillInstall.waitCalls(3);
 }
 
 test "help command opens the catalog without writing transcript output" {
@@ -3508,7 +4117,7 @@ test "skills list opens menu without transcript inventory" {
             .name = "workspace",
             .description = "workspace skill",
             .path = "/tmp/workspace/skills/workspace/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         },
     };
     var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
@@ -3531,7 +4140,7 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     const alloc = std.testing.allocator;
     const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/tmp/hostile\npath/body-sentinel",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     }};
@@ -3558,6 +4167,66 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     try std.testing.expect(std.mem.find(u8, rendered, "skill discovery warning:") == null);
 }
 
+test "skills list shows an unreadable root warning inline once per session and keeps repeats full-only" {
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
+}
+
+test "skills list keeps an already-claimed unreadable root warning full-only after startup or refresh" {
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try app_bootstrap_runtime.Runtime(SkillsInstallReplayApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
+}
+
 test "skills show focuses matching menu row without transcript body" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
@@ -3570,8 +4239,8 @@ test "skills show focuses matching menu row without transcript body" {
         .{
             .name = "workspace",
             .description = "workspace skill",
-            .path = "/tmp/workspace/skills/workspace/SKILL.md",
-            .source = .workspace_shared,
+            .path = "/tmp/workspace/.agents/skills/workspace/SKILL.md",
+            .source = .workspace_agents,
         },
     };
     var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
@@ -3582,7 +4251,7 @@ test "skills show focuses matching menu row without transcript body" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 0), app.write_count);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, app.skills.menu.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.agents, app.skills.menu.source_filter);
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
     try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items).?.name);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -3601,7 +4270,7 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
             .name = "review",
             .description = "workspace review",
             .path = "/tmp/workspace/skills/review",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         },
     };
     var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
@@ -3625,7 +4294,7 @@ test "a typed /skills over the images a command kept searches with its own query
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
-        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_fx },
     };
     // `show review` names two skills, so the menu opens with the name as its query.
     for ([_][]const u8{ "list", "show review" }) |rest| {
@@ -3650,11 +4319,48 @@ test "a typed /skills over the images a command kept searches with its own query
     }
 }
 
+test "a skills menu that does not open for the skill it was asked to show gives back the draft at once, and paints it" {
+    const alloc = std.testing.allocator;
+    var app = SkillsInstallReplayApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "[Image #1] ");
+    try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+    var name = "missing".*;
+    const result: skill_commands.CommandResult = .{ .focus_menu = &name };
+
+    try Handlers(SkillsInstallReplayApp).applySkillsCommandResult(&app, &result);
+
+    try std.testing.expect(!app.skills.menu.active);
+    try std.testing.expect(app.input_runtime.query_menu_draft == null);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a model picker's draft comes back only to the picker that set it aside, and the footer paints it" {
+    const alloc = std.testing.allocator;
+    var app = SkillsInstallReplayApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+
+    // A draft that Ctrl+P set aside stays when a picker for an agent's model ends.
+    try std.testing.expect(!Handlers(SkillsInstallReplayApp).giveBackModelPickerDraftOf(&app, .agent_choice));
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .ctrl_p);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+
+    try std.testing.expect(Handlers(SkillsInstallReplayApp).giveBackModelPickerDraftOf(&app, .ctrl_p));
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
 test "an ambiguous /skills show that runs out of memory gives back the draft it set aside" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
     const skills = [_]skill_runtime.Skill{
         .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
-        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_fx },
     };
     // Each allocation the command makes is refused once, in turn.
     var fail_index: usize = 0;
@@ -3768,7 +4474,7 @@ fn VersionTestApp(comptime channel: update_target.Channel, comptime revision: []
             self.notice_body.deinit(self.alloc);
         }
 
-        noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub noinline fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notice_topic = notice.topic;
             self.notice_tone = notice.tone;
             try self.notice_body.appendSlice(self.alloc, notice.body);
@@ -3808,7 +4514,7 @@ test "/trust writes unavailable warning notice when MCP capability is disabled" 
             self.notice_body.deinit(self.alloc);
         }
 
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notice_topic = notice.topic;
             self.notice_tone = notice.tone;
             try self.notice_body.appendSlice(self.alloc, notice.body);
@@ -3854,9 +4560,7 @@ test "collectMcpHostFacts emits startup trust notice once with empty topic when 
             return out;
         }
 
-        pub fn refreshMcpCompletion(_: *@This()) void {}
-        pub fn refreshMcpHostMenu(_: *@This()) void {}
-        pub fn refreshMcpHostStatus(_: *@This()) void {}
+        pub fn refreshMcpHostViews(_: *@This()) void {}
 
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notices_written += 1;
@@ -4057,6 +4761,8 @@ test "takeStartupTrustNotice emits once on first load and never repeats on reloa
 
     state.host_reload_requested.store(true, .release);
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
+    state.host_reload.awaitForTest();
+    try std.testing.expect(state.takeReload());
     try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
 }
 
@@ -4130,7 +4836,7 @@ test "sandbox setup command builds prompt with live settings, last remote destin
             if (self.submitted) |text| self.alloc.free(text);
         }
 
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
 
         fn submitUserPrompt(self: *@This(), text: []const u8) !void {
             if (self.submitted) |old| self.alloc.free(old);
@@ -4183,7 +4889,7 @@ test "sandbox setup command ignores malformed workspace .fx.json" {
             if (self.submitted) |text| self.alloc.free(text);
         }
 
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
 
         fn submitUserPrompt(self: *@This(), text: []const u8) !void {
             if (self.submitted) |old| self.alloc.free(old);
@@ -4217,7 +4923,7 @@ const ThemeCommandTestApp = struct {
         return true;
     }
 
-    fn writeDomainNotice(self: *ThemeCommandTestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *ThemeCommandTestApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
         try self.notices.append(self.alloc, '\n');
     }
@@ -4295,32 +5001,4 @@ test "/theme says fx shows its own colors while the active name does not load" {
     try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
-}
-
-test "/theme accepts a theme from an enabled mod" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const mods = @import("../mods/mods.zig");
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    try tmp.dir.createDirPath(io, "src-ocean/themes");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/mod.json", .data = "{\"name\":\"oceanpack\",\"version\":\"1.0.0\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/themes/modocean.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}" });
-    const mods_dir = try profile_paths.modsDir(arena, home);
-    try std.testing.expect((try mods.add(arena, mods_dir, "oceanpack", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-ocean"))) == .ok);
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, .none);
-    var app = ThemeCommandTestApp{ .alloc = alloc };
-    defer app.deinit();
-    try handleThemeCommand(&app, "modocean");
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named") == null);
 }

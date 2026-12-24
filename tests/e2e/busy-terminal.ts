@@ -6,6 +6,11 @@
 // control report, and a write that took no byte alike. These read only that
 // line, so a new kind of owed write needs no change here.
 
+/// A perl program that sets `O_NONBLOCK` on the terminal fx writes to, then
+/// runs its arguments, as a program that shares the terminal can leave it.
+/// Writes then refuse with `EAGAIN` while the terminal's reader is stopped.
+export const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+
 /// The trace scope of fx's tty writer, whose `terminal_state` lines these read.
 export const TERMINAL_SCOPE = "terminal";
 
@@ -42,16 +47,26 @@ export function requireTerminalScope(scopes: string): void {
 }
 
 /// Where the commit of the frame a stopped terminal refused begins in `trace`:
-/// the last `transcript_transition_commit` after a refused write
-/// (`err=WouldBlock`), both traced after `stoppedAt`, or null while there is
-/// none. A refused write or a commit from before the stop never counts.
+/// the last `transcript_transition_commit` after a refused frame write
+/// (`err=WouldBlock`), both traced after `stoppedAt`, or the `terminal_state`
+/// line of a refused control write (such as an OSC 9;4 progress report that
+/// hit EAGAIN first, setting `blocked=true` with owed control bytes and no
+/// frame write in flight), or null while there is none. A refused write or a
+/// commit from before the stop never counts.
 export function refusalAfterStop(trace: string, stoppedAt: number): number | null {
   const sinceStop = trace.slice(stoppedAt);
   const refused = sinceStop.indexOf("err=WouldBlock");
-  if (refused === -1) return null;
-  const commit = sinceStop.lastIndexOf("transcript_transition_commit state=");
-  if (commit < refused) return null;
-  return stoppedAt + commit;
+  if (refused !== -1) {
+    const commit = sinceStop.lastIndexOf("transcript_transition_commit state=");
+    if (commit < refused) return null;
+    return stoppedAt + commit;
+  }
+  if (sinceStop.includes("frame owed bytes=")) return null;
+  if (sinceStop.includes("dropped bytes=") || sinceStop.includes("owed bytes dropped:")) return null;
+  const states = [...sinceStop.matchAll(/terminal_state owed_bytes=(\d+) blocked=(true|false)/g)];
+  const last = states.at(-1);
+  if (last === undefined || Number(last[1]) === 0 || last[2] !== "true") return null;
+  return stoppedAt + last.index!;
 }
 
 /// How often the stop helper reads the trace while fx owes the terminal bytes.

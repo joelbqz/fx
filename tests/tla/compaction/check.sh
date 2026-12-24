@@ -6,10 +6,12 @@
 # the provider writes the summary block, the newest turns stay unchanged
 # after it or, when the running turn alone does not fit, its first message
 # follows a block over everything; a failed provider compaction falls back
-# to fx's summary with nothing but that message after it. They must pass.
+# to fx's summary with the same turns after it, each step whose reasoning
+# a provider binds as text (AsText). They must pass.
 #
-#   today                          fx's summary with turns kept after it         NoDroppedReasoning
-#   mutation-fallback-keeps        the fallback keeps turns or steps after it    NoDroppedReasoning
+#   today                          fx's summary with bound turns kept raw         NoDroppedReasoning
+#   mutation-fallback-keeps        the fallback keeps turns or steps with their
+#                                  reasoning                                     NoDroppedReasoning
 #   mutation-switch-sends-block    a switched-to model gets the old block        Readable
 #   mutation-whole-forgets-task    the whole-turn compaction drops its message   TaskKept
 #   mutation-keeps-foreign-reasoning  another model's steps keep their reasoning
@@ -18,20 +20,26 @@
 #                                  again                                         FinishedUpdatesStay
 #   mutation-ignores-block         a turn decides as if a block kept the effort
 #                                  its turns set                                 RunsAsAsked
+#   mutation-pick-keeps-decision   a model picked with another effort for a
+#                                  refused request keeps the old update          RunsAsAsked
 #   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
 #                                  keeps another model's bound turns raw          NoDroppedReasoning
 #   mutation-resend-drops-more     a compaction request sent again without its
 #                                  updates also drops an earlier message           NoDroppedReasoning
+#   mutation-drop-keeps-kept       a block the provider refused is swapped for
+#                                  its text with the items after it raw           NoDroppedReasoning
 #
 # provider-compaction-effort.cfg is the design with effort changes between
 # turns (D106): each turn saves the update it decided, and a turn whose first
 # request compacts with none of its steps kept decides again. Update messages
 # bind no reasoning (measured live, round 12), so a compaction request that a
 # fallback refuses for its updates goes once more without them.
-# provider-compaction-effort-switch.cfg checks it across model switches.
+# provider-compaction-effort-switch.cfg checks it across model switches,
+# including a model picked with an effort for a refused request before any
+# step of its turn, which decides again (PickBeforeReply).
 #
 # provider-compaction-unbound.cfg adds such a model, u1, to the design: its
-# summaries keep the newest turns only when none holds m1's reasoning. It
+# summaries keep the newest turns, m1's steps among them as text. It
 # must pass.
 #
 # provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
@@ -77,6 +85,55 @@
 #                                               another compaction after the
 #                                               fault says try again          FaultSaysReopen
 #
+# OpenTurnParts.tla is one long turn that fx compacts many times before it
+# ends, and what each compaction saves on disk, through crashes, continued
+# turns in both formats, an older fx that opens or forks the session, and a
+# session a development build raised. open-turn-parts-design-a and
+# open-turn-parts-design-a-raised-start (chained part records and every line
+# of the first version, as built) must pass every rule.
+#
+#   open-turn-parts-current-bounded   fx before it: each line holds the turn
+#                                     so far                         BoundedLine
+#   open-turn-parts-current-holds     fx before it keeps the turn exact     -
+#   open-turn-parts-design-b          the dropped design: the turn read back
+#                                     from the log turn the newest line
+#                                     names                          NewerSavedExact
+#   open-turn-parts-sticky-raise      fx from the first raise to its fix:
+#                                     a sticky version raise          OlderReads
+#   mutation-a-reuse-name             a part numbered from the line  NoNameReuse
+#   mutation-a-line-first             the line before its part       PartsCited
+#   mutation-a-chain-restart          parts chained per log turn     NewerSavedExact
+#   mutation-a-copy-trimmed-again     a copy's cut counted from the
+#                                     turn's start                   NewerSavedExact
+#   mutation-a-prewrite-names-none    a compaction before a
+#                                     continuation is on disk names
+#                                     no log turn                    NewerSavedExact
+#   mutation-resume-keeps-raise       a resume writes with the raised
+#                                     tail's version                 OlderReads
+#   open-turn-parts-older-fork-marker an older fork, as built               -
+#   older-fork-no-marker              no marker in new-form lines    SavedTurnExactOrLabeled
+#
+# CompactionHold.tla is one turn's automatic compactions and what fx does
+# after one that made no progress (`window.Headway`): it holds automatic
+# compaction until the request grows, stops the turn after three such
+# compactions (progress is measured against the last request sent), and never holds an overflow recovery or a
+# refold. compaction-hold.cfg is the design and must pass.
+#
+#   compaction-hold-today                  fx before it: compacts whenever
+#                                          due                           NoCompactionLoop
+#   compaction-hold-mutation-holds-overflow
+#                                          holds an overflow recovery    ForcedRuns
+#   compaction-hold-mutation-holds-refold  holds a refold                ForcedRuns
+#   compaction-hold-mutation-no-cap        never stops the turn          BoundedNoProgress
+#   compaction-hold-mutation-counts-every  counts every compaction       StopOnlyAtCap
+#   compaction-hold-mutation-before-compacted
+#                                          measures progress against the
+#                                          request it compacted, not the
+#                                          last one sent                 NoCompactionLoop
+#   compaction-hold-witness-never-stops    the design stops a turn       WitnessNeverStops
+#   compaction-hold-witness-no-overflow-while-held
+#                                          an overflow comes while held  WitnessNoOverflowWhileHeld
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -94,6 +151,7 @@ ProviderCompaction provider-compaction-effort - -deadlock
 ProviderCompaction provider-compaction-effort-switch - -deadlock
 ProviderCompaction provider-compaction-mutation-kept-redecide FinishedUpdatesStay -deadlock
 ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
+ProviderCompaction provider-compaction-mutation-pick-keeps-decision RunsAsAsked -deadlock
 ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
 ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
@@ -102,6 +160,7 @@ ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead
 ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
 ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
 ProviderCompaction provider-compaction-refold-effort - -deadlock
+ProviderCompaction provider-compaction-mutation-drop-keeps-kept NoDroppedReasoning -deadlock
 CompactionCancel compaction-cancel - -deadlock
 CompactionCancel compaction-cancel-today FinishedKept -deadlock
 CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock
@@ -112,4 +171,27 @@ CompactionCancel compaction-cancel-save-fault-today FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-writes NoWriteAfterFault -deadlock
 CompactionCancel compaction-cancel-mutation-fault-retry FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-again-retry FaultSaysReopen -deadlock
+OpenTurnParts open-turn-parts-current-bounded BoundedLine -deadlock
+OpenTurnParts open-turn-parts-current-holds - -deadlock
+OpenTurnParts open-turn-parts-design-a - -deadlock
+OpenTurnParts open-turn-parts-design-a-raised-start - -deadlock
+OpenTurnParts open-turn-parts-design-b NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-sticky-raise OlderReads -deadlock
+OpenTurnParts open-turn-parts-mutation-a-reuse-name NoNameReuse -deadlock
+OpenTurnParts open-turn-parts-mutation-a-line-first PartsCited -deadlock
+OpenTurnParts open-turn-parts-mutation-a-chain-restart NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-copy-trimmed-again NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-prewrite-names-none NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-mutation-resume-keeps-raise OlderReads -deadlock
+OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
+OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
+CompactionHold compaction-hold - -deadlock
+CompactionHold compaction-hold-today NoCompactionLoop -deadlock
+CompactionHold compaction-hold-mutation-holds-overflow ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-holds-refold ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-no-cap BoundedNoProgress -deadlock
+CompactionHold compaction-hold-mutation-counts-every StopOnlyAtCap -deadlock
+CompactionHold compaction-hold-witness-never-stops WitnessNeverStops -deadlock
+CompactionHold compaction-hold-witness-no-overflow-while-held WitnessNoOverflowWhileHeld -deadlock
+CompactionHold compaction-hold-mutation-before-compacted NoCompactionLoop -deadlock
 VERDICTS

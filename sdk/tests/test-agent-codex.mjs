@@ -218,11 +218,10 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
   assert.deepEqual(world.log, []);
 }
 
-// 6. A reply that spends its whole output limit with nothing to show is asked
-// again only when the request can change. Codex picks its own output limit and
-// the request never carries one, so a larger limit is no change: at low
-// effort the turn ends after one request, and with no effort set the one
-// resend asks for low effort.
+// 6. A reply that spends its whole output limit with nothing to show gets a
+// note to take a smaller step, up to two notes in a row. Codex picks its own
+// output limit and the request never carries one, and each resend keeps the
+// configured effort.
 {
   const cutOff =
     'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}\n\n' +
@@ -260,9 +259,10 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
   const unset = await cutOffTurn("gpt-5.6-luna");
   assert.equal(unset.requests.length, 3, "two notes, then the third cut reply ends the turn");
   assert.equal(unset.requests[0].reasoning?.effort, undefined);
-  assert.equal(unset.requests[1].reasoning?.effort, "low", "the step after the first note reasons at low effort");
-  assert.equal(unset.requests[2].reasoning?.effort, undefined, "only that step reasons less");
-  assert.ok(unset.shown.includes("Asking the model to take a smaller step, at low effort."), "the notice names the lower effort");
+  assert.equal(unset.requests[1].reasoning?.effort, undefined, "the step after the first note keeps the configured effort");
+  assert.equal(unset.requests[2].reasoning?.effort, undefined, "the step after the second note keeps the configured effort");
+  assert.ok(unset.shown.includes("Asking the model to take a smaller step."), "the notice says what fx asks");
+  assert.equal(unset.shown.includes("at low effort"), false, "the notice does not claim the effort was lowered");
   assert.equal(unset.shown.includes("The next requests allow"), false, "the notice does not claim a limit Codex never gets");
 }
 
@@ -313,6 +313,7 @@ for (const host of ["refused", "opaque", "followed"]) {
   const issuer = await redirectingIssuer({ access_token: jwt("redirected", tenDays), refresh_token: "rt-redirected", expires_in: tenDays });
   const redirect = host === "refused" ? issuer.send : host === "opaque" ? opaqueRedirect : issuer.follow;
   const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
+  const expiring = jwt("expiring", 60);
   const shown = [];
   let refreshes = 0;
   try {
@@ -323,7 +324,7 @@ for (const host of ["refused", "opaque", "followed"]) {
         return redirect(input, init);
       },
       onEvent: (event) => shown.push(event),
-      credentials: () => ({ accessToken: jwt("expiring", 60), refreshToken: "rt-1" }),
+      credentials: () => ({ accessToken: expiring, refreshToken: "rt-1" }),
     }).catch((error) => ({ error }));
     const requests = shown.filter((event) => event.type === "transport.start" && event.endpoint.startsWith("https://chatgpt.com/backend-api/codex/"));
     assert.deepEqual(requests.map((event) => event.method), ["GET", "POST"], `${host}: the model list and the reply are each sent once`);
@@ -346,6 +347,7 @@ for (const host of ["refused", "opaque", "followed"]) {
 {
   const issuer = await redirectingIssuer({ detail: "token expired" }, "application/json", 401);
   const world = codexWorld({ refreshedToken: jwt("refreshed", tenDays) });
+  const first = jwt("first", tenDays);
   const saved = [];
   let outcome;
   let elapsed;
@@ -353,7 +355,7 @@ for (const host of ["refused", "opaque", "followed"]) {
     const startedAt = performance.now();
     outcome = await runTurn({
       fetch: (input, init) => String(input?.url ?? input) === "https://chatgpt.com/backend-api/codex/responses" ? issuer.follow(input, init) : world.fetch(input, init),
-      credentials: () => ({ accessToken: jwt("first", tenDays), refreshToken: "rt-1" }),
+      credentials: () => ({ accessToken: first, refreshToken: "rt-1" }),
       onCredentials: (credentials) => { saved.push(credentials); },
     }).catch((error) => ({ error }));
     elapsed = performance.now() - startedAt;
@@ -370,10 +372,12 @@ for (const host of ["refused", "opaque", "followed"]) {
 // 10. Codex rejects the first token, the refresh succeeds, and the host fetch
 // follows a 307 on the resend to a target that answers 401 with its own body.
 // That answer is not Codex's either: the turn fails at once, and neither the
-// target's body nor its status reaches the turn.
+// target's body nor its status reaches the turn. The host keeps one token: a
+// new one after the 401 is sent again without a refresh.
 {
   const issuer = await redirectingIssuer({ detail: "redirect target refused" }, "application/json", 401);
   const world = codexWorld({ rejectFirstReply: true, refreshedToken: jwt("refreshed", tenDays) });
+  const first = jwt("first", tenDays);
   const shown = [];
   let replies = 0;
   let outcome;
@@ -384,7 +388,7 @@ for (const host of ["refused", "opaque", "followed"]) {
       fetch: (input, init) => String(input?.url ?? input) === "https://chatgpt.com/backend-api/codex/responses" && ++replies === 2
         ? issuer.follow(input, init)
         : world.fetch(input, init),
-      credentials: () => ({ accessToken: jwt("first", tenDays), refreshToken: "rt-1" }),
+      credentials: () => ({ accessToken: first, refreshToken: "rt-1" }),
       onEvent: (event) => shown.push(event),
     }).catch((error) => ({ error }));
     elapsed = performance.now() - startedAt;

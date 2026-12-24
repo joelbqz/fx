@@ -8,15 +8,25 @@ const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 const contracts = @import("../../core/terminal/contracts.zig");
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
-pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
+const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
-pub const bracketed_paste_enable_sequence = "\x1b[?2004h";
+const bracketed_paste_enable_sequence = "\x1b[?2004h";
+pub const paste_events_enable_sequence = "\x1b[?5522h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
+const paste_events_mode_query_sequence = "\x1b[?5522$p";
+pub const paste_events_disable_with_fence_sequence =
+    paste_events_disable_sequence ++ paste_events_mode_query_sequence ++ theme_response_fence_query;
+
+/// Frame-attached DEC mode 5522 / DA1 decision-fence transition so paste-event
+/// suppression and the CPR drain fence commit atomically with the frame that
+/// shows or hides a decision/auth surface (`disable`/`fence_only` before
+/// painted cells; `enable` after painted cells, R1.8, R4.1).
+pub const PasteEventsTransition = enum { none, disable, enable, fence_only };
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
 pub const theme_color_scheme_query = "\x1b[?996n";
-pub const theme_background_query = "\x1b]11;?\x1b\\";
+const theme_background_query = "\x1b]11;?\x1b\\";
 pub const theme_response_fence_query = "\x1b[c";
 pub const theme_background_query_with_fence = theme_background_query ++ theme_response_fence_query;
 /// Returns the terminal's default text color to its own, after a theme set
@@ -34,7 +44,10 @@ pub fn themeColorsResetSequence(foreground: bool, background: bool) []const u8 {
     if (background) return background_reset_sequence;
     return "";
 }
+const alternate_screen_enter_sequence = "\x1b[?1049h";
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
+const kitty_keyboard_push_sequence = "\x1b[>1u";
+const kitty_keyboard_pop_sequence = "\x1b[<u";
 
 /// Sets the terminal's default text color with OSC 10, or returns it to the
 /// terminal's own with OSC 110 when `rgb` is null.
@@ -51,21 +64,44 @@ pub fn writeBackground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Wr
 }
 pub const alternate_mouse_tracking_leave_sequence = "\x1b[?1000l\x1b[?1006l";
 
-pub fn alternateScreenLeaveSequence(mouse_tracking_active: bool) []const u8 {
+pub fn alternateScreenEnterSequence(kitty_keyboard_active: bool) []const u8 {
+    return if (kitty_keyboard_active)
+        alternate_screen_enter_sequence ++ kitty_keyboard_push_sequence
+    else
+        alternate_screen_enter_sequence;
+}
+
+pub fn alternateScreenLeaveSequence(
+    mouse_tracking_active: bool,
+    kitty_keyboard_active: bool,
+) []const u8 {
     return if (mouse_tracking_active)
-        alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence
+        if (kitty_keyboard_active)
+            alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence
+        else
+            alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence
+    else if (kitty_keyboard_active)
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence
     else
         alternate_screen_leave_sequence;
 }
 
-pub fn alternateScreenFrameRestoreSequence(mouse_tracking_active: bool) []const u8 {
+pub fn alternateScreenFrameRestoreSequence(
+    mouse_tracking_active: bool,
+    kitty_keyboard_active: bool,
+) []const u8 {
     return if (mouse_tracking_active)
-        alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+        if (kitty_keyboard_active)
+            alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+        else
+            alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
+    else if (kitty_keyboard_active)
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l"
     else
         alternate_screen_leave_sequence ++ "\x1b[?25l";
 }
 
-pub fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
+fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
     return interactiveModeEnableSequenceWithPasteEvents(tmux, true);
 }
 
@@ -94,37 +130,43 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     return layoutFromSize(ws.row, ws.col, footer_rows);
 }
 
-/// The most rows or columns fx draws. The frame's loops count one past the
-/// last row or column in a `u16` (`frame_surface.FrameSurface.initFromShadow`),
-/// so neither may reach `maxInt(u16)`.
-pub const max_side: u16 = std.math.maxInt(u16) - 1;
+/// What fx says when it starts in a terminal that `layoutFromSize` refuses as
+/// too large: the TUI at launch, and `fx ask` before its first request.
+pub const too_large_message = "fx needs a smaller terminal: " ++ contracts.grid_limits_text ++ ".\n";
 
 pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
-    if (rows <= footer_rows) return error.TerminalTooSmall;
-    if (!sizeFitsGrids(rows, cols)) return error.TerminalTooLarge;
+    if (rows == 0 or cols == 0) return error.UnableToReadTerminalSize;
+    // Each grid fx builds has the terminal's size. The frame's layout and its
+    // loops also reach one past the last row or column: at 65,535 rows a
+    // launch overflows first in `frame_layout.rectFromTopHeight`. Both the TUI
+    // and `fx ask` start at any height down to 1 row, so at 1 to 4 rows the
+    // side limit is what refuses 65,535 columns.
+    if (!contracts.gridSizeFits(cols, rows)) return error.TerminalTooLarge;
 
+    // Below `footer_rows + 1` rows the layout still gives the frame solver a
+    // valid 1-based geometry; the solver draws only what fits (composer first)
+    // and restores the full view when the terminal grows.
+    const content_bottom = if (rows > footer_rows) rows - footer_rows else 1;
+    // The footer's rows sit where a 4-row footer has them, but never above
+    // the footer's top row, and with no footer they are the last row. At 1 to
+    // 3 rows a row 3 above the last would be above row 1. The side limit keeps
+    // `rows + 1` in a `u16`.
+    const footer_top = if (rows > footer_rows) @min(content_bottom + 1, rows) else 1;
     return .{
         .rows = rows,
         .cols = cols,
-        .content_bottom = rows - footer_rows,
-        .divider_top_row = rows - 3,
-        .input_row = rows - 2,
-        .divider_bottom_row = rows - 1,
+        .content_bottom = content_bottom,
+        .divider_top_row = @max(rows -| 3, footer_top),
+        .input_row = @max(rows -| 2, footer_top),
+        .divider_bottom_row = @max(rows -| 1, footer_top),
         .hint_row = rows,
     };
-}
-
-/// Whether every grid fx builds at the terminal's size fits: at most
-/// `contracts.max_render_cells` cells, and at most `max_side` rows and columns.
-fn sizeFitsGrids(rows: u16, cols: u16) bool {
-    if (rows > max_side or cols > max_side) return false;
-    return @as(usize, rows) * cols <= contracts.max_render_cells;
 }
 
 /// A size fx cannot read or draw. A live resize to one keeps the last layout
 /// and holds frames until a size fits (`resize_runtime.handleInvalidResize`).
 pub fn isInvalidLayoutError(err: anyerror) bool {
-    return err == error.UnableToReadTerminalSize or err == error.TerminalTooSmall or err == error.TerminalTooLarge;
+    return err == error.UnableToReadTerminalSize or err == error.TerminalTooLarge;
 }
 
 pub fn moveCursorSequence(buf: []u8, row: u16, col: u16) ![]const u8 {
@@ -152,7 +194,23 @@ test "layoutFromSize derives shared native and WASM terminal geometry" {
     try std.testing.expectEqual(@as(u16, 22), layout.input_row);
     try std.testing.expectEqual(@as(u16, 23), layout.divider_bottom_row);
     try std.testing.expectEqual(@as(u16, 24), layout.hint_row);
-    try std.testing.expectError(error.TerminalTooSmall, layoutFromSize(4, 80, 4));
+}
+
+test "layoutFromSize accepts 1 to 4 row heights for the TUI footer and keeps rows in bounds" {
+    for ([_]u16{ 1, 2, 3, 4 }) |rows| {
+        for ([_]u16{ 1, 2, 80 }) |cols| {
+            const layout = try layoutFromSize(rows, cols, 4);
+            try std.testing.expectEqual(rows, layout.rows);
+            try std.testing.expectEqual(cols, layout.cols);
+            try std.testing.expectEqual(@as(u16, 1), layout.content_bottom);
+            try std.testing.expect(layout.divider_top_row >= 1 and layout.divider_top_row <= rows);
+            try std.testing.expect(layout.input_row >= 1 and layout.input_row <= rows);
+            try std.testing.expect(layout.divider_bottom_row >= 1 and layout.divider_bottom_row <= rows);
+            try std.testing.expectEqual(rows, layout.hint_row);
+        }
+    }
+    try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(0, 80, 4));
+    try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(4, 0, 4));
 }
 
 test "layoutFromSize refuses a size fx's grids cannot hold, and takes the largest that fits" {
@@ -167,16 +225,69 @@ test "layoutFromSize refuses a size fx's grids cannot hold, and takes the larges
 
     try std.testing.expectEqual(@as(u16, widest), (try layoutFromSize(5, widest, 4)).cols);
     try std.testing.expectEqual(@as(u16, 65534), (try layoutFromSize(65534, 4, 4)).rows);
+
+    // `fx ask` has no footer and no row minimum, so at 1 to 4 rows only the
+    // side limit refuses 65,535 columns, which hold fewer cells than the
+    // cell limit.
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(4, std.math.maxInt(u16), 0));
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(1, std.math.maxInt(u16), 0));
+    try std.testing.expectEqual(contracts.max_grid_side, (try layoutFromSize(4, contracts.max_grid_side, 0)).cols);
+    try std.testing.expectEqual(contracts.max_grid_side, (try layoutFromSize(contracts.max_grid_side, 4, 0)).rows);
 }
 
-test "alternate screen leave sequence includes active mouse modes exactly once" {
+test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
+    // `fx ask` asks for no footer and has no row minimum, so its footer rows
+    // never come from `rows - 3`, which overflows at 1 and 2 rows and gives
+    // row 0 at 3.
+    for ([_]u16{ 1, 2, 3 }) |rows| {
+        errdefer std.debug.print("rows {d}\n", .{rows});
+        for ([_]u16{ 80, contracts.max_grid_side }) |cols| {
+            const layout = try layoutFromSize(rows, cols, 0);
+            try std.testing.expectEqual(rows, layout.content_bottom);
+            try std.testing.expectEqual(rows, layout.divider_top_row);
+            try std.testing.expectEqual(rows, layout.input_row);
+            try std.testing.expectEqual(rows, layout.divider_bottom_row);
+            try std.testing.expectEqual(rows, layout.hint_row);
+        }
+    }
+    // A footer of fewer than 4 rows holds all of its rows.
+    const one = try layoutFromSize(2, 80, 1);
+    try std.testing.expectEqual(@as(u16, 1), one.content_bottom);
+    try std.testing.expectEqual(@as(u16, 2), one.divider_top_row);
+    try std.testing.expectEqual(@as(u16, 2), one.input_row);
+    try std.testing.expectEqual(@as(u16, 2), one.divider_bottom_row);
+    const two = try layoutFromSize(5, 80, 2);
+    try std.testing.expectEqual(@as(u16, 3), two.content_bottom);
+    try std.testing.expectEqual(@as(u16, 4), two.divider_top_row);
+    try std.testing.expectEqual(@as(u16, 4), two.input_row);
+    try std.testing.expectEqual(@as(u16, 4), two.divider_bottom_row);
+    try std.testing.expectEqual(@as(u16, 5), two.hint_row);
+}
+
+test "alternate screen enter and leave sequences manage mouse and kitty keyboard modes" {
+    try std.testing.expectEqualStrings(
+        alternate_screen_enter_sequence,
+        alternateScreenEnterSequence(false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_screen_enter_sequence ++ kitty_keyboard_push_sequence,
+        alternateScreenEnterSequence(true),
+    );
     try std.testing.expectEqualStrings(
         alternate_screen_leave_sequence,
-        alternateScreenLeaveSequence(false),
+        alternateScreenLeaveSequence(false, false),
+    );
+    try std.testing.expectEqualStrings(
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence,
+        alternateScreenLeaveSequence(false, true),
     );
     try std.testing.expectEqualStrings(
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence,
-        alternateScreenLeaveSequence(true),
+        alternateScreenLeaveSequence(true, false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence,
+        alternateScreenLeaveSequence(true, true),
     );
 }
 
@@ -210,11 +321,19 @@ test "foreground sets the terminal's default text color or returns it" {
 test "alternate screen frame restore leaves the cursor hidden for repaint" {
     try std.testing.expectEqualStrings(
         alternate_screen_leave_sequence ++ "\x1b[?25l",
-        alternateScreenFrameRestoreSequence(false),
+        alternateScreenFrameRestoreSequence(false, false),
+    );
+    try std.testing.expectEqualStrings(
+        kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
+        alternateScreenFrameRestoreSequence(false, true),
     );
     try std.testing.expectEqualStrings(
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
-        alternateScreenFrameRestoreSequence(true),
+        alternateScreenFrameRestoreSequence(true, false),
+    );
+    try std.testing.expectEqualStrings(
+        alternate_mouse_tracking_leave_sequence ++ kitty_keyboard_pop_sequence ++ alternate_screen_leave_sequence ++ "\x1b[?25l",
+        alternateScreenFrameRestoreSequence(true, true),
     );
 }
 
@@ -352,7 +471,7 @@ test "a descriptor that was closed is gone, without a crash" {
 }
 
 test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
-    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there, as it did before #2605.
+    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there.
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
     defer zero_file.close(io_mod.getIo());
@@ -567,23 +686,26 @@ test "terminalGone returns true when a foreign foreground group owns the termina
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
     defer slave.close(io_mod.getIo());
 
-    const res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(res_pipe[1]);
-    }
-    const done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer {
-        _ = std.c.close(done_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
-    }
+    // Each pipe end closes once: a closed end is -1, so the closes at the
+    // end of the test skip the ends that the code closed before.
+    const End = struct {
+        fn close(fd: *std.posix.fd_t) void {
+            if (fd.* < 0) return;
+            _ = std.c.close(fd.*);
+            fd.* = -1;
+        }
+    };
+    var res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&res_pipe) |*fd| End.close(fd);
+    var done_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (&done_pipe) |*fd| End.close(fd);
 
     const p1 = std.c.fork();
     if (p1 < 0) return error.Unexpected;
     if (p1 == 0) {
         _ = std.c.close(pty.master);
-        _ = std.c.close(res_pipe[0]);
-        _ = std.c.close(done_pipe[1]);
+        End.close(&res_pipe[0]);
+        End.close(&done_pipe[1]);
         _ = std.c.setsid();
         _ = std.c.ioctl(pty.slave, ioctl_sctty, @as(c_int, 0));
 
@@ -595,7 +717,7 @@ test "terminalGone returns true when a foreign foreground group owns the termina
             _ = std.c.write(res_pipe[1], msg.ptr, msg.len);
             std.c._exit(0);
         }
-        _ = std.c.close(res_pipe[1]);
+        End.close(&res_pipe[1]);
         child_wait.reapBlocking(p2);
         var wait_done: [1]u8 = undefined;
         while (true) {
@@ -604,12 +726,18 @@ test "terminalGone returns true when a foreign foreground group owns the termina
             if (r < 0 and std.posix.errno(r) == .INTR) continue;
             break;
         }
-        _ = std.c.close(done_pipe[0]);
+        End.close(&done_pipe[0]);
         std.c._exit(0);
     }
 
-    _ = std.c.close(res_pipe[1]);
-    _ = std.c.close(done_pipe[0]);
+    End.close(&res_pipe[1]);
+    End.close(&done_pipe[0]);
+    // On every way out of the test, the closed done pipe ends the middle
+    // child's wait, and the test reaps it.
+    defer {
+        End.close(&done_pipe[1]);
+        child_wait.reapBlocking(p1);
+    }
 
     var msg_buf: [16]u8 = undefined;
     var msg_len: usize = 0;
@@ -622,9 +750,6 @@ test "terminalGone returns true when a foreign foreground group owns the termina
         }
         msg_len += @intCast(n);
     }
-    _ = std.c.close(res_pipe[0]);
-    _ = std.c.close(done_pipe[1]);
-    child_wait.reapBlocking(p1);
 
     try std.testing.expectEqualStrings("OK", msg_buf[0..msg_len]);
 }

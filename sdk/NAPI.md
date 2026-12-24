@@ -63,6 +63,8 @@ shared engine logic in sdk/engine.js
 - `setLineHandler(handler)` receives parsed ACP messages.
 - `exited` settles when the native runtime exits.
 - `abort()` aborts Node fetch and closes native input.
+- `cancelHostFetch()` aborts the host's HTTP fetch for a turn's `cancel()` and leaves the core's side of the request open. The core ends that side itself when it takes the turn's `session/cancel`, after it marks the turn cancelling and sets its cancel flags, so the turn always ends cancelled. The WebAssembly host has no such method, so there `cancel()` calls `abortHostEffects()`, which also ends the core's side.
+- `abortHostEffects()` aborts the host's HTTP fetch and the core's side of the request.
 
 Each core has one nonblocking Unix socketpair for readiness. The adapter takes ownership of the reader with `takeCoreReadyFd()` and watches it through `node:net`; Bun adopts the descriptor through `connect()`. The native writer signals when a fetch request becomes pending, output changes from empty to non-empty, semantic consumption completes, or the core exits. Wake bytes carry no state: JavaScript drains the bounded fetch and output queues to quiescence and then checks exit state. ACP output is accumulated to newline boundaries and parsed as JSON. Gateway requests are transferred to Node as a bounded JSON metadata record plus the raw request body; Node runs the configured `fetch`, streams bounded response chunks back to Zig, and owns the `AbortController`. This matches the WebAssembly host-fetch boundary and ensures the N-API core never uses the native `std.http` Gateway transport.
 
@@ -103,7 +105,7 @@ The native kernel installs host-stream and host model-catalog providers. It does
 
 This ABI is internal. Consumers should use `createFxAgent()` from `sdk/node.js`; exposing the primitive functions keeps the native boundary small and testable.
 
-The addon ABI version is independent of the public JavaScript API version, which remains `2`. Only low-level core addons must declare version `4`.
+The addon ABI version is independent of the public JavaScript API version, which remains `3`. Only low-level core addons must declare version `4`.
 
 Response operations return numeric outcomes: `0` means the operation was stale and ignored, `1` means it was applied, and `2` means a response push encountered bounded backpressure. Stale callbacks never mutate a newer fetch. The addon does not write ambient diagnostics for these outcomes; the JavaScript adapter observes the numeric result and owns any explicit host reporting.
 

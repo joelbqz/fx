@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -72,6 +73,7 @@ for (const [k, v] of Object.entries(dotEnvVars)) {
 
 export interface HeadlessResult {
   output: string;
+  final_output?: string;
   exit_code: number;
   model: string;
   session_id: string;
@@ -79,6 +81,7 @@ export interface HeadlessResult {
   tool_calls: Array<{
     name: string;
     status: string;
+    arguments?: Record<string, unknown> | null;
     command_result?: {
       kind?: string;
       command?: string;
@@ -112,11 +115,61 @@ export interface EvalOptions {
   cwd?: string;
   model?: string;
   setup?: (dir: string) => Promise<void>;
+  /** Runs on the eval's fx home before fx starts, such as to write its MCP servers. */
+  homeSetup?: (home: string) => Promise<void>;
+  /** Replaces the built-in base prompt for this run, as `fx ask --system` does. */
+  system?: string;
 }
 
 const PREFIX = "fx-eval-";
 const HOME_PREFIX = "fx-eval-home-";
-const TEST_HOME_PREFIX = "fx-test-home-";
+const TEST_HOME_PREFIX = "0-";
+const SKILL_FIXTURE_PREFIX = /^[0-9-]*$/;
+
+let digitTempDirSeq = 0;
+
+/**
+ * Creates a unique directory under `baseDir` with a short digit-and-hyphen
+ * suffix (`<prefix><pid>-<seq>`, appending timestamp and attempt only on
+ * collision). Unlike `mkdtempSync`, the generated name holds no random ASCII
+ * letters so skill path search (`skillMatch` in
+ * `src/core/skills/skill_runtime.zig`) cannot accidentally match it.
+ */
+function makeDigitTempDir(baseDir: string, prefix: string, resolveRealpath: boolean): string {
+  const base = resolveRealpath ? realpathSync(baseDir) : baseDir;
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = ++digitTempDirSeq;
+    const suffix = attempt === 0 ? `${process.pid}-${seq}` : `${process.pid}-${Date.now()}-${seq}-${attempt}`;
+    const candidate = join(base, `${prefix}${suffix}`);
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+      return resolveRealpath ? realpathSync(candidate) : candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+  }
+  throw new Error(`Could not create unique directory for ${prefix}`);
+}
+
+/**
+ * Creates a unique temp root for fixtures that install `SKILL.md` files.
+ *
+ * Skill search also matches `Skill.path` (`skillMatch` in
+ * `src/core/skills/skill_runtime.zig`), so both descriptive words in a prefix
+ * (such as `fx-skills-menu-many-` holding `man`) and a random alphanumeric
+ * `mkdtempSync` suffix (such as `hJfMaN` or `1InPuT`) can make a query match
+ * unrelated fixture skills. Both prefix and suffix hold only digits and hyphens
+ * so no alphabetic skill query can match the fixture folder's name.
+ */
+export function makeSkillFixtureRoot(prefix = "0-", baseDir = "/tmp"): string {
+  if (!SKILL_FIXTURE_PREFIX.test(prefix)) {
+    throw new Error(
+      `makeSkillFixtureRoot prefix ${JSON.stringify(prefix)} must hold only digits and hyphens so skill path search cannot match it`,
+    );
+  }
+  return makeDigitTempDir(baseDir, prefix, true);
+}
 
 export function createWorkDir(): string {
   return mkdtempSync(join(tmpdir(), PREFIX));
@@ -130,7 +183,8 @@ export function cleanupWorkDir(dir: string): void {
 
 export function createIsolatedTestHome(): string {
   // Keep test homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
+  // Use digits and hyphens only so skill path search cannot match the home folder's name.
+  return makeDigitTempDir("/tmp", TEST_HOME_PREFIX, false);
 }
 
 export function cleanupIsolatedTestHome(home: string): void {
@@ -232,13 +286,14 @@ export function buildEvalProcessEnv(
   );
 }
 
-export function buildEvalArgs(prompt: string, timeoutSec: number): string[] {
+export function buildEvalArgs(prompt: string, timeoutSec: number, system?: string): string[] {
   // fx reads --timeout in seconds.
   return [
     "ask",
     "--auto",
     "--json",
     "--no-save",
+    ...(system === undefined ? [] : ["--system", system]),
     "--timeout",
     String(timeoutSec),
     prompt,
@@ -249,7 +304,7 @@ export async function runEval(
   prompt: string,
   opts: EvalOptions = {},
 ): Promise<EvalResult> {
-  const { timeoutSec = 300, model = EVAL_MODEL, setup } = opts;
+  const { timeoutSec = 300, model = EVAL_MODEL, setup, homeSetup, system } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
   let home: string | undefined;
@@ -257,6 +312,9 @@ export async function runEval(
 
   try {
     home = createEvalHome();
+    if (homeSetup) {
+      await homeSetup(home);
+    }
     if (setup) {
       await setup(workDir);
     }
@@ -267,7 +325,8 @@ export async function runEval(
       );
     }
 
-    const args = buildEvalArgs(prompt, timeoutSec);
+    const args = buildEvalArgs(prompt, timeoutSec, system);
+    const env = buildEvalProcessEnv(home, model);
 
     const result = await new Promise<{
       stdout: string;
@@ -275,7 +334,6 @@ export async function runEval(
       code: number | null;
       timedOut: boolean;
     }>((resolvePromise) => {
-      const env = buildEvalProcessEnv(home, model);
       const child = nodeSpawn(FX_BIN, args, {
         env: plainEnv(env),
         cwd: workDir,
@@ -637,6 +695,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_THEME",
   "FX_AUTO_UPGRADE",
   "FX_HOME",
+  // A developer's FX_SYNC_UPDATES=0 would turn off every test fx's
+  // synchronized updates, which tests that read ESC[?2026h look for. A test
+  // that needs a value sets it.
+  "FX_SYNC_UPDATES",
   // A developer's terminal recording would start on every test's fx, and the
   // bridge of the fx session that started their tmux server would point
   // `fx mcp call` at that session.
@@ -648,6 +710,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
+  "FX_SOCKET",
+  "FX_TOKEN",
   // The fx session that started a developer's tmux server, the subagent in
   // it, the fx outside that one, or that fx's binary, would reach every
   // test's fx.
@@ -658,16 +722,44 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
+  // An update restart hands the next fx the status record the terminal holds,
+  // and a test's fx that got one would skip its first status report.
+  "FX_RELAUNCH_PROGRAM_STATUS",
   // A Rex tab gives each shell these, and a test's fx must never reach the
   // developer's Rex through them.
   "REX_BIN_DIR",
   "REX_BLOCK",
   "REX_SERVER",
+  // Every other name fx reads, which the test "every FX_ name fx reads from
+  // the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness
+  // passes on purpose" finds. A developer's traces would write to their files
+  // and to every test's stderr, a bench run changes what starts, the sign-in,
+  // search, skill, and hook switches change what a test's fx does, and libfx
+  // reads its own settings from its host's environment.
+  "FX_TRACE",
+  "FX_TRACE_LOG",
+  "FX_TRACE_SCOPES",
+  "FX_TRACE_STDERR",
+  "FX_BENCH",
+  // Nightly fuzz-coverage test runner folder override; tests inherit the binary's baked-in folder.
+  "FX_COVERAGE_DIR",
+  "FX_UI_OBSERVE_DIR",
+  "FX_AUTH_MODE",
+  "FX_OAUTH_CLIENT_ID",
+  "FX_NO_OPEN_BROWSER",
+  "FX_WEB_SEARCH_BACKEND",
+  "FX_SKILL_SYMLINK_AUTHORITIES",
+  "FX_HERDR",
+  "FX_EFFORT",
+  "FX_FAST",
+  "FX_CONFIGURED_PROVIDERS",
+  "FX_GOOGLE_PLAN",
   // fx reads its test holds, fault injections, and timing overrides in release
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.
   "FX_TEST_ACP_COMMIT_FAIL",
   "FX_TEST_APPROVAL_SCREEN_FAIL",
+  "FX_TEST_AUTHORITATIVE_START_RELEASE",
   "FX_TEST_AUTH_LOCK_CONTENTION",
   "FX_TEST_CACHE_WARMING_TTL_MS",
   "FX_TEST_CLOSER_FINISH_HELD",
@@ -690,6 +782,9 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_MCP_IDLE_MS",
   "FX_TEST_MCP_OWNER_BUILD",
   "FX_TEST_MONITOR_GAP_MS",
+  "FX_TEST_MONITOR_EVERY_MS",
+  "FX_TEST_MONITOR_RUN_TIMEOUT_MS",
+  "FX_TEST_QUESTION_LIMIT_MS",
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
   "FX_TEST_REPORT_DELIVERY_HELD",
   "FX_TEST_REPORT_DELIVERY_RELEASE",
@@ -731,17 +826,24 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_WEB_FETCH_DNS_RELEASE",
   "FX_TEST_GREP_RELEASE",
   "FX_TEST_HISTORY_SLICE_BYTES",
+  "FX_TEST_HISTORY_FILL_RELEASE",
   "FX_TEST_ACP_PROMPT_TERMINAL_READY",
   "FX_TEST_ACP_PROMPT_REAP_READY",
   "FX_TEST_ACP_PROMPT_RELEASE",
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
   RUNNER_CANARY_ENV_KEY,
-  // The tmux server and pane of the shell that ran the tests. An fx started
-  // with them runs tmux commands on that server, such as the history clear
-  // after a resize (src/ui/shell_runtime.zig clearTmuxScreenAndHistory).
+  // The tmux server and pane of the shell that ran the tests. They change
+  // how an fx started with them draws, and would point a tmux command it
+  // ran at the developer's server.
   "TMUX",
   "TMUX_PANE",
+  // SSH session variables from the host shell (such as a remote test runner).
+  // They switch fx into remote-terminal clipboard, browser-open, and inline-
+  // image modes; tests of SSH behavior set them explicitly.
+  "SSH_CONNECTION",
+  "SSH_CLIENT",
+  "SSH_TTY",
 ] as const;
 
 /// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it
@@ -773,12 +875,14 @@ export function refuseCopiedEnv(
 /// The key that marks the object fxChildEnv returns. It is an enumerable
 /// symbol key, so a spread such as `{ ...fxChildEnv(...), NAME: value }` and
 /// Object.assign keep it, while Object.keys, Object.entries, for...in, and
-/// JSON ignore it. Object.fromEntries and structuredClone drop it. A child
-/// process does not ignore it: Bun.spawn and Bun.spawnSync, and on some Bun
-/// versions node:child_process's spawnSync and execFileSync, give the child a
-/// variable named by the symbol's description, `fxChildEnv=true`. So each
-/// process start that gets fxChildEnv's output passes `plainEnv(env)`: the
-/// fx-spawn.ts doors, TmuxSession's tmux client, and the tests' other spawns.
+/// JSON ignore it. It is writable and configurable like any other key, so
+/// Object.assign can copy one marked env onto another. Object.fromEntries and
+/// structuredClone drop it. A child process does not ignore it: Bun.spawn and
+/// Bun.spawnSync, and on some Bun versions node:child_process's spawnSync and
+/// execFileSync, give the child a variable named by the symbol's description,
+/// `fxChildEnv=true`. So each process start that gets fxChildEnv's output
+/// passes `plainEnv(env)`: the fx-spawn.ts doors, TmuxSession's tmux client,
+/// and the tests' other spawns.
 const FX_CHILD_ENV_MARK = Symbol("fxChildEnv");
 
 /// `env` with only its string keys, for a process start: no fxChildEnv mark
@@ -818,14 +922,17 @@ export function fxEnvChanges(
 }
 
 /// `fxEnvChanges` for `door`, which refuses an `own` that is a copy of
-/// `inherited`: `own` is what the test sets on top of the environment.
+/// `inherited` or `fxChildEnv`'s output: `own` is what the test sets on top of
+/// the environment.
 function envChanges(
   door: string,
   own: Record<string, string | undefined>,
   options: { keepCredentials?: boolean },
   inherited: Record<string, string | undefined>,
 ): { unset: string[]; set: Record<string, string> } {
-  refuseCopiedEnv(door, own, inherited, "Pass only the names the test sets on top of the environment that fx inherits.");
+  const advice = "Pass only the names the test sets on top of the environment that fx inherits.";
+  refuseCopiedEnv(door, own, inherited, advice);
+  refuseFxChildEnv(door, own, advice);
   const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
   const set: Record<string, string> = { FX_SOUND: "0" };
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
@@ -852,7 +959,7 @@ export function fxChildEnv(
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
   const built: Record<string, string | undefined> = { ...env, ...changes.set };
-  Object.defineProperty(built, FX_CHILD_ENV_MARK, { value: true, enumerable: true });
+  Object.defineProperty(built, FX_CHILD_ENV_MARK, { value: true, enumerable: true, writable: true, configurable: true });
   return built;
 }
 
@@ -884,6 +991,8 @@ export async function runFx(
     // Take the process snapshot on any nonzero exit, for a caller that
     // prints it when fx fails.
     processSnapshot?: boolean;
+    // Another fx binary, such as a release build an eval compares with this one.
+    bin?: string;
   } = {},
 ): Promise<FxRunResult> {
   refuseFxChildEnv(
@@ -893,8 +1002,9 @@ export async function runFx(
       "Pass only the names the test sets; runFx builds the rest.",
   );
   refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
-  if (!existsSync(FX_BIN)) {
-    throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
+  const bin = opts.bin ?? FX_BIN;
+  if (!existsSync(bin)) {
+    throw new Error(`fx binary not found at ${bin}. Run 'zig build' first.`);
   }
 
   const { cwd, timeoutMs = 15_000 } = opts;
@@ -913,7 +1023,7 @@ export async function runFx(
         env[key] = value;
       }
     }
-    const child = nodeSpawn(FX_BIN, args, {
+    const child = nodeSpawn(bin, args, {
       env: plainEnv(env),
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],
@@ -1032,4 +1142,78 @@ export function tapTextStream(
     }
   })();
   return { stream, done };
+}
+
+/** One tool call of a response stream, with the arguments the model wrote. */
+export interface ResponseToolCall {
+  id: string;
+  name: string;
+  inputRaw: string;
+  providerExecuted: boolean;
+}
+
+/** JSON text with every object's keys sorted, or the text itself, trimmed, when it is not JSON. */
+export function canonicalJson(raw: string): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted((value as Record<string, unknown>)[key])]))
+        : value;
+  try {
+    return JSON.stringify(sorted(JSON.parse(raw)));
+  } catch {
+    return raw.trim();
+  }
+}
+
+/**
+ * The tool calls of one response stream, in order, with the arguments the
+ * model wrote, before fx repairs them. It reads the parts as fx's Gateway
+ * client does (`src/gateway/client.zig`): a `tool-call` part that leaves out
+ * its input or tool takes them from the input parts with its id; one whose id
+ * no input part used joins the ended input parts of the same tool and
+ * arguments, which a provider streamed under a provisional id; and input
+ * parts that never end in a `tool-call` part are a call of their own. A part
+ * with the id of a call that a `tool-call` part already ended starts a new
+ * call, which fx keeps under a new id.
+ */
+export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
+  const calls: Array<ResponseToolCall & { state: "open" | "ended" | "final" }> = [];
+  const withId = (id: string) => calls.find((call) => call.id === id && call.state !== "final");
+  for (const line of stream.split("\n")) {
+    if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
+    let part: Record<string, unknown>;
+    try {
+      part = JSON.parse(line.slice(6)) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const providerExecuted = part.providerExecuted === true;
+    if (part.type === "tool-input-start" && typeof part.id === "string") {
+      if (!withId(part.id)) calls.push({ id: part.id, name: String(part.toolName ?? ""), inputRaw: "", providerExecuted, state: "open" });
+    } else if ((part.type === "tool-input-delta" || part.type === "tool-input-end") && typeof part.id === "string") {
+      const call = withId(part.id);
+      if (call?.state !== "open") continue;
+      if (part.type === "tool-input-end") call.state = "ended";
+      else if (typeof part.delta === "string") call.inputRaw += part.delta;
+    } else if (part.type === "tool-call" && typeof part.toolCallId === "string") {
+      const hasInput = part.input !== undefined;
+      const inputRaw = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? null);
+      const toolName = typeof part.toolName === "string" ? part.toolName : "";
+      const streamed =
+        withId(part.toolCallId) ??
+        (hasInput && toolName ? calls.find((call) => call.state === "ended" && call.name === toolName && canonicalJson(call.inputRaw) === canonicalJson(inputRaw)) : undefined);
+      const call = {
+        id: part.toolCallId,
+        name: part.toolName === undefined ? (streamed?.name ?? "") : toolName,
+        inputRaw: hasInput ? inputRaw : (streamed?.inputRaw ?? "null"),
+        providerExecuted,
+        state: "final" as const,
+      };
+      if (streamed) Object.assign(streamed, call);
+      else calls.push(call);
+    }
+  }
+  return calls.map(({ state: _, ...call }) => call);
 }

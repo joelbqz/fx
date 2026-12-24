@@ -37,6 +37,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const recovery = @import("../../recovery/recovery.zig");
+const network_watch = @import("../../network_watch/network_watch.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -120,6 +121,23 @@ pub const RequestRecovery = struct {
     /// Set by the same host when the sign-in it opened for this request
     /// closes without a new login (`recovery.Event.sign_in_closed`).
     sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person switches provider while the
+    /// request waits for their answer: the wait ends with no send
+    /// (`endedForSwitch`).
+    end_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by the same host when the person picks another model for this
+    /// subagent request while it waits (`recovery.Event.model_picked`).
+    model_pick_flag: ?*std.atomic.Value(bool) = null,
+    /// Set once fx exits (`Config.exit_flag`): a cancel then leaves a waiting
+    /// request for the next launch (`cancel`).
+    exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set while the request waits to be sent again, for time or for the
+    /// person, from the step that starts the wait to the one that ends it,
+    /// or to the request's end (`endWithError`, `takeEndForSwitch`,
+    /// `deinit`) (`Config.resend_wait_flag`). It follows the state, not
+    /// `waitForSend`, since the out-of-credits and daily-limit cards wait
+    /// without it.
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
@@ -132,12 +150,22 @@ pub const RequestRecovery = struct {
     /// Sends that failed with an OS error Zig has no name for. Touched only
     /// by the request's own thread.
     unnamed_os_errors: u8 = 0,
+    /// `waitForSend` ended the wait for the person because they switched
+    /// provider. Touched only by the request's own thread.
+    ended_for_switch: bool = false,
     /// Links the request into `registry` while it is registered. Guarded by
     /// `registry_mutex`, not `mutex`.
     registry_node: std.DoublyLinkedList.Node = .{},
     registered: bool = false,
     /// Set by `start` when the request ends at the crash-loop guard.
     stopped_by_crash_loop: bool = false,
+    /// Set by the host when it asks this turn to yield for a restart (Ctrl+G).
+    yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Whether this request may yield while waiting between retries.
+    can_yield_for_restart: bool = false,
+    /// `waitForSend` returned null because `yield_flag` was set while waiting
+    /// for time with a saved record. Touched only by the request's own thread.
+    yield_requested: bool = false,
 
     mutex: std.Io.Mutex = .init,
     // Everything below is guarded by `mutex`.
@@ -171,6 +199,10 @@ pub const RequestRecovery = struct {
     own_resend: ?types.OwnResend = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
+    /// The module took a model the person picked, so the request's next send
+    /// goes out on it (`takePickedModel`). A pick the module has no use for
+    /// sets nothing (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+    pick_taken: bool = false,
     /// The kind and attempt of the last status saved in the session log.
     saved: ?struct { kind: types.RouteRecoveryStatus.Kind, attempt: usize } = null,
     ticker: ?std.Io.Future(void) = null,
@@ -219,6 +251,14 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.clearShownLocked();
+        self.endResendWaitLocked();
+    }
+
+    /// The request ends while its state may still wait to be sent again:
+    /// it no longer waits, so an exit from here on stops the turn's captures
+    /// (`resend_wait_flag`).
+    fn endResendWaitLocked(self: *RequestRecovery) void {
+        if (self.resend_wait_flag) |flag| flag.store(false, .seq_cst);
     }
 
     pub const Resume = types.RecoveryResume;
@@ -241,6 +281,12 @@ pub const RequestRecovery = struct {
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=start reason=nothing_waits_for_it", .{});
         };
+        if (self.end_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=start reason=nothing_waits_for_it", .{});
+        };
+        if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=model_picked origin=start reason=nothing_waits_for_it", .{});
+        };
         const from = resumed orelse Resume{};
         return self.event(.{ .start = .{
             .fast = fast,
@@ -248,6 +294,7 @@ pub const RequestRecovery = struct {
             .crashes = from.crashes,
             .continues = from.continues,
             .retry_budget_ms = self.retry_budget_ms,
+            .seed_salt = if (builtin.is_test) 0 else nextSeedSalt(self),
         } });
     }
 
@@ -298,14 +345,15 @@ pub const RequestRecovery = struct {
     /// the next launch resumes them without counting a death
     /// (`tests/tla/recovery/Resume.tla` NoFalseCrash). Main, its
     /// subagents and other instances can each have a request in flight.
-    /// Waits at most `io_mod.close_wait_ms` for each lock. Returns how many records
+    /// Waits at most `io_mod.close_wait_ms` for each lock, or what is left of
+    /// the end's deadline (`close_latch.waitWithin`). Returns how many records
     /// were written. It sets the close latch first: from then on every
     /// agent's turn holds at its next request, hook, record, or tool start
     /// (`close_latch`).
     pub fn closeActive() usize {
         const io = io_mod.getIo();
         close_latch.close();
-        if (!io_mod.lockWithin(&registry_mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
         }
@@ -363,7 +411,7 @@ pub const RequestRecovery = struct {
     /// record was written.
     fn close(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             // Its record stays as it was, so the next launch counts a death.
             debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
             return false;
@@ -373,7 +421,7 @@ pub const RequestRecovery = struct {
         // The person cancelled this turn: its cancel mark, which the close
         // writes next, decides the next launch, and a clean record would say
         // fx closed it instead (D108).
-        if (self.deps.cancel_intent) |flag| if (flag.load(.seq_cst)) {
+        if (self.deps.turn_cancel) |turn| if (turn.kept()) {
             self.closed = true;
             debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=false reason=cancelled", .{});
             return false;
@@ -401,7 +449,7 @@ pub const RequestRecovery = struct {
     /// turn ends with the process. Called on the request's own thread.
     pub fn closeForYield(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
             return false;
         }
@@ -519,14 +567,31 @@ pub const RequestRecovery = struct {
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction, a sign-in failure the user already answered, a
-    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
-    /// then calls `waitForSend`.
+    /// which only compaction, a failure the user already answered while a
+    /// sign-in resend was on the wire, a blocked reply, and a refusal of the
+    /// send's effort updates do. Any other kind makes the module wait or ask
+    /// the user; the caller then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
+        return self.reportFailure(failure, .answers_nothing);
+    }
+
+    /// `failed` for a failure whose wait for a model pick the host opened
+    /// before this report, so the person could pick as soon as the error
+    /// showed: a pick the host claimed for that wait answers it, also when
+    /// it came before this report (`tests/tla/recovery/ModelRecovery.tla`
+    /// NoStrandedPick).
+    pub fn failedWithPickWait(self: *RequestRecovery, failure: Failure) !?Send {
+        return self.reportFailure(failure, .answers_the_wait);
+    }
+
+    /// What a model pick made before a failure report does.
+    const EarlyPick = enum { answers_nothing, answers_the_wait };
+
+    fn reportFailure(self: *RequestRecovery, failure: Failure, early_pick: EarlyPick) !?Send {
         // An answer given before this failure answers nothing, except a
-        // sign-in that finished while a resend for one was on the wire: the
-        // module keeps that one and resends at once with the new login. It
-        // ignores the continue in every other phase.
+        // sign-in that finished, or a model the person picked, while a resend
+        // for a sign-in was on the wire: the module keeps that one for the
+        // resend's failure. It ignores the answer in every other phase.
         if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
             _ = try self.deliverAnswer(.user_continue, "failed_send");
         };
@@ -535,7 +600,16 @@ pub const RequestRecovery = struct {
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=failed_send reason=the_failed_send_tried_the_saved_login", .{});
         };
+        // A pick for the wait this failure opens stays in its flag, and
+        // `waitForSend` delivers it once the module waits for the person.
+        if (early_pick == .answers_nothing) if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            _ = try self.deliverAnswer(.model_picked, "failed_send");
+        };
         const send = try self.event(.{ .failed = failure });
+        // The module sent again on its own, so no wait opened for the pick.
+        if (send != null and early_pick == .answers_the_wait) if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+            debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=model_picked origin=failed_send reason=no_wait_opened", .{});
+        };
         // fx compacts a request before it reports it too long, so the turn
         // loop reports a compacted send's failure again at once
         // (`orchestrator.zig` waitForUser), and the hook hears that answer.
@@ -576,6 +650,47 @@ pub const RequestRecovery = struct {
         return recovery.waitsForUser(&self.state);
     }
 
+    /// Whether the request waits, for time or for the user, with no send on
+    /// the wire (`recovery.waitsToResend`).
+    pub fn waitsToResend(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.waitsToResend(&self.state);
+    }
+
+    /// Takes a provider switch the person made while the request waits for
+    /// them: true when it ends the wait (`endedForSwitch`). A request that
+    /// waits only for time drops it, with a trace.
+    pub fn takeEndForSwitch(self: *RequestRecovery) bool {
+        const flag = self.end_flag orelse return false;
+        if (!flag.swap(false, .seq_cst)) return false;
+        if (self.endWaitForUserForSwitch()) {
+            debug_trace.eventf("recovery", "wait_ended", self.trace_ctx, "reason=provider_switch", .{});
+            self.ended_for_switch = true;
+            return true;
+        }
+        debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=wait reason=not_waiting_for_person", .{});
+        return false;
+    }
+
+    /// Ends the wait when the request waits for the person, so the turn ends
+    /// as failed with no wait to resend; true when it did.
+    fn endWaitForUserForSwitch(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (!recovery.waitsForUser(&self.state)) return false;
+        self.endResendWaitLocked();
+        return true;
+    }
+
+    /// Whether `waitForSend` ended the wait for the person because they
+    /// switched provider.
+    pub fn endedForSwitch(self: *const RequestRecovery) bool {
+        return self.ended_for_switch;
+    }
+
     /// Whether the request ended because its `retry_budget_ms` passed.
     pub fn budgetExhausted(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
@@ -584,18 +699,56 @@ pub const RequestRecovery = struct {
         return self.budget_exhausted;
     }
 
+    /// Configures whether `waitForSend` yields early when `flag` is set.
+    pub fn setYieldControl(self: *RequestRecovery, flag: ?*const std.atomic.Value(bool), can_yield: bool) void {
+        self.yield_flag = flag;
+        self.can_yield_for_restart = can_yield;
+    }
+
+    /// Returns and clears whether the last `waitForSend` returned for a yield.
+    pub fn takeYieldRequested(self: *RequestRecovery) bool {
+        const requested = self.yield_requested;
+        self.yield_requested = false;
+        return requested;
+    }
+
+    fn shouldYieldForRestart(self: *RequestRecovery) bool {
+        if (!self.can_yield_for_restart) return false;
+        const flag = self.yield_flag orelse return false;
+        if (!flag.load(.seq_cst)) return false;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return !recovery.waitsForUser(&self.state) and !self.closed and self.record_live;
+    }
+
     /// Waits for the module's next send, delivering `tick` every
     /// `wait_tick_ms`, `user_continue` when the continue flag is set or
     /// `sign_in_renewed` finds a new login, and `sign_in_closed` when the
-    /// sign-in closed flag is set. Returns null when the cancel flag is set
-    /// or the retry budget already ended the request; the caller checks
-    /// `budgetExhausted` before running its cancel path.
+    /// sign-in closed flag is set. Returns null when the cancel flag is set,
+    /// the retry budget already ended the request, a restart yield was
+    /// requested, or the person switched provider while it waited for them; the
+    /// caller checks `budgetExhausted`, `takeYieldRequested`, and
+    /// `endedForSwitch` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
+        var seen_net = network_watch.poll();
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
             if (self.cancel_flag.load(.seq_cst)) return null;
             if (self.budgetExhausted()) return null;
+            if (self.takeEndForSwitch()) return null;
+            if (self.shouldYieldForRestart()) {
+                self.yield_requested = true;
+                return null;
+            }
+            if (network_watch.changedUp(seen_net)) |next| {
+                seen_net = next;
+                if (try self.event(.network_up)) |send| return send;
+            }
+            if (self.model_pick_flag) |flag| if (flag.swap(false, .seq_cst)) {
+                if (try self.deliverAnswer(.model_picked, "wait")) |send| return send;
+            };
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };
@@ -613,6 +766,10 @@ pub const RequestRecovery = struct {
                 }
             };
             if (now_ms < next_tick_ms) {
+                if (self.shouldYieldForRestart()) {
+                    self.yield_requested = true;
+                    return null;
+                }
                 self.sleepMs(@min(cancel_poll_ms, next_tick_ms - now_ms));
                 continue;
             }
@@ -657,8 +814,32 @@ pub const RequestRecovery = struct {
     }
 
     /// Esc or quitting: ends the request and clears its status.
+    /// Ends the request for the person's cancel, or for fx's exit. Quitting
+    /// is not a cancel of what the person sent: an exit while the request
+    /// waits to be sent again, with its record saved, closes it as a closed
+    /// window does and fails with `error.TurnYielded`, so the turn stays open
+    /// and the next launch resumes it (`recovery.zig` resumeFrom,
+    /// `tests/tla/recovery/Resume.tla` QuitKeepsWait).
     pub fn cancel(self: *RequestRecovery) !void {
+        if (self.leavesForExit()) return error.TurnYielded;
         _ = try self.event(.user_cancel);
+    }
+
+    /// Closes a request that waits when fx exits (`cancel`). False for a
+    /// request with a send on the wire or no saved record, or whose clean
+    /// record does not land: such a request ends as cancelled, as before.
+    /// False too when the person cancelled the turn before the exit: their
+    /// cancel decides the next launch, as for a close (`close`, D108).
+    fn leavesForExit(self: *RequestRecovery) bool {
+        const exiting = self.exit_flag orelse return false;
+        if (!exiting.load(.seq_cst)) return false;
+        if (self.deps.turn_cancel) |turn| if (turn.kept()) return false;
+        if (!self.waitsToResend() or !self.recordSaved()) return false;
+        // The turn's start capture is saved first (D98), as for a yield.
+        if (self.deps.start_workspace_capture) |capture| capture(self.deps.ctx, false, .settle);
+        if (!self.closeForYield()) return false;
+        debug_trace.eventf("recovery", "left_for_resume", self.trace_ctx, "reason=exit_while_waiting", .{});
+        return true;
     }
 
     /// fx's own terminal status replaces the module's on the host. Terminal
@@ -685,6 +866,10 @@ pub const RequestRecovery = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.endResendWaitLocked();
+        if (recovery.waitsToResend(&self.state)) {
+            debug_trace.eventf("recovery", "wait_ended", self.trace_ctx, "reason=request_error", .{});
+        }
         if (!self.recovery_shown) return self.clearShownLocked();
         self.recovery_shown = false;
         self.host_showing = false;
@@ -778,13 +963,48 @@ pub const RequestRecovery = struct {
         return self.attempts;
     }
 
-    /// Starts the ticker that keeps a sign-in wait's status counting while
-    /// its resend is on the wire.
+    /// Returns the module's current transient and offline backoff steps.
+    pub fn backoffSteps(self: *RequestRecovery) struct { backoff: u8, offline: u8 } {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const steps = recovery.backoffSteps(&self.state);
+        return .{ .backoff = steps.backoff, .offline = steps.offline };
+    }
+
+    /// Reports the transport stage of the in-flight send and publishes an
+    /// updated retry status when its formatted text changes.
+    pub fn setStage(self: *RequestRecovery, stage: agent_stream_provider.TransportStage) void {
+        const mapped: recovery.SendStage = switch (stage) {
+            .connecting => .connecting,
+            .sending => .sending,
+            .waiting_for_reply => .waiting_for_reply,
+        };
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        _ = self.stepLocked(.{ .stage_changed = mapped }) catch |err| {
+            debug_trace.logf("recovery", "stage status publication failed err={s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn stageSink(self: *RequestRecovery) agent_stream_provider.StageSink {
+        return .{ .context = self, .emit_fn = emitStage };
+    }
+
+    fn emitStage(raw: *anyopaque, stage: agent_stream_provider.TransportStage) void {
+        const self: *RequestRecovery = @ptrCast(@alignCast(raw));
+        self.setStage(stage);
+    }
+
+    /// Starts the ticker that keeps a sign-in wait's status or an active retry
+    /// stage's elapsed time counting while a send is on the wire.
     ///
     /// Why calling the host from this second thread is safe. The ticker only
     /// steps `tick` under `mutex`, and while a send is out `tick` can only
-    /// refresh the sign-in status the turn loop already published for it
-    /// (`recovery.zig` `onTick`, phase `sending`): no clear, no send. Until
+    /// refresh the sign-in or active retry stage status the turn loop already
+    /// published for it (`recovery.zig` `onTick`, phase `sending`): no clear,
+    /// no send. Until
     /// `endSend`, every other route status for the request also comes from
     /// this file under `mutex` (`responding`'s clear), and fx's terminal
     /// statuses go through `replaceStatus` only after the stream returns.
@@ -895,8 +1115,22 @@ pub const RequestRecovery = struct {
         defer self.mutex.unlock(io);
         if (!recovery.usesAnswer(&self.state, value)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event={s} origin={s} reason=nothing_waits_for_it", .{ @tagName(value), origin });
+        } else if (value == .model_picked) {
+            self.pick_taken = true;
         }
         return self.stepLocked(value);
+    }
+
+    /// Whether the send about to go out takes the model the person picked:
+    /// true once for each pick the module took, whether it sent at once or
+    /// after the failure of a resend that was on the wire.
+    pub fn takePickedModel(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const taken = self.pick_taken;
+        self.pick_taken = false;
+        return taken;
     }
 
     /// Steps the module and carries out its plan in field order. Returns
@@ -911,6 +1145,11 @@ pub const RequestRecovery = struct {
         if (self.closed) return null;
         const now_ms = self.nowMs();
         const plan = recovery.step(&self.state, value, now_ms);
+        // Only a step changes the phase (a yield's restore puts back the phase
+        // it closed with), so the worker hears of every wait here. An exit
+        // during one then leaves the turn's start capture running until the
+        // turn saves it (D98, `WorkerRuntime.requestShutdown`, `leavesForExit`).
+        if (self.resend_wait_flag) |flag| flag.store(recovery.waitsToResend(&self.state), .seq_cst);
         // A failure, an answer or a cancel ends the latest send, and with it
         // a resend of fx's own that no send of the turn loop took.
         switch (value) {
@@ -1052,9 +1291,19 @@ pub const RequestRecovery = struct {
                 debug_trace.logf("recovery", "wait pulse failed err={s}", .{@errorName(err)});
             };
         }
+        // An early wakeup (such as task cancellation) simply returns to the loop, which rechecks cancellation and the clock.
         io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
     }
 };
+
+var instance_counter: std.atomic.Value(u32) = .init(0);
+
+fn nextSeedSalt(self: *const RequestRecovery) u64 {
+    const seq: u64 = instance_counter.fetchAdd(1, .monotonic);
+    const now_ns: u64 = @truncate(@as(u128, @bitCast(io_mod.nanoTimestamp())));
+    const ptr: u64 = @intCast(@intFromPtr(self));
+    return seq ^ now_ns ^ (ptr *% 0x9e3779b97f4a7c15);
+}
 
 var reopen_locks_for_test = std.atomic.Value(u32).init(0);
 
@@ -1123,7 +1372,7 @@ test "a transient failure waits with the module's status, then resends" {
     _ = try request.failed(.{ .kind = .dropped });
     const waiting = fake.route_recovery_statuses.items[0];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, waiting.kind);
-    try std.testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", waiting.text.slice());
+    try std.testing.expectEqualStrings("Connection lost · in 1s (try 2)", waiting.text.slice());
     try std.testing.expectEqual(@as(usize, 1), waiting.attempt);
 
     const send = (try request.waitForSend()).?;
@@ -1309,6 +1558,39 @@ test "a host that can ask resends a blocked reply at once, then shows the questi
     try std.testing.expectEqual(@as(u16, 5), request.attempt());
 }
 
+test "a provider switch ends a wait for the person with no send, and nothing else" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var end_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    request.end_flag = &end_flag;
+    defer request.deinit();
+
+    // A switch from before the request answers none of its waits.
+    end_flag.store(true, .seq_cst);
+    _ = try request.start(false, null);
+    try std.testing.expect(!end_flag.load(.seq_cst));
+
+    // A wait to resend after a server error is not the person's to end.
+    try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .server }));
+    end_flag.store(true, .seq_cst);
+    try std.testing.expect((try request.waitForSend()) != null);
+    try std.testing.expect(!request.endedForSwitch());
+    try std.testing.expect(!end_flag.load(.seq_cst));
+
+    try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .rejected }));
+    const attempts = request.attempt();
+    end_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(@as(?Send, null), try request.waitForSend());
+    try std.testing.expect(request.endedForSwitch());
+    try std.testing.expect(!cancel_flag.load(.seq_cst));
+    try std.testing.expectEqual(attempts, request.attempt());
+}
+
 test "a healthy request shows nothing and reports no recovery" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1444,6 +1726,79 @@ test "a continue or a closed sign-in before an ordinary failure answers nothing"
     try std.testing.expectEqual(@as(u16, 2), request.attempt());
 }
 
+test "a model pick claimed for the wait a failure opens answers it, also when it came before the report" {
+    const worker_runtime = @import("../worker_runtime.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var worker: worker_runtime.WorkerRuntime = .{};
+    worker.active_turn_id = 7;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &worker.recovery_continue_requested;
+    request.model_pick_flag = &worker.recovery_model_picked;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    const wait_gen = worker.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    // The person picks as soon as the error shows, before fx reports it.
+    try std.testing.expect(worker.tryContinueMissingModelWait(.{
+        .expected_generation = wait_gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    try std.testing.expect(try request.failedWithPickWait(.{ .kind = .rejected }) == null);
+    try std.testing.expect(request.waitsForUser());
+
+    // The wait takes the pick at once and sends on the picked model.
+    _ = (try request.waitForSend()).?;
+    try std.testing.expect(request.takePickedModel());
+    const selection = worker.takeContinueSelectionForGeneration(wait_gen) orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualStrings("beta", selection.modelText());
+}
+
+test "a model pick before an ordinary failure answers nothing, and one before a resend of fx's own is dropped" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var pick_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    request.model_pick_flag = &pick_flag;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    pick_flag.store(true, .seq_cst);
+    try std.testing.expect(try request.failed(.{ .kind = .rejected }) == null);
+    try std.testing.expect(!pick_flag.load(.seq_cst));
+    try std.testing.expect(request.waitsForUser());
+    try std.testing.expect(!request.takePickedModel());
+
+    // A wait the module never opens, as for a refusal of effort updates it
+    // resends without, takes no pick.
+    var second = RequestRecovery.init(&deps, &cancel_flag, .{});
+    second.continue_flag = &continue_flag;
+    second.model_pick_flag = &pick_flag;
+    defer second.deinit();
+    _ = try second.start(false, null);
+    pick_flag.store(true, .seq_cst);
+    try std.testing.expect(try second.failedWithPickWait(.{ .kind = .rejected, .updates_refused = true }) != null);
+    try std.testing.expect(!pick_flag.load(.seq_cst));
+    try std.testing.expect(!second.takePickedModel());
+}
+
 test "Esc during a wait stops waiting and cancel clears the status" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1501,13 +1856,13 @@ test "a server's Retry-After is honored up to the 30 second ceiling" {
 
     _ = try request.start(false, null);
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 3_000 });
-    try std.testing.expectEqualStrings("Gateway error · retrying in 3s (try 2)", fake.route_recovery_statuses.items[0].text.slice());
+    try std.testing.expectEqualStrings("Gateway error · in 3s (try 2)", fake.route_recovery_statuses.items[0].text.slice());
     var started_ms = request.nowMs();
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u64, 3_000), request.nowMs() - started_ms);
 
     _ = try request.failed(.{ .kind = .server, .retry_after_ms = 120_000 });
-    try std.testing.expect(std.mem.startsWith(u8, fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice(), "Gateway error · retrying in 30s (try 3)"));
+    try std.testing.expect(std.mem.startsWith(u8, fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice(), "Gateway error · in 30s (try 3)"));
     started_ms = request.nowMs();
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u64, 30_000), request.nowMs() - started_ms);
@@ -1527,9 +1882,9 @@ test "the countdown refreshes once a second while waiting" {
     var buf: [8][]const u8 = undefined;
     const texts = statusTexts(&fake, &buf);
     try std.testing.expectEqual(@as(usize, 4), texts.len);
-    try std.testing.expectEqualStrings("Rate limited · retrying in 3s (try 2)", texts[0]);
-    try std.testing.expectEqualStrings("Rate limited · retrying in 2s (try 2)", texts[1]);
-    try std.testing.expectEqualStrings("Rate limited · retrying in 1s (try 2)", texts[2]);
+    try std.testing.expectEqualStrings("Rate limited · in 3s (try 2)", texts[0]);
+    try std.testing.expectEqualStrings("Rate limited · in 2s (try 2)", texts[1]);
+    try std.testing.expectEqualStrings("Rate limited · in 1s (try 2)", texts[2]);
     try std.testing.expectEqualStrings("Rate limited · retrying (try 2)", texts[3]);
 }
 
@@ -1616,6 +1971,10 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var cancel_flag = std.atomic.Value(bool).init(false);
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    // An error before the timed close below still ends the ticker, which
+    // holds `request` (R3.9).
+    var closed = false;
+    defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);
 
     cancel_flag.store(true, .seq_cst);
@@ -1623,6 +1982,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     // The turn ends with the send still out: `deinit` alone ends the ticker.
     const closed_from_ms = io_mod.awakeMilliTimestamp();
     request.deinit();
+    closed = true;
     try std.testing.expect(io_mod.awakeMilliTimestamp() - closed_from_ms < 1_000);
     try std.testing.expect(request.ticker == null);
 }
@@ -2113,8 +2473,9 @@ test "closing a request of a turn the person cancelled saves no clean record, an
     var fake = recordingFake();
     defer fake.deinit();
     var deps = fake.deps();
-    var cancelled = std.atomic.Value(bool).init(true);
-    deps.cancel_intent = &cancelled;
+    var marks: @import("../../session/turn_marks.zig").TurnMarks = .{};
+    marks.request(7);
+    deps.turn_cancel = .{ .marks = &marks, .turn = 7 };
     var cancel_flag = std.atomic.Value(bool).init(true);
     {
         var request = RequestRecovery.init(&deps, &cancel_flag, .{});
@@ -2127,6 +2488,125 @@ test "closing a request of a turn the person cancelled saves no clean record, an
         _ = try request.failed(.{ .kind = .dropped });
         try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
         try std.testing.expect(request.sendRecord() == .keep);
+    }
+}
+
+test "an exit leaves a waiting request for the next launch, but not one whose turn the person cancelled (D108)" {
+    defer RequestRecovery.resetClosingForTest();
+    for ([_]bool{ false, true }) |person_cancelled| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var marks: @import("../../session/turn_marks.zig").TurnMarks = .{};
+        deps.turn_cancel = .{ .marks = &marks, .turn = 7 };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var exit_flag = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.exit_flag = &exit_flag;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .not_sent }));
+        try std.testing.expect(request.waitsToResend() and request.recordSaved());
+        // Esc, then /quit before the wait saw the cancel.
+        if (person_cancelled) marks.request(7);
+        cancel_flag.store(true, .seq_cst);
+        exit_flag.store(true, .seq_cst);
+        if (person_cancelled) {
+            try request.cancel();
+            try std.testing.expect(!request.isClosed());
+        } else {
+            try std.testing.expectError(error.TurnYielded, request.cancel());
+            try std.testing.expect(request.isClosed());
+        }
+    }
+}
+
+test "a request says it waits to be sent again from its failure on, before any wait starts (D98)" {
+    // The out-of-credits and daily-limit cards wait for the person without
+    // `waitForSend`, and an exit can come before any wait starts: either way
+    // the exit must leave the turn's start capture running.
+    for ([_]Failure.Kind{ .quota, .daily_limit, .not_sent, .server }) |kind| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var waits = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.resend_wait_flag = &waits;
+        _ = (try request.start(false, null)).?;
+        try std.testing.expect(!waits.load(.seq_cst));
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = kind }));
+        try std.testing.expect(waits.load(.seq_cst));
+        try request.cancel();
+        try std.testing.expect(!waits.load(.seq_cst));
+    }
+}
+
+test "a request's wait to be sent again ends with its resend and with the request" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    var deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var waits = std.atomic.Value(bool).init(false);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.resend_wait_flag = &waits;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        _ = try request.failed(.{ .kind = .not_sent });
+        try std.testing.expect(waits.load(.seq_cst));
+        try std.testing.expect(try request.userContinue() != null);
+        try std.testing.expect(!waits.load(.seq_cst));
+        _ = try request.failed(.{ .kind = .not_sent });
+        try std.testing.expect(waits.load(.seq_cst));
+    }
+    try std.testing.expect(!waits.load(.seq_cst));
+}
+
+test "a request's wait to be sent again ends when it ends on an error or a provider switch, before deinit" {
+    // The turn runs its StopFailure hooks and its end capture after these
+    // ends and before `deinit`: an exit then must stop the captures
+    // (`WorkerRuntime.requestShutdown`).
+    for ([_]Failure.Kind{ .quota, .daily_limit, .not_sent, .server }) |kind| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var waits = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.resend_wait_flag = &waits;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = kind }));
+        try std.testing.expect(waits.load(.seq_cst));
+        request.endWithError();
+        try std.testing.expect(!waits.load(.seq_cst));
+    }
+    for ([_]Failure.Kind{ .quota, .rejected }) |kind| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var continue_flag = std.atomic.Value(bool).init(false);
+        var end_flag = std.atomic.Value(bool).init(false);
+        var waits = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.continue_flag = &continue_flag;
+        request.end_flag = &end_flag;
+        request.resend_wait_flag = &waits;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = kind }));
+        try std.testing.expect(waits.load(.seq_cst));
+        end_flag.store(true, .seq_cst);
+        try std.testing.expect(request.takeEndForSwitch());
+        try std.testing.expect(!waits.load(.seq_cst));
     }
 }
 
@@ -2669,4 +3149,78 @@ test "a retry budget ends transient retries and emits failed status even on the 
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, ended.kind);
     try std.testing.expectEqual(@as(?Failure.Kind, .rate_limited), ended.failure);
     try std.testing.expectEqual(@as(usize, 1), ended.attempt);
+}
+
+test "waitForSend yields early when yield_flag is set with a saved record, and ignores it when waiting for user" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var continue_flag = std.atomic.Value(bool).init(false);
+
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.setYieldControl(&yield_flag, true);
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expect(request.sendRecord() == .save);
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 10_000 });
+    const started_ms = request.nowMs();
+    try std.testing.expectEqual(@as(?Send, null), try request.waitForSend());
+    try std.testing.expect(request.takeYieldRequested());
+    try std.testing.expect(!request.takeYieldRequested());
+    try std.testing.expectEqual(started_ms, request.nowMs());
+
+    // Without a saved record, waitForSend does not yield.
+    var no_record = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer no_record.deinit();
+    const no_record_deps = no_record.deps();
+    var plain = RequestRecovery.init(&no_record_deps, &cancel_flag, .{});
+    defer plain.deinit();
+    plain.setYieldControl(&yield_flag, true);
+    _ = (try plain.start(false, null)).?;
+    _ = try plain.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    try std.testing.expect((try plain.waitForSend()) != null);
+    try std.testing.expect(!plain.takeYieldRequested());
+
+    // While waiting for the user, waitForSend does not yield for a restart.
+    var asking_fake = recordingFake();
+    defer asking_fake.deinit();
+    const asking_deps = asking_fake.deps();
+    var asking = RequestRecovery.init(&asking_deps, &cancel_flag, .{});
+    defer asking.deinit();
+    asking.continue_flag = &continue_flag;
+    asking.setYieldControl(&yield_flag, true);
+    _ = (try asking.start(false, null)).?;
+    try std.testing.expect(asking.sendRecord() == .save);
+    _ = try asking.failed(.{ .kind = .quota });
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expect((try asking.waitForSend()) != null);
+    try std.testing.expect(!asking.takeYieldRequested());
+}
+
+test "stageSink updates retry status and backoffSteps reflects module counters" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    const sink = request.stageSink();
+    _ = (try request.start(false, null)).?;
+    // Attempt 1 stays silent.
+    sink.emit_fn(sink.context, .connecting);
+    try std.testing.expectEqual(@as(usize, 0), fake.route_recovery_statuses.items.len);
+
+    _ = try request.failed(.{ .kind = .dropped });
+    try std.testing.expectEqual(@as(u8, 1), request.backoffSteps().backoff);
+    try std.testing.expectEqual(@as(u8, 0), request.backoffSteps().offline);
+    _ = (try request.waitForSend()).?;
+
+    sink.emit_fn(sink.context, .connecting);
+    try std.testing.expectEqualStrings("Connecting (0s) · try 2", fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice());
+    sink.emit_fn(sink.context, .waiting_for_reply);
+    try std.testing.expectEqualStrings("Waiting for reply (0s) · try 2", fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1].text.slice());
 }

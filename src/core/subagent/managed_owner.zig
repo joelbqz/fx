@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const approval_registry = @import("approval_registry.zig");
@@ -23,9 +24,9 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const StartResult = enum { started, already_running };
-pub const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
+const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
 pub const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
-pub const CancelError = error{ChildUnavailable};
+const CancelError = error{ChildUnavailable};
 
 pub const Observation = struct {
     phase: child_state.Phase,
@@ -47,6 +48,17 @@ const Slot = struct {
     /// child's log keeps the cancel by it (D108). The slot outlives every
     /// session and turn of its works, which read it (`TurnContext.durable_cancel`).
     durable_cancel: std.atomic.Value(bool) = .init(false),
+    /// The turns of a plain run's works whose cancel the child's log keeps,
+    /// and those that can never resume: a stop, a cancel, or a close of the
+    /// work asks for the mark of `work_turn` (`stopTurn`). A hosted work's
+    /// turns are its child agent's worker's (`WorkerRuntime.turn_marks`).
+    /// The slot outlives every session and turn of its works, which read it
+    /// (`TurnContext.turn_marks`).
+    turn_marks: session_adapter.TurnMarks = .{},
+    /// The turn id of the slot's work in `turn_marks`: the host's choice of
+    /// the next work takes the next (`markNext`), so a stop of one work never
+    /// speaks for another.
+    work_turn: u64 = 1,
     /// Where a hosted work's own prompt turn is, which a stop of the work
     /// stops, and no other turn of the child's agent (`stopHostedTurn`).
     /// A plain run's worker runs only its work, so it is not used there.
@@ -132,7 +144,7 @@ const Slot = struct {
 /// RefusedOnlyWhenFull).
 pub const max_unread_feedback = 64;
 
-pub const FeedbackResult = union(enum) {
+const FeedbackResult = union(enum) {
     receipt: types.SteeringDelivery,
     waiting,
     /// A stop has ended the child's turn, which is still ending: the message
@@ -238,15 +250,16 @@ pub const start_failed_code = "start_failed";
 /// work in the registry, which the same slot then runs. Before it returns
 /// true it must call `markNext`, so the slot's stop flags are the next
 /// work's from then on.
-pub const EndHook = struct {
+const EndHook = struct {
     context: *anyopaque,
     end_fn: *const fn (*anyopaque, WorkEnd) bool,
 };
 
 /// A running child's current tool call, for status.
-pub const ChildCall = struct {
+const ChildCall = struct {
     child_id: []const u8,
-    call: live_metrics.Call,
+    call: ?live_metrics.Call = null,
+    activity: ?live_metrics.Activity = null,
 };
 
 pub const Owner = struct {
@@ -262,6 +275,10 @@ pub const Owner = struct {
         context: *anyopaque,
         note_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
     } = null,
+    /// A person answers the parent's prompts, as in the terminal or an ACP
+    /// client, so a child's change that only a person may allow can reach one.
+    /// The host sets it; `fx ask` leaves it false, and such a change does not run.
+    person_at_root: bool = false,
     max_history_turns: usize = 8,
     mutex: std.Io.Mutex = .init,
     /// Signaled under `mutex` when a slot gains or loses a waiter, or its
@@ -376,6 +393,9 @@ pub const Owner = struct {
         };
     }
 
+    /// Sends main's message `text` into child `child_id`'s running work
+    /// `work_id`. When the turn takes it, the child's report rule becomes
+    /// `rule`, unless that is null; any other answer changes no rule.
     pub fn steer(
         self: *Owner,
         child_id: []const u8,
@@ -383,6 +403,7 @@ pub const Owner = struct {
         operation_id: []const u8,
         fingerprint: [32]u8,
         text: []const u8,
+        rule: ?reports.Rule,
     ) Allocator.Error!FeedbackResult {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -455,8 +476,33 @@ pub const Owner = struct {
         // parent's message as one, as it takes the user's Enter.
         if (worker.parent_may_continue.swap(false, .seq_cst)) worker.requestRecoveryContinue();
         self.feedback.appendAssumeCapacity(item);
+        // The turn's end reads the rule under this lock too (`slotMain`), so
+        // it sees the rule of every message the turn took, and a refused
+        // message changes no rule (`tests/tla/subagent/SteerQueue.tla`
+        // RefusalChangesNothing and AcceptedSetsRule).
+        if (rule) |value| if (!self.setRunningReportRule(child_id, value)) {
+            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s}: no running work", .{ child_id, @tagName(value) });
+        };
         debug_trace.eventf("subagent", "feedback_queued", .{}, "child_id={s} work_id={s} operation={s}", .{ child_id, work_id, operation_id });
         return .{ .receipt = .queued };
+    }
+
+    /// Sets child `child_id`'s report rule for a message that it took while
+    /// its work runs, into its running turn or to wait for its next one; the
+    /// work's end writes the rule (`child_state.Store.setRunningReportRule`).
+    /// Returns false when the registry shows no running work, so the caller
+    /// keeps the rule for the work the message starts. It takes the
+    /// registry's lock, which comes after the owner's, as at a work's end.
+    /// The admission that let the message in loaded the registry and found
+    /// the child, and a working child is not closed, so the set does not
+    /// fail; if it did, it returns false, which the trace says.
+    pub fn setRunningReportRule(self: *Owner, child_id: []const u8, rule: reports.Rule) bool {
+        var lock = self.state_store.acquireLock();
+        defer lock.release();
+        return self.state_store.setRunningReportRule(child_id, rule) catch |err| {
+            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={s}", .{ child_id, @tagName(rule), @errorName(err) });
+            return false;
+        };
     }
 
     pub fn hasRunningChild(self: *Owner, child_id: []const u8) bool {
@@ -476,9 +522,13 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         var calls: std.ArrayList(ChildCall) = .empty;
         for (self.slots.items) |slot| {
-            if (slot.completion != .running) continue;
-            const call = slot.metrics.currentCall() orelse continue;
-            try calls.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .call = call });
+            if (slot.completion != .running or slot.ended or slot.ending) continue;
+            const status = slot.metrics.currentStatus() orelse continue;
+            try calls.append(alloc, .{
+                .child_id = try alloc.dupe(u8, slot.child_id),
+                .call = status.call,
+                .activity = status.activity,
+            });
         }
         return calls.items;
     }
@@ -491,8 +541,21 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion != .running) return;
+            if (slot.completion != .running or slot.ended or slot.ending) return;
             if (label) |text| slot.metrics.callStarted(call_id, text, now_ms) else slot.metrics.callEnded(call_id);
+            return;
+        }
+    }
+
+    /// Records the latest turn phase in `child_id`'s running turn, for a turn
+    /// whose events reach the host instead of the turn.
+    pub fn notePhase(self: *Owner, child_id: []const u8, step_id: u64, phase: types.TurnPhase, now_ms: i64) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+            if (slot.completion != .running or slot.ended or slot.ending) return;
+            slot.metrics.notePhase(step_id, phase, now_ms);
             return;
         }
     }
@@ -640,6 +703,7 @@ pub const Owner = struct {
             self.dropSettledFeedbackLocked(slot.child_id);
             slot.cancel.store(false, .seq_cst);
             slot.durable_cancel.store(false, .seq_cst);
+            slot.work_turn +|= 1;
             slot.prompt_turn = .not_queued;
             slot.stopped_by_parent = false;
             slot.stopped_by_user = false;
@@ -1114,6 +1178,7 @@ pub const Owner = struct {
         const child = registry.findById(child_id) orelse return error.ChildUnavailable;
         const active = child.active orelse return error.StaleWork;
         if (!std.mem.eql(u8, active.id, work_id)) return error.StaleWork;
+        if (child.phase == phase) return;
         child.phase = phase;
         registry.generation +|= 1;
         try self.state_store.save(self.alloc, registry);
@@ -1159,7 +1224,10 @@ pub const Owner = struct {
 /// Joins the slot's thread, once.
 fn joinSlot(owner: *Owner, slot: *Slot) void {
     const thread = slot.thread orelse return;
+    const known = input_loop_guard.beginKnownWait(.subagent_slots_join, &.{.thread_join});
+    input_loop_guard.noteBlockingWork(.thread_join);
     thread.join();
+    known.end();
     owner.mutex.lockUncancelable(io_mod.getIo());
     slot.thread = null;
     owner.mutex.unlock(io_mod.getIo());
@@ -1359,7 +1427,11 @@ test "a stop or cancel of a child's work keeps its cancel in the child's log, an
         var slot: Slot = .{ .owner = &owner, .child_id = &child_id, .worker = &cancelled, .work_id = "work", .hosted = hosted, .prompt_turn = .{ .id = 9 } };
         if (hosted) try std.testing.expect(cancelled.beginDirectProcessing(9));
         stopTurn(&slot, .cancel, true);
-        try std.testing.expect(cancelled.cancel_intent.load(.seq_cst));
+        // A hosted turn's session keeps the cancel by its worker's record, a
+        // plain run's by the slot's own (`agent_adapter.watchChildCancel`).
+        try std.testing.expect(slot.durable_cancel.load(.seq_cst));
+        try std.testing.expectEqual(hosted, cancelled.turn_marks.requested(9));
+        try std.testing.expectEqual(!hosted, slot.turn_marks.requested(slot.work_turn));
         try std.testing.expect(cancelled.isTurnCancelRequested());
 
         var shut = worker_runtime.WorkerRuntime{};
@@ -1367,7 +1439,7 @@ test "a stop or cancel of a child's work keeps its cancel in the child's log, an
         slot.worker = &shut;
         if (hosted) try std.testing.expect(shut.beginDirectProcessing(9));
         stopTurn(&slot, .shutdown, false);
-        try std.testing.expect(!shut.cancel_intent.load(.seq_cst));
+        try std.testing.expect(!shut.turn_marks.requested(9));
         try std.testing.expect(shut.isCancelRequested());
     }
 }
@@ -1385,16 +1457,21 @@ test "a stop of a child's work that lands before its turn begins is kept for tha
     // The worker attached, and the parent's stop came before the turn began.
     try std.testing.expect(owner.stop("child") != null);
     try std.testing.expect(worker.beginDirectProcessing(1));
-    // The turn's start clears the worker's own flag; the work's, which the
-    // child's session marks by (`TurnContext.durable_cancel`), stays.
-    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    // The worker asks for no mark of its own; the work's turn's, which the
+    // child's session marks by (`TurnContext.turn_marks`), stays asked for.
+    const stopped_turn = slot.work_turn;
+    try std.testing.expect(!worker.turn_marks.requested(1));
     try std.testing.expect(slot.durable_cancel.load(.seq_cst));
+    try std.testing.expect(slot.turn_marks.requested(stopped_turn));
     worker.finishProcessing();
 
-    // The work ended, and the host chose the slot's next work.
+    // The work ended, and the host chose the slot's next work, whose turn
+    // the stop says nothing for.
     slot.ended = true;
     owner.markNext("child", 1);
     try std.testing.expect(!slot.durable_cancel.load(.seq_cst));
+    try std.testing.expect(slot.work_turn != stopped_turn);
+    try std.testing.expect(!slot.turn_marks.requested(slot.work_turn));
 
     // A shutdown is not the work's cancel.
     slot.shutdown.store(true, .seq_cst);
@@ -1439,7 +1516,7 @@ test "a stop of a hosted work whose start failed before its prompt was queued le
     const later = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
     defer worker_runtime.freeWorkItem(alloc, later);
     try std.testing.expect(!worker.isCancelRequested());
-    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!worker.turn_marks.requested(12));
     worker.finishProcessing();
 }
 
@@ -1474,7 +1551,7 @@ test "a parent's stop of a hosted work stops the work's own prompt turn from its
     // and its log keeps the stop.
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(worker.isTurnCancelRequested());
-    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(worker.turn_marks.requested(11));
     worker.finishProcessing();
 
     // The next turn is not the stopped work's, and begins as any turn does.
@@ -1482,7 +1559,7 @@ test "a parent's stop of a hosted work stops the work's own prompt turn from its
     const later = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
     defer worker_runtime.freeWorkItem(alloc, later);
     try std.testing.expect(!worker.isCancelRequested());
-    try std.testing.expect(!worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!worker.turn_marks.requested(12));
     worker.finishProcessing();
 }
 
@@ -1505,7 +1582,7 @@ test "a parent's stop of a hosted work whose prompt turn runs cancels that turn 
     try std.testing.expect(!worker.isCancelRequested());
     try std.testing.expect(owner.stop("child") != null);
     try std.testing.expect(worker.isTurnCancelRequested());
-    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    try std.testing.expect(worker.turn_marks.requested(11));
     worker.finishProcessing();
 }
 
@@ -1523,19 +1600,19 @@ test "child feedback deduplicates operations and bounds queued receipts" {
     }
     try std.testing.expect(worker.beginDirectProcessing(7));
     const fingerprint: [32]u8 = @splat(1);
-    try std.testing.expect((try owner.steer("child", "previous-work", "first", fingerprint, "same text")) == .waiting);
+    try std.testing.expect((try owner.steer("child", "previous-work", "first", fingerprint, "same text", null)) == .waiting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expect(owner.feedbackReplay("first", fingerprint) == null);
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text")).receipt);
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text")).receipt);
-    try std.testing.expect((try owner.steer("child", "work", "first", @as([32]u8, @splat(2)), "different")) == .conflict);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text", null)).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "first", fingerprint, "same text", null)).receipt);
+    try std.testing.expect((try owner.steer("child", "work", "first", @as([32]u8, @splat(2)), "different", null)) == .conflict);
     try std.testing.expectEqual(@as(usize, 1), worker.queuedPromptCount());
     for (1..64) |index| {
         const id = try alloc.print("feedback-{d}", .{index});
         defer alloc.free(id);
-        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", id, fingerprint, "same text")).receipt);
+        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", id, fingerprint, "same text", null)).receipt);
     }
-    try std.testing.expect((try owner.steer("child", "work", "overflow", fingerprint, "same text")) == .capacity);
+    try std.testing.expect((try owner.steer("child", "work", "overflow", fingerprint, "same text", null)) == .capacity);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const result = try worker.takeSteeringBoundaryInto(alloc, arena.allocator(), 7, .model);
@@ -1545,7 +1622,7 @@ test "child feedback deduplicates operations and bounds queued receipts" {
     try std.testing.expectEqual(types.SteeringDelivery.applied, owner.feedbackReplay("first", fingerprint).?.receipt);
     // Once read, they no longer count: the limit is one moment's, not the
     // session's.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-read", fingerprint, "same text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-read", fingerprint, "same text", null)).receipt);
     try std.testing.expectEqual(types.SteeringDelivery.applied, owner.feedbackReplay("feedback-63", fingerprint).?.receipt);
 }
 
@@ -1571,11 +1648,11 @@ test "child feedback counts each child's unread messages alone, and a close forg
     for (0..max_unread_feedback) |index| {
         const id = try alloc.print("first-{d}", .{index});
         defer alloc.free(id);
-        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("first", "work", id, fingerprint, "text")).receipt);
+        try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("first", "work", id, fingerprint, "text", null)).receipt);
     }
-    try std.testing.expect((try owner.steer("first", "work", "first-full", fingerprint, "text")) == .capacity);
+    try std.testing.expect((try owner.steer("first", "work", "first-full", fingerprint, "text", null)) == .capacity);
     // The other child's turn still takes messages.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("second", "work", "second-0", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("second", "work", "second-0", fingerprint, "text", null)).receipt);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1603,24 +1680,24 @@ test "a work whose turn has not begun answers starting until its worker processe
 
     // The work has not attached its worker yet, then has one that has not
     // begun the turn.
-    try std.testing.expect((try owner.steer("child", "work", "before-attach", fingerprint, "text")) == .starting);
+    try std.testing.expect((try owner.steer("child", "work", "before-attach", fingerprint, "text", null)) == .starting);
     slot.work_id = "work";
     slot.worker = &worker;
-    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
+    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text", null)) == .starting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
 
     // Once the worker processes the turn, the message joins it.
     try std.testing.expect(worker.beginDirectProcessing(1));
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text", null)).receipt);
 
     // A turn that runs with no worker leaves the message for the next turn.
     slot.worker = null;
-    try std.testing.expect((try owner.steer("child", "work", "no-worker", fingerprint, "text")) == .waiting);
+    try std.testing.expect((try owner.steer("child", "work", "no-worker", fingerprint, "text", null)) == .waiting);
     slot.worker = &worker;
 
     // A work that has ended still leaves a message for the next turn.
     slot.completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
-    try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
+    try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text", null)) == .waiting);
 }
 
 test "a turn that begins on a starting work's worker wakes a message waiting for it at once" {
@@ -1645,7 +1722,7 @@ test "a turn that begins on a starting work's worker wakes a message waiting for
     // The waiter reads the count before it asks, as `Runtime.executeManaged`
     // does, so a turn that begins after the ask still ends the wait.
     const seen = owner.startChanges();
-    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text")) == .starting);
+    try std.testing.expect((try owner.steer("child", "work", "before-begin", fingerprint, "text", null)) == .starting);
     const Begin = struct {
         fn run(on: *worker_runtime.WorkerRuntime) void {
             _ = on.beginDirectProcessing(1);
@@ -1661,7 +1738,7 @@ test "a turn that begins on a starting work's worker wakes a message waiting for
         return error.TestUnexpectedResult;
     }
     // The count moves after the turn began, so the turn is there to join.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-begin", fingerprint, "text", null)).receipt);
 }
 
 test "a work's start is in flight from the host's choice until its turn begins or its end is saved" {
@@ -1696,6 +1773,57 @@ test "a work's start is in flight from the host's choice until its turn begins o
     try std.testing.expect(!owner.startInFlight());
 }
 
+test "currentCalls, noteCall, and notePhase ignore ended and ending slots" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child") };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    owner.notePhase("child", 1, .thinking, 1_000);
+    owner.noteCall("child", "tc-1", "read_file", 1_500);
+    try std.testing.expectEqual(@as(usize, 1), (try owner.currentCalls(arena)).len);
+
+    slot.ended = true;
+    try std.testing.expectEqual(@as(usize, 0), (try owner.currentCalls(arena)).len);
+    slot.metrics.reset();
+    owner.notePhase("child", 2, .generating, 2_000);
+    owner.noteCall("child", "tc-2", "grep_files", 2_500);
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+
+    slot.ended = false;
+    owner.notePhase("child", 1, .thinking, 3_000);
+    owner.noteCall("child", "tc-3", "read_file", 3_500);
+    try std.testing.expectEqual(@as(usize, 1), (try owner.currentCalls(arena)).len);
+
+    slot.ending = true;
+    try std.testing.expectEqual(@as(usize, 0), (try owner.currentCalls(arena)).len);
+    slot.metrics.reset();
+    owner.notePhase("child", 2, .generating, 4_000);
+    owner.noteCall("child", "tc-4", "grep_files", 4_500);
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+}
+
+test "hostedTurnBegins clears stale call and activity while keeping input_tokens" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    slot.metrics.input_tokens.store(77, .monotonic);
+    slot.metrics.notePhase(1, .thinking, 1_000);
+    slot.metrics.callStarted("tc-1", "read_file", 1_500);
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+    try std.testing.expectEqual(@as(u64, 77), slot.metrics.snapshot().input_tokens);
+}
+
 test "a steer into a child whose restart was asked is refused and never queued" {
     const alloc = std.testing.allocator;
     var phase: worker_runtime.RestartPhase = .{};
@@ -1714,14 +1842,14 @@ test "a steer into a child whose restart was asked is refused and never queued" 
 
     phase.ask();
     worker.noteRestartAsked();
-    try std.testing.expect((try owner.steer("child", "work", "during-restart", fingerprint, "steer text")) == .restarting);
+    try std.testing.expect((try owner.steer("child", "work", "during-restart", fingerprint, "steer text", null)) == .restarting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), owner.feedback.items.len);
 
     // Once the restart is cancelled, the same child takes the message again.
     _ = phase.takeBack();
     worker.noteRestartCancelled();
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text", null)).receipt);
 }
 
 test "a stopped turn that is still ending takes no message, and its stop counts the unread ones once" {
@@ -1745,22 +1873,22 @@ test "a stopped turn that is still ending takes no message, and its stop counts 
     const fingerprint: [32]u8 = @splat(1);
 
     // The parent's stop counts the message its turn never read, once.
-    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("parent-stopped", "work", "unread", fingerprint, "text")).receipt);
+    try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("parent-stopped", "work", "unread", fingerprint, "text", null)).receipt);
     try std.testing.expectEqual(@as(?usize, 1), owner.stop("parent-stopped"));
     try std.testing.expectEqual(@as(?usize, 0), owner.stop("parent-stopped"));
     // A message sent while the stopped turn ends waits for the next turn.
-    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-stop", fingerprint, "text")) == .stopping);
+    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-stop", fingerprint, "text", null)) == .stopping);
     // The stop dropped the unread message from the worker's queue, and the later one never joined it.
     try std.testing.expectEqual(@as(usize, 0), parent_worker.queuedPromptCount());
 
     // So does one sent while the user's stop ends the turn.
     owner.noteUserStop("user-stopped");
-    try std.testing.expect((try owner.steer("user-stopped", "work", "after-user-stop", fingerprint, "text")) == .stopping);
+    try std.testing.expect((try owner.steer("user-stopped", "work", "after-user-stop", fingerprint, "text", null)) == .stopping);
     try std.testing.expectEqual(@as(usize, 0), user_worker.queuedPromptCount());
 
     // Once the work has ended, the child takes it as before.
     owner.slots.items[0].completion = .{ .published = .{ .phase = .finished, .outcome = .cancelled } };
-    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-end", fingerprint, "text")) == .waiting);
+    try std.testing.expect((try owner.steer("parent-stopped", "work", "after-end", fingerprint, "text", null)) == .waiting);
     try std.testing.expectEqual(@as(?usize, null), owner.stop("parent-stopped"));
 }
 
@@ -1798,7 +1926,7 @@ fn checkFeedbackAllocation(alloc: Allocator) !void {
         try owner.slots.append(alloc, slot);
     }
     try std.testing.expect(worker.beginDirectProcessing(1));
-    const result = try owner.steer("child", "work", "message", @as([32]u8, @splat(1)), "feedback");
+    const result = try owner.steer("child", "work", "message", @as([32]u8, @splat(1)), "feedback", null);
     try std.testing.expectEqual(types.SteeringDelivery.queued, result.receipt);
 }
 
@@ -1838,6 +1966,7 @@ fn slotMain(slot: *Slot) void {
         };
         const finished = owner.finish(slot.child_id, outcome.work_id, outcome.outcome, outcome.failure, slot.stopped_by_parent, end);
         slot.ended = true;
+        slot.metrics.clearActivity();
         // The end accounts for the work's messages: it ran them, or its report
         // tells main it failed or was cancelled. A work that ended before its
         // worker attached (a failed bind, `Owner.cancel`) still holds the count
@@ -1964,8 +2093,10 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             turn.approval_note_fn = hook.note_fn;
         }
     }
+    turn.person_at_root = owner.person_at_root;
     turn.live_metrics = &slot.metrics;
-    turn.durable_cancel = &slot.durable_cancel;
+    turn.turn_marks = &slot.turn_marks;
+    turn.host_turn = slot.work_turn;
     // The interactive app runs the turn on the child's own agent. Bound before
     // `slot.worker` is read, so cancel, steering, and approvals reach it.
     owner.services.bind(&turn, &slot.cancel) catch |err| return if (err == error.Cancelled) .{
@@ -2207,7 +2338,9 @@ fn cancelWorkerApproval(raw: *anyopaque) void {
     const owner = slot.owner;
     owner.mutex.lockUncancelable(io_mod.getIo());
     defer owner.mutex.unlock(io_mod.getIo());
-    if (slot.worker) |worker| worker.cancelApprovalTurn();
+    // The approval's own turn, and no other (`tests/tla/subagent/TurnStop.tla`
+    // StopOnlyItsTurn).
+    if (slot.worker) |worker| _ = worker.cancelApprovalWait(.not_kept);
 }
 
 /// Takes a reference to the slot's worker without the owner's lock: the
@@ -2355,6 +2488,7 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     if (slot.cancel.load(.seq_cst)) return false;
     slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
+    slot.metrics.clearActivity();
     // The host queues the work's prompt next: a stop until it names that
     // prompt waits for it (`hostedTurnTaken`).
     slot.prompt_turn = .queueing;
@@ -2374,23 +2508,26 @@ fn hostedPromptNamed(raw: *anyopaque, prompt_turn_id: u64) void {
     if (slot.prompt_turn != .queueing) return;
     slot.prompt_turn = .{ .id = prompt_turn_id };
     const worker = slot.worker orelse return;
-    if (slot.cancel.load(.seq_cst)) stopHostedTurn(slot, worker, slot.durable_cancel.load(.seq_cst));
+    if (slot.cancel.load(.seq_cst)) stopHostedTurn(slot, worker, keepOf(slot));
 }
 
 /// The child's worker took the hosted turn
-/// (`execution.TurnContext.hostedTurnTaken`), so it has begun. A host that
-/// named no prompt leaves the turn unnamed: a stop then cancels the turn
-/// that runs, and one that came first does so now.
+/// (`execution.TurnContext.hostedTurnTaken`), so it has begun. Every start
+/// names its prompt as the main loop builds it (`App.snapshotPrompt`); one
+/// that did not leaves the turn no stop can name, which the trace says,
+/// since a stop never cancels a turn it cannot name.
 fn hostedTurnTaken(raw: *anyopaque) void {
     const slot: *Slot = @ptrCast(@alignCast(raw));
     const owner = slot.owner;
     owner.mutex.lockUncancelable(io_mod.getIo());
     defer owner.mutex.unlock(io_mod.getIo());
     slot.turn_begun = true;
-    if (slot.prompt_turn != .queueing) return;
-    slot.prompt_turn = .unnamed;
-    const worker = slot.worker orelse return;
-    if (slot.cancel.load(.seq_cst)) stopHostedTurn(slot, worker, slot.durable_cancel.load(.seq_cst));
+    if (slot.prompt_turn == .queueing) debug_trace.logf("subagent", "hosted turn taken unnamed child={s}: a stop of the work reaches no turn", .{slot.child_id});
+}
+
+/// Whether the child's log keeps the slot's stop (D108).
+fn keepOf(slot: *const Slot) worker_runtime.CancelKeep {
+    return if (slot.durable_cancel.load(.seq_cst)) .kept_in_log else .not_kept;
 }
 
 /// Where a hosted work's own prompt turn is on the child's agent.
@@ -2403,9 +2540,6 @@ const PromptTurn = union(enum) {
     queueing,
     /// The work's prompt turn.
     id: u64,
-    /// The host started the turn but named no prompt: a stop cancels the
-    /// running turn, as it did before turns had names.
-    unnamed,
 };
 
 /// Stops the slot's turn: `.cancel` interrupts it, and `.shutdown` also ends
@@ -2419,36 +2553,31 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }, durable: bool) void {
     // Every stop changes what a message waiting for this work's start reads,
     // a work with no worker yet too.
     slot.owner.noteStartChange();
-    if (durable) slot.durable_cancel.store(true, .seq_cst);
+    if (durable) {
+        slot.durable_cancel.store(true, .seq_cst);
+        // A plain run's child session marks its work's turn by the slot's
+        // own record (`agent_adapter.watchChildCancel`).
+        if (!slot.hosted) slot.turn_marks.request(slot.work_turn);
+    }
     const worker = slot.worker orelse return;
-    if (slot.hosted) return stopHostedTurn(slot, worker, durable);
-    if (durable) worker.noteDurableCancel();
+    if (slot.hosted) return stopHostedTurn(slot, worker, if (durable) .kept_in_log else .not_kept);
+    // So a plain run's worker asks for no mark itself.
     switch (how) {
         .cancel => worker.requestCancel(),
         .shutdown => worker.requestShutdown(),
     }
 }
 
-/// Stops a hosted work's own prompt turn: cancels it while it runs, or makes
-/// it, and no other turn, begin stopped (`WorkerRuntime.stopTurnById`). A
-/// cancel declines the turn's pending approval too. Before the work's prompt
-/// is named, its start reads `cancel` instead (`tests/tla/subagent/TurnStop.tla`
-/// StopOnlyItsTurn, StopReachesItsTurn). Call with the owner's lock held.
-fn stopHostedTurn(slot: *Slot, worker: *worker_runtime.WorkerRuntime, durable: bool) void {
-    const turn_id = switch (slot.prompt_turn) {
-        .not_queued, .queueing => return,
-        .unnamed => {
-            if (durable) worker.noteDurableCancel();
-            return worker.requestTurnCancel();
-        },
-        .id => |id| id,
-    };
-    switch (worker.stopTurnById(turn_id, if (durable) .kept_in_log else .not_kept)) {
-        .before_start => {},
-        .running => {
-            if (durable) worker.noteDurableCancel();
-            worker.requestTurnCancel();
-        },
+/// Stops a hosted work's own prompt turn, in one step under the worker's
+/// lock: cancels it with every wait of it while it runs, or makes it, and no
+/// other turn, begin stopped (`WorkerRuntime.stopTurn`). Before the work's
+/// prompt is named, its start reads `cancel` instead
+/// (`tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn, StopReachesItsTurn).
+/// Call with the owner's lock held.
+fn stopHostedTurn(slot: *Slot, worker: *worker_runtime.WorkerRuntime, keep: worker_runtime.CancelKeep) void {
+    switch (slot.prompt_turn) {
+        .not_queued, .queueing => {},
+        .id => |id| _ = worker.stopTurn(id, keep),
     }
 }
 
@@ -2505,15 +2634,16 @@ pub fn turnPreferencesForDurable(
         .provider = preferences.provider,
         .model = preferences.model,
         .effort = preferences.effort,
+        .fast_mode = preferences.fast_mode,
         .ultrafast_mode = preferences.ultrafast_mode,
     };
 }
 
-test "resumed child turn preferences preserve explicit ultrafast disable" {
+test "resumed child turn preferences preserve explicit fast and ultrafast disable" {
     const enabled = turnPreferencesForDurable(.{
         .model = @constCast("child"),
         .effort = .auto,
-        .fast_mode = false,
+        .fast_mode = true,
         .ultrafast_mode = true,
     });
     const disabled = turnPreferencesForDurable(.{
@@ -2522,7 +2652,9 @@ test "resumed child turn preferences preserve explicit ultrafast disable" {
         .fast_mode = false,
         .ultrafast_mode = false,
     });
+    try std.testing.expect(enabled.fast_mode);
     try std.testing.expect(enabled.ultrafast_mode);
+    try std.testing.expect(!disabled.fast_mode);
     try std.testing.expect(!disabled.ultrafast_mode);
 }
 
@@ -3490,4 +3622,55 @@ test "a resolution completes while the route closes and reopens" {
     toggler.join();
     resolver.join();
     try std.testing.expect(finished);
+}
+
+test "phaseTransition is a no-op when child is already in the target phase" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    try registry.appendPersistent(alloc, "child", "reviewer", "", .{
+        .id = @constCast("work-1"),
+        .message = @constCast("check"),
+        .created_at_ms = 1,
+    });
+    try store.save(alloc, registry);
+    const gen_initial = registry.generation;
+
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = store,
+        .services = undefined,
+        .authority_resolver = undefined,
+        .approvals = undefined,
+    };
+    defer owner.deinit();
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .running);
+    {
+        var after_same = try store.load(alloc);
+        defer after_same.deinit(alloc);
+        try std.testing.expectEqual(gen_initial, after_same.generation);
+        try std.testing.expectEqual(child_state.Phase.running, after_same.findById("child").?.phase);
+    }
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .awaiting_approval);
+    {
+        var after_change = try store.load(alloc);
+        defer after_change.deinit(alloc);
+        try std.testing.expectEqual(gen_initial + 1, after_change.generation);
+        try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_change.findById("child").?.phase);
+    }
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .awaiting_approval);
+    {
+        var after_repeat = try store.load(alloc);
+        defer after_repeat.deinit(alloc);
+        try std.testing.expectEqual(gen_initial + 1, after_repeat.generation);
+        try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_repeat.findById("child").?.phase);
+    }
 }

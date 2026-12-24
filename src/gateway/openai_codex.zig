@@ -130,12 +130,12 @@ pub fn buildRequest(
     }
     try writer.writeByte('}');
 
-    if (request.provider_options.reasoning) |effort| {
-        const label = if (std.mem.eql(u8, effort.label(), "minimal")) "low" else effort.label();
+    if (request.provider_options.reasoning) |*effort| if (effort.gatewayValue()) |raw| {
+        const label = if (std.mem.eql(u8, raw, "minimal")) "low" else raw;
         try writer.writeAll(",\"reasoning\":{\"effort\":");
         try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
-    }
+    };
     // The ChatGPT Codex endpoint chooses the model's output limit and rejects
     // the public Responses API max_output_tokens parameter.
     try writer.writeByte('}');
@@ -276,7 +276,7 @@ pub fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLeas
     return switch (auth) {
         .host_managed => .{},
         .direct => |direct| blk: {
-            const authorization = try alloc.print("Bearer {s}", .{direct.secret_bytes});
+            const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes});
             errdefer secret.zeroAndFree(alloc, authorization);
             const account_id = if (direct.account_id) |account|
                 try alloc.dupe(u8, account)
@@ -308,10 +308,16 @@ pub fn streamPrepared(
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
     const extra_headers = extraHeaders(&extra_headers_buf, auth_headers.account_id, request.session_id);
 
-    const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+    const connect_clock: std.Io.Clock = if (request.deadline) |d| d.clock else .awake;
+    var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
+    if (request.deadline) |deadline| {
+        if (std.Io.Clock.Timestamp.compare(deadline, .lt, connect_deadline)) {
+            connect_deadline = deadline;
+        }
+    }
     try request.admission.admit();
     var opened = try gateway_client.openBoundedPost(request.cancel_flag, connect_deadline, .{
         .uri = uri,
@@ -326,20 +332,20 @@ pub fn streamPrepared(
     });
     defer watch.stop();
     if (http_request.connection) |connection|
-        try watch.start(request.cancel_flag, null, connection.stream_writer.stream);
+        try watch.start(request.cancel_flag, request.deadline, connection.stream_writer.stream);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [8192]u8 = undefined;
-    request.delivery.markPossiblySent();
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
+    gateway_client.sendRequestBody(http_request, payload, &send_buffer) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "request_send_error", request.trace_ctx);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     if (watch.armHead()) |err| return err;
-    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    var response = http_request.receiveHead(&.{}) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "receive_head_error", request.trace_ctx);
+    request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
         // Read before the body, whose reads reuse the buffer the head's
@@ -350,7 +356,7 @@ pub fn streamPrepared(
         const reader = response.reader(&transfer);
         const body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "OpenAI Codex error response exceeded the local limit"),
-            else => return err,
+            else => return watch.failure(err),
         };
         const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(response.head.status), body);
         return .{
@@ -369,7 +375,8 @@ pub fn streamPrepared(
     // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &transfer_buffer);
-    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err| return watch.failure(err);
+    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -386,19 +393,25 @@ pub fn completeFromStream(
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
     var events = request.events;
-    var completion = try consumeSse(
+    var key_slot: [1][]const u8 = undefined;
+    var completion = try consumeSseCallbacks(
         alloc,
         reader,
-        &events,
-        stream_provider.EventSink.onContentChunk,
-        stream_provider.EventSink.onToolStart,
-        stream_provider.EventSink.onReasoningChunk,
-        stream_provider.EventSink.onToolInputChunk,
+        .{
+            .context = &events,
+            .on_content = stream_provider.EventSink.onContentChunk,
+            .on_tool_start = stream_provider.EventSink.onToolStart,
+            .on_reasoning = stream_provider.EventSink.onReasoningChunk,
+            .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
+            .on_tool_input = stream_provider.EventSink.onToolInputChunk,
+            .on_tool_input_progress = stream_provider.EventSink.onToolInputProgress,
+        },
         request.cancel_flag,
         request.content_capture_limit,
         .{},
         progress,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        chat_completions_protocol.secretList(&key_slot, request.credential.secret()),
     );
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
@@ -422,24 +435,53 @@ fn consumeSse(
     on_content_chunk: stream_provider.StreamCallback,
     on_tool_start: ?stream_provider.ToolStartCallback,
     on_reasoning_chunk: ?stream_provider.StreamCallback,
+    on_reasoning_start: ?stream_provider.ReasoningStartCallback,
     on_tool_input_chunk: ?stream_provider.StreamCallback,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
     limits: CodexLimits,
     progress: ?sse_stream.Progress,
     conversation: tool_call_ids.Conversation,
+    /// The token the request sent, which the failure detail masks.
+    secrets: []const []const u8,
+) !types.ModelCompletion {
+    return consumeSseCallbacks(
+        alloc,
+        reader,
+        .{
+            .context = callback_ctx,
+            .on_content = on_content_chunk,
+            .on_tool_start = on_tool_start,
+            .on_reasoning = on_reasoning_chunk,
+            .on_reasoning_start = on_reasoning_start,
+            .on_tool_input = on_tool_input_chunk,
+        },
+        cancel_flag,
+        content_capture_limit,
+        limits,
+        progress,
+        conversation,
+        secrets,
+    );
+}
+
+fn consumeSseCallbacks(
+    alloc: Allocator,
+    reader: *std.Io.Reader,
+    callbacks: responses_protocol.StreamCallbacks,
+    cancel_flag: *std.atomic.Value(bool),
+    content_capture_limit: ?usize,
+    limits: CodexLimits,
+    progress: ?sse_stream.Progress,
+    conversation: tool_call_ids.Conversation,
+    /// The token the request sent, which the failure detail masks.
+    secrets: []const []const u8,
 ) !types.ModelCompletion {
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
+    reducer.secrets = secrets;
     var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
     defer sse.deinit(alloc);
-    const callbacks = responses_protocol.StreamCallbacks{
-        .context = callback_ctx,
-        .on_content = on_content_chunk,
-        .on_tool_start = on_tool_start,
-        .on_reasoning = on_reasoning_chunk,
-        .on_tool_input = on_tool_input_chunk,
-    };
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = limits.aggregate_bytes,
         .events = limits.events,
@@ -484,6 +526,7 @@ test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes 
 
 test "every model Codex sign-in serves is OpenAI's" {
     for ([_][]const u8{ "gpt-6.1-sol", "gpt-5.4-mini", "gpt-5.3-codex", "codex-mini-latest" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic(model));
     }
 }
@@ -522,6 +565,28 @@ test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
+}
+
+test "OpenAI Codex omits reasoning when effort is auto" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const omitted = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(omitted);
+    const auto_body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.auto },
+    });
+    defer std.testing.allocator.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+    try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
 }
 
 test "OpenAI Codex sends the instructions as one developer item first in input" {
@@ -817,6 +882,7 @@ test "OpenAI Codex wipes the error body it reads and parses, over the limit too"
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for ([_]usize{ 16 * 1024, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         // The mark stands for what a body can quote. It is not the token: the
         // token's Bearer header is built elsewhere.
         const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
@@ -864,11 +930,53 @@ test "OpenAI Codex wipes the error body it reads and parses, over the limit too"
     }
 }
 
+test "OpenAI Codex unwraps truncated chunked SSE to HttpChunkTruncated" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":");
+    defer server.abandon();
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var callback_context: u8 = 0;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const streamed = agent_stream_provider.stream(alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+        .model = "gpt-5.6-sol",
+        .retry_count = 1,
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &callback_context, .emit_fn = struct {
+            fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        }.ignore },
+        .admission = .{ .context = &callback_context, .admit_fn = struct {
+            fn admit(_: *anyopaque) anyerror!void {}
+        }.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |ok| {
+        var owned = ok;
+        owned.deinit(alloc);
+        return error.TestExpectedTruncatedChunk;
+    } else |err| try std.testing.expectEqual(error.HttpChunkTruncated, err);
+}
+
 test "OpenAI Codex masks the token that a reply's error event quotes" {
     const raw_answer_testing = @import("raw_answer_testing.zig");
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for (responses_protocol.test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         const wire = try alloc.print("data: {s}\n\n", .{event});
         defer alloc.free(wire);
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
@@ -917,6 +1025,91 @@ test "OpenAI Codex masks the token that a reply's error event quotes" {
         try std.testing.expect(masked);
         try scan.expectWiped();
     }
+}
+
+/// The failure detail a Codex reply of `wire` hands out to a request that
+/// sent `token`. The caller frees it.
+fn testCodexDetail(alloc: Allocator, wire: []const u8, token: []const u8) ![]u8 {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+    var cancelled = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var callback_context: u8 = 0;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const streamed = agent_stream_provider.stream(alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = token, .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+        .model = "gpt-5.6-sol",
+        .retry_count = 1,
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &callback_context, .emit_fn = struct {
+            fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        }.ignore },
+        .admission = .{ .context = &callback_context, .admit_fn = struct {
+            fn admit(_: *anyopaque) anyerror!void {}
+        }.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    return alloc.dupe(u8, result.completed.completion.provider_failure_detail.?);
+}
+
+test "OpenAI Codex shows none of the bytes of a token that the detail's cut splits" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const stars: [token.len]u8 = @splat('*');
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
+        const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
+        defer alloc.free(wire);
+        const detail = try testCodexDetail(alloc, wire, token);
+        defer alloc.free(detail);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
+        try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
+    };
+}
+
+test "OpenAI Codex keeps every byte of a detail with no token near its cut" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, 40, false, 2 * types.provider_failure_detail_max_bytes);
+    defer alloc.free(wire);
+    const detail = try testCodexDetail(alloc, wire, token);
+    defer alloc.free(detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [token.len]u8 = @splat('*');
+    const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
+    const tail: [types.provider_failure_detail_max_bytes - "...".len - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
+}
+
+test "Codex request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
 }
 
 test "host-managed Codex request auth omits bearer and account headers" {
@@ -974,11 +1167,13 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
         Capture.toolStart,
         Capture.reasoningChunk,
         null,
+        null,
         &cancelled,
         null,
         .{},
         null,
         .{},
+        &.{},
     );
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
@@ -998,6 +1193,48 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
     try std.testing.expectEqual(types.ProviderFinishReason.tool_calls, completion.finish_reason.?);
 }
 
+test "OpenAI Codex reasoning start: an encrypted reasoning item with no summary says so before the answer" {
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const sse_text =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"opaque\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\"}}\n\n" ++
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"hello\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n";
+    var reader: std.Io.Reader = .fixed(sse_text);
+    var kinds: Kinds = .{};
+    defer kinds.names.deinit(std.testing.allocator);
+    var cancel = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var result = try completeFromStream(std.testing.allocator, .{
+        .credential = .{ .direct = .{ .source = .configured } },
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &kinds, .emit_fn = Kinds.emit },
+        .cancel_flag = &cancel,
+    }, &reader, null);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!kinds.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", kinds.names.items);
+}
+
 fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.ModelCompletion {
     var reader: std.Io.Reader = .fixed(sse_text);
     var cancelled = std.atomic.Value(bool).init(false);
@@ -1012,11 +1249,13 @@ fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.M
         null,
         null,
         null,
+        null,
         &cancelled,
         null,
         limits,
         null,
         .{},
+        &.{},
     );
 }
 
@@ -1093,7 +1332,9 @@ test "OpenAI Codex bounds every streamed argument representation and cleans stag
         prefix ++ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\"four\"}}\n\n",
     };
     for (cases) |sse_text| {
-        errdefer std.debug.print("failed case: {s}\n", .{sse_text});
+        // Only the event after the shared prefix tells the cases apart, and it
+        // fits one line of the test runner's output.
+        errdefer std.debug.print("failed case: {s}\n", .{std.mem.trimEnd(u8, sse_text[prefix.len..], "\n")});
         try expectOpenAICodexSseError(
             error.OpenAICodexToolArgumentsTooLarge,
             sse_text,
@@ -1206,7 +1447,7 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, &cancelled, null, .{}, null, .{});
+    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{}, &.{stream_fuzz.held_key});
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
@@ -1221,6 +1462,71 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
 test "Responses streams give the same result however they are cut into events and reads" {
     try std.testing.fuzz({}, fuzzResponsesChunkedStream, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").responses_stream.*),
+    });
+}
+
+/// The completion of a Responses stream read from `reader` by a request that
+/// sent `secrets`. Free it with `freeCodexFailedCompletion`.
+fn consumeCodexTestSseSending(reader: *std.Io.Reader, secrets: []const []const u8) !types.ModelCompletion {
+    var cancelled = std.atomic.Value(bool).init(false);
+    var callback_context: u8 = 0;
+    const ignore = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    }.chunk;
+    return consumeSse(std.testing.allocator, reader, &callback_context, ignore, null, null, null, null, &cancelled, null, .{}, null, .{}, secrets);
+}
+
+fn freeCodexFailedCompletion(completion: types.ModelCompletion) void {
+    if (completion.provider_failure_detail) |value| std.testing.allocator.free(@constCast(value));
+    freeOpenAICodexTestCompletion(completion);
+}
+
+test "a Responses error masks a held secret whole when another sits inside it or overlaps it, whichever comes first" {
+    const quoted = "tenantA-inner-key-suffix";
+    const wire = "data: {\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused " ++ quoted ++ "\"}\n\n";
+    const stars: [quoted.len]u8 = @splat('*');
+    const orders = [_][]const []const u8{
+        &.{ "inner-key", quoted },
+        &.{ quoted, "inner-key" },
+        &.{ "tenantA-inner", "inner-key-suffix" },
+    };
+    for (orders) |secrets| {
+        errdefer std.debug.print("failed case: {s} then {s}\n", .{ secrets[0], secrets[1] });
+        var reader: std.Io.Reader = .fixed(wire);
+        const completion = try consumeCodexTestSseSending(&reader, secrets);
+        defer freeCodexFailedCompletion(completion);
+        try std.testing.expectEqualStrings("invalid_api_key: refused " ++ &stars, completion.provider_failure_detail.?);
+    }
+}
+
+fn fuzzResponsesErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const code = try stream_fuzz.heldKeyText(arena, smith, 64);
+    const message = try stream_fuzz.heldKeyText(arena, smith, 2 * types.provider_failure_detail_max_bytes);
+    // A custom connection also sends a header value, which can sit inside the key.
+    const secrets: []const []const u8 = if (smith.boolWeighted(1, 1)) &.{ stream_fuzz.inner_key, stream_fuzz.held_key } else &.{stream_fuzz.held_key};
+    const wire = try arena.print("data: {{\"type\":\"error\",\"code\":{f},\"message\":{f}}}\n\n", .{ std.json.fmt(code, .{}), std.json.fmt(message, .{}) });
+    const read_buffer = try stream_fuzz.readBuffer(arena, smith);
+    var fixed = std.Io.Reader.fixed(wire);
+    var source = fixed.limited(.unlimited, read_buffer);
+    const completion = try consumeCodexTestSseSending(&source.interface, secrets);
+    defer freeCodexFailedCompletion(completion);
+    try stream_fuzz.expectNoPieceOf(completion.provider_failure_detail orelse "", stream_fuzz.held_key);
+}
+
+test "a Responses error event shows no piece of a held secret, wherever it falls and whatever secret sits inside it" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The key across the message's cut, with the header value inside it masked first.
+        fuzz_seed.encode(&.{ .{ .bytes = "" }, .{ .int = 0 }, .{ .bytes = &@as([300]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = 240 }, .{ .int = 1 }, .{ .int = 64 } }),
+        // The key in the code and early in the message, read a byte at a time.
+        fuzz_seed.encode(&.{ .{ .bytes = "bad" }, .{ .int = 1 }, .{ .int = 3 }, .{ .bytes = &@as([20]u8, @splat(0xc0)) }, .{ .int = 1 }, .{ .int = 10 }, .{ .int = 0 }, .{ .int = 1 } }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzResponsesErrorShowsNoKeyPiece, &seeds);
+    try std.testing.fuzz({}, fuzzResponsesErrorShowsNoKeyPiece, .{
+        .corpus = &(.{""} ++ seeds ++ @import("fuzz_corpus").responses_error_key.*),
     });
 }
 
@@ -1261,4 +1567,268 @@ test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
     });
     defer alloc.free(body_with);
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+// The Fast Talker of live steering v2 on the Codex route: its requests go
+// to the Codex endpoint on the active ChatGPT account, with the Talker's own
+// model and effort (`tests/tla/talker/TalkerConnection.tla`).
+const talker_route = @import("talker_route_testing.zig");
+const talker_module = @import("../core/talker/talker.zig");
+const model_catalog = @import("../core/gateway/model_catalog.zig");
+
+/// The Codex route on the shared Talker catalog. Free with `deinit`.
+const TalkerCodex = struct {
+    catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+
+    fn init() !TalkerCodex {
+        const result = try @import("openai_codex_models.zig").catalogFromBody(std.testing.allocator, talker_module.fixtures.codex_catalog);
+        return .{ .catalog = switch (result) {
+            .catalog => |catalog| catalog,
+            .failure => return error.TestCatalogRefused,
+        } };
+    }
+
+    fn deinit(self: *TalkerCodex) void {
+        model_catalog.freeModelCatalog(std.testing.allocator, &self.catalog);
+    }
+
+    fn route(self: *const TalkerCodex) talker_route.Route {
+        return .{
+            .provider = agent_stream_provider,
+            .provider_id = .codex,
+            .endpoint_env = e2e_endpoint_env,
+            .catalog = self.catalog.items,
+            .authoritative = bundle_capabilities.authoritative_model_catalog,
+            .main_model = "gpt-main",
+        };
+    }
+};
+
+fn codexSignIn(token: []const u8, account: []const u8) types.CredentialLease {
+    return talker_route.signIn(.chatgpt_subscription, token, account);
+}
+
+test "a Codex Fast Talker request keeps the account and session, sends its own model and effort, and never reaches AI Gateway" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{.{ .events = talker_route.replies.status }});
+    defer harness.stop();
+
+    try harness.ask(1, "{\"codex\":{\"model\":\"gpt-mini\"},\"grok\":{\"model\":\"grok-mini\"}}", codexSignIn("codex-token-1", "acct-1"));
+    var report = harness.report(1);
+    defer report.deinit(alloc);
+    try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.status, report.outcome.reply.intent);
+    try std.testing.expectEqual(@as(?u64, 18), report.usage.output_tokens);
+
+    const request = harness.server.waitFor(1)[0];
+    try std.testing.expect(std.mem.startsWith(u8, request.head, "POST /responses "));
+    try std.testing.expectEqualStrings("Bearer codex-token-1", request.header("authorization").?);
+    try std.testing.expectEqualStrings("acct-1", request.header("chatgpt-account-id").?);
+    try std.testing.expectEqualStrings(talker_route.session_id, request.header("session-id").?);
+    const body = request.body;
+    // The Codex entry's model at that model's lowest level, never the main effort.
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gpt-mini\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"none\"") != null);
+    // A fresh request: no stored response, no earlier one, one user message.
+    try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
+    try std.testing.expect(std.mem.find(u8, body, "previous_response_id") == null);
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"role\":\"user\""));
+    try std.testing.expect(std.mem.find(u8, body, "Did the connection test pass?") != null);
+    // ask_user_question alone, no AI Gateway routing, and no output cap,
+    // which the Codex endpoint refuses.
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"type\":\"function\""));
+    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"ask_user_question\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"only\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "max_output_tokens") == null);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Codex Fast Talker effort follows the Talker model: effort only, no levels, auto, and a model the account lacks" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const status: talker_route.Reply = .{ .events = talker_route.replies.status };
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{ status, status, status });
+    defer harness.stop();
+    const account = codexSignIn("codex-token-1", "acct-1");
+
+    const Case = struct { settings: []const u8, model: []const u8, effort: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .settings = "{\"codex\":{\"effort\":\"high\"}}", .model = "\"model\":\"gpt-main\"", .effort = "\"reasoning\":{\"effort\":\"high\"" },
+        .{ .settings = "{\"codex\":{\"model\":\"gpt-plain\",\"effort\":\"low\"}}", .model = "\"model\":\"gpt-plain\"", .effort = null },
+        .{ .settings = "{\"codex\":{\"effort\":\"auto\"}}", .model = "\"model\":\"gpt-main\"", .effort = null },
+    };
+    for (cases, 1..) |case, input| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.settings});
+        try harness.ask(input, case.settings, account);
+        var report = harness.report(input);
+        report.deinit(alloc);
+        const body = harness.server.waitFor(input)[input - 1].body;
+        try std.testing.expect(std.mem.find(u8, body, case.model) != null);
+        if (case.effort) |effort| {
+            try std.testing.expect(std.mem.find(u8, body, effort) != null);
+        } else try std.testing.expect(std.mem.find(u8, body, "\"reasoning\"") == null);
+    }
+    // Codex's catalog lists every model the account can use: nothing is sent.
+    try harness.expectFallback(9, "{\"codex\":{\"model\":\"gpt-gone\"}}", account);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Codex sign-in change reaches the next Fast Talker request, and the one in flight keeps its own" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{
+        .{ .held = talker_route.replies.status },
+        .{ .events = talker_route.replies.status },
+    });
+    defer harness.stop();
+
+    try harness.ask(1, "{}", codexSignIn("codex-token-1", "acct-1"));
+    _ = harness.server.waitFor(1);
+    // A token refresh or another account: the host's next ask carries it.
+    try harness.ask(2, "{}", codexSignIn("codex-token-2", "acct-2"));
+    var second = harness.report(2);
+    defer second.deinit(alloc);
+    harness.server.release(0);
+    var first = harness.report(1);
+    defer first.deinit(alloc);
+    try std.testing.expect(first.outcome == .reply and second.outcome == .reply);
+
+    const requests = harness.server.waitFor(2);
+    try std.testing.expectEqualStrings("Bearer codex-token-1", requests[0].header("authorization").?);
+    try std.testing.expectEqualStrings("acct-1", requests[0].header("chatgpt-account-id").?);
+    try std.testing.expectEqualStrings("Bearer codex-token-2", requests[1].header("authorization").?);
+    try std.testing.expectEqualStrings("acct-2", requests[1].header("chatgpt-account-id").?);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Codex Fast Talker timeout and cancel leave the main stream running" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{
+        .{ .held = talker_route.replies.main },
+        .silent,
+        .silent,
+    });
+    defer harness.stop();
+    const account = codexSignIn("codex-token-1", "acct-1");
+    var main = try harness.startMain(account);
+    _ = harness.server.waitFor(1);
+
+    harness.attempts.timeout_ms = 300;
+    try harness.ask(1, "{}", account);
+    var timed_out = harness.report(1);
+    defer timed_out.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .timeout }, timed_out.outcome);
+
+    try harness.ask(2, "{}", account);
+    _ = harness.server.waitFor(3);
+    harness.attempts.cancel(2);
+    var cancelled = harness.report(2);
+    defer cancelled.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome.cancelled, cancelled.outcome);
+    try std.testing.expectEqual(null, cancelled.event(0));
+
+    // The main request was never touched: it ends with its own reply.
+    harness.server.release(0);
+    const text = try main.finish(std.testing.io);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("The database tests passed.", text);
+    const requests = harness.server.waitFor(3);
+    try std.testing.expect(std.mem.find(u8, requests[0].body, "\"reasoning\":{\"effort\":\"high\"") != null);
+    try std.testing.expect(std.mem.find(u8, requests[1].body, "\"reasoning\":{\"effort\":\"low\"") != null);
+    try harness.expectNoGatewayRequest();
+}
+
+test "OpenAI Codex streamPrepared honors request deadline on connect and silent response head" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const test_server = @import("responses_test_server.zig");
+    const alloc = std.testing.allocator;
+    const Callbacks = struct {
+        fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const payload = "{\"model\":\"gpt-5.6-luna\",\"input\":[]}";
+
+    // Already-expired deadline stops before connecting to the server.
+    {
+        const server = try test_server.Server.start(alloc, std.testing.io, &.{.silent});
+        defer server.stop();
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var cancelled = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var callback_context: u8 = 0;
+        const expired = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+        const streamed = streamPrepared(alloc, .{
+            .credential = .{ .direct = .{ .secret_bytes = "token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+            .model = "gpt-5.6-luna",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .required,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = 16 * 1024,
+            .deadline = expired,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &callback_context, .emit_fn = Callbacks.ignore },
+            .admission = .{ .context = &callback_context, .admit_fn = Callbacks.admit },
+            .cancel_flag = &cancelled,
+        }, payload);
+        if (streamed) |ok| {
+            var owned = ok;
+            owned.deinit(alloc);
+            return error.TestExpectedTimeout;
+        } else |err| try std.testing.expectEqual(error.Timeout, err);
+        try std.testing.expectEqual(@as(usize, 0), server.received().len);
+    }
+
+    // Active deadline aborts a connected request whose response head stays silent.
+    {
+        const server = try test_server.Server.start(alloc, std.testing.io, &.{.silent});
+        defer server.stop();
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var cancelled = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var callback_context: u8 = 0;
+        const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(200),
+        });
+        const streamed = streamPrepared(alloc, .{
+            .credential = .{ .direct = .{ .secret_bytes = "token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+            .model = "gpt-5.6-luna",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .required,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = 16 * 1024,
+            .deadline = deadline,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &callback_context, .emit_fn = Callbacks.ignore },
+            .admission = .{ .context = &callback_context, .admit_fn = Callbacks.admit },
+            .cancel_flag = &cancelled,
+        }, payload);
+        if (streamed) |ok| {
+            var owned = ok;
+            owned.deinit(alloc);
+            return error.TestExpectedTimeout;
+        } else |err| try std.testing.expectEqual(error.Timeout, err);
+        try std.testing.expectEqual(@as(usize, 1), server.received().len);
+    }
 }

@@ -19,6 +19,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { ignoresFileModes } from "./file-modes";
+import { waitForPath } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -336,15 +338,6 @@ async function waitForReadyAndAdoptedFileIndex(
     await Bun.sleep(25);
   }
   throw new Error(`Timed out waiting for a ready and adopted ${count}-file index\n${last}`);
-}
-
-async function waitForFile(path: string): Promise<void> {
-  const started = Date.now();
-  while (Date.now() - started < TIMEOUT) {
-    if (existsSync(path)) return;
-    await Bun.sleep(25);
-  }
-  throw new Error(`Timed out waiting for ${path}`);
 }
 
 function traceGenerationNumbers(trace: string, fact: string): number[] {
@@ -1028,7 +1021,7 @@ describe("@ file picker", () => {
       const profileGoPath = process.env.FX_FILE_PICKER_PROFILE_GO;
       if (profileReadyPath && profileGoPath) {
         writeFileSync(profileReadyPath, `${targetPid}\n`);
-        await waitForFile(profileGoPath);
+        await waitForPath(profileGoPath, TIMEOUT);
       }
 
       type Snapshot = {
@@ -2960,18 +2953,22 @@ describe("glob_files and grep_files with the @ snapshot", () => {
       }
 
       // A save the file system refuses leaves no snapshot to reuse.
-      rmSync(saved);
-      chmodSync(fileIndexDir(current), 0o500);
-      try {
-        await launchFileIndex(current);
-        await waitForFileText(current.tracePath, "file index cache not saved");
-        await closeFileIndex();
-      } finally {
-        chmodSync(fileIndexDir(current), 0o700);
+      if (!ignoresFileModes()) {
+        rmSync(saved);
+        chmodSync(fileIndexDir(current), 0o500);
+        try {
+          await launchFileIndex(current);
+          await waitForFileText(current.tracePath, "file index cache not saved");
+          await closeFileIndex();
+        } finally {
+          chmodSync(fileIndexDir(current), 0o700);
+        }
+        expect(savedSnapshot(current)).toBeNull();
+        const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
+        expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
+      } else {
+        console.log("tui-file-picker: this process ignores file permissions, so the read-only snapshot save check skips");
       }
-      expect(savedSnapshot(current)).toBeNull();
-      const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
-      expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
     },
     120_000,
   );

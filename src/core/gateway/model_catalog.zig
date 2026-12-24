@@ -57,6 +57,8 @@ pub const Failure = struct {
     category: FailureCategory,
     http_status: ?std.http.Status = null,
     retryable: bool = false,
+    /// For /trace only. The category still decides fallback and the caller's error.
+    cause: ?anyerror = null,
 
     pub fn asError(self: Failure) error{
         AuthenticationRejected,
@@ -160,16 +162,24 @@ pub const ProviderResult = union(enum) {
     failure: Failure,
 };
 
-pub const FetchFn = *const fn (
+const FetchFn = *const fn (
     ?*anyopaque,
     Allocator,
     FetchInput,
 ) Allocator.Error!ProviderResult;
 
+/// Returns the owned name of the exact place a fetch for `endpoint` and
+/// `access` reads, or null to keep no copy of it.
+const CopyScopeFn = *const fn (Allocator, []const u8, credentials.CatalogAccess) Allocator.Error!?[]u8;
+
 pub const Provider = struct {
     /// When set, context must outlive every in-flight fetch and capability lookup.
     context: ?*anyopaque = null,
     fetch_fn: FetchFn,
+    /// Set when fx may keep a copy of this provider's catalog on disk, so the
+    /// next launch lists its models before its own fetch answers. The name it
+    /// returns keeps one place's copy from answering for another's.
+    copy_scope_fn: ?CopyScopeFn = null,
     /// Reads already-owned metadata without allocation, I/O, or waiting.
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
@@ -189,6 +199,13 @@ pub const Provider = struct {
     /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.
     pub fn fetch(self: Provider, alloc: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
         return self.fetch_fn(self.context, alloc, input);
+    }
+
+    /// The owned name of the place a fetch for `endpoint` and `access` reads,
+    /// or null when fx keeps no copy of this catalog.
+    pub fn copyScope(self: Provider, alloc: Allocator, endpoint: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+        const scope_fn = self.copy_scope_fn orelse return null;
+        return scope_fn(alloc, endpoint, access);
     }
 
     /// Null means lookup is unsupported, not that the model is unknown.
@@ -211,6 +228,29 @@ pub const Readiness = union(enum) {
     /// provider's program. Static text.
     unavailable: []const u8,
 };
+
+/// Prefer an exact id when the provider lists both spellings.
+pub fn findEntry(entries: []const ModelCatalogEntry, model: []const u8) ?*const ModelCatalogEntry {
+    var alternate: ?*const ModelCatalogEntry = null;
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.id, model)) return entry;
+        if (entry.alternate_id) |id| {
+            if (std.mem.eql(u8, id, model)) alternate = entry;
+        }
+    }
+    return alternate;
+}
+
+test "findEntry accepts an alternate id only for a listed model and prefers an exact match" {
+    const entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("canonical"), .model_type = @constCast("language"), .alternate_id = "alias" },
+        .{ .id = @constCast("alias"), .model_type = @constCast("language"), .alternate_id = "canonical" },
+    };
+    try std.testing.expectEqualStrings("canonical", findEntry(entries[0..1], "alias").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(entries[1..], "canonical").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(&entries, "alias").?.id);
+    try std.testing.expect(findEntry(&entries, "other") == null);
+}
 
 test "catalog capability lookup distinguishes unsupported and unknown without fetching" {
     const Fixture = struct {
@@ -396,11 +436,17 @@ fn traceCatalogLoadOutcome(
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
+    /// Another accepted id from the adapter's static table. Never owned.
+    alternate_id: ?[]const u8 = null,
     /// The catalog's display name, trimmed; null when the catalog has none.
     name: ?[]u8 = null,
     model_type: []u8,
     released: i64 = 0,
     has_tool_use: bool = false,
+    /// Whether the catalog lists the request parameters the model accepts
+    /// and `tools` is not one of them, so a request that offers tools fails.
+    /// Only AI Gateway's catalog lists them.
+    refuses_tools: bool = false,
     has_reasoning: bool = false,
     reasoning_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
     supports_fast_mode: bool = false,
@@ -477,10 +523,12 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
 
     var cloned = ModelCatalogEntry{
         .id = id,
+        .alternate_id = entry.alternate_id,
         .name = name,
         .model_type = model_type,
         .released = entry.released,
         .has_tool_use = entry.has_tool_use,
+        .refuses_tools = entry.refuses_tools,
         .has_reasoning = entry.has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = entry.supports_fast_mode,
@@ -594,7 +642,7 @@ const featured_picker_families = [_]FeaturedPickerFamily{
 /// The Gemini models fx leads with, in the order model lists show them:
 /// `google/<id>` on AI Gateway, and these ids on the Google route after its
 /// default model (`google_gemini_models.default_model`).
-pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
+pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen" };
 
 const gateway_google_prefix = "google/";
 
@@ -1118,13 +1166,14 @@ test "catalog fallback classification stays bounded across repeated cycles" {
     }
 }
 
-test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, before newer Google models" {
+test "picker curation shows Google's Neon, Carbon, Helium, Hydrogen in that order, before newer Google models" {
     const candidates = [_]ModelCatalogEntry{
         .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 1_788_307_200, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 1_791_849_600, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-helium"), .model_type = @constCast("language"), .released = 1_797_552_000, .has_tool_use = true },
         // A test name for a Google model newer than the lineup.
         .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
     };
@@ -1135,6 +1184,7 @@ test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, befor
     const expected = [_][]const u8{
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
+        "google/gemini-helium",
         "google/gemini-4-hydrogen",
         "google/gemini-3.8-flash",
         "google/gemini-4-argon",
@@ -1259,7 +1309,7 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("mistral/mistral-large-4", entries[5].id);
 }
 
-test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever their release dates" {
+test "catalog order leads Google's models with Neon, Carbon, Helium, Hydrogen whatever their release dates" {
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
@@ -1269,6 +1319,7 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-helium"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
         .{ .id = @constCast("google/gemma-4-31b-it"), .model_type = @constCast("language"), .released = 600, .has_tool_use = true },
     };
 
@@ -1280,6 +1331,7 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
         "openai/gpt-5",
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
+        "google/gemini-helium",
         "google/gemini-4-hydrogen",
         "google/gemini-2.5-pro",
         "xai/grok-4.7",

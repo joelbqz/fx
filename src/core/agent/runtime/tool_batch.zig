@@ -30,9 +30,7 @@ pub const StepBatchState = struct {
     observer: ?*observation.Observer = null,
     step_error_count: usize = 0,
     step_total_count: usize = 0,
-    step_had_writes: bool = false,
-    /// Whether a write or edit in this step changed a file. Unlike
-    /// `step_had_writes`, a write or edit that failed does not count.
+    /// Whether a write or edit in this step succeeded and changed a file.
     step_changed_files: bool = false,
     pending_user_suffix: std.ArrayList(ChatMessage) = .empty,
     /// What the step's tools told the model on their own, held until the step's
@@ -45,17 +43,12 @@ pub const StepBatchState = struct {
     stop_reason: ?[]const u8 = null,
     /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
     user_hooks: ?*runtime_user_hooks.TurnHooks = null,
-
-    pub fn allToolResultsFailed(self: StepBatchState) bool {
-        return self.step_total_count > 0 and self.step_error_count == self.step_total_count;
-    }
 };
 
-pub const ToolResultAccounting = struct {
+const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
     record_completion: bool = false,
-    mark_write: bool = false,
     status: ?types.PersistedToolStatus = null,
     /// The tool ran, so the user's post-tool hooks see this result.
     post_hook: bool = false,
@@ -76,6 +69,29 @@ pub fn appendAssistantToolCallStep(
     });
 }
 
+/// The tool message that gives the model `content`, the result of
+/// `tool_call`, the call that ran, which a toolbox run carries. Borrows
+/// `content` and `memory`; allocates in `arena`.
+pub fn toolResultMessage(
+    arena: Allocator,
+    tool_call: ToolCall,
+    content: []const u8,
+    memory: ?types.ToolResultMemory,
+    status: types.PersistedToolStatus,
+) !ChatMessage {
+    return .{
+        .role = .tool,
+        .content = content,
+        .tool_call_id = tool_call.id,
+        .tool_name = tool_call.calledName(),
+        .tool_result_status = status,
+        .tool_result_memory = memory,
+        .tool_result_created_at_ms = io_mod.milliTimestamp(),
+        .user_answer = try types.isUserAnswer(arena, tool_call.name, status, content),
+        .user_answer_source = try types.userAnswerSource(arena, tool_call.name, status, content, memory),
+    };
+}
+
 pub fn appendToolResultContent(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
@@ -88,9 +104,9 @@ pub fn appendToolResultContent(
 ) !void {
     if (accounting.increment_total) batch.step_total_count += 1;
     if (accounting.increment_error) batch.step_error_count += 1;
-    if (accounting.mark_write) batch.step_had_writes = true;
     var content = model_output;
     var result_memory = memory;
+    var hook_replaced = false;
     const result_status: types.PersistedToolStatus = accounting.status orelse
         if (accounting.increment_error) .failure else .success;
     // A post-tool hook sees the tool's own output and may replace it, before escalation.
@@ -102,6 +118,7 @@ pub fn appendToolResultContent(
                 debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
                 content = applied.output;
                 result_memory = null;
+                hook_replaced = true;
             }
         }
     }
@@ -120,18 +137,7 @@ pub fn appendToolResultContent(
             }
         }
     }
-    try within_turn_suffix.append(arena, .{
-        .role = .tool,
-        .content = content,
-        .tool_call_id = tool_call.id,
-        .tool_name = tool_call.calledName(),
-        .tool_result_status = result_status,
-        .tool_result_memory = result_memory,
-        .tool_result_created_at_ms = io_mod.milliTimestamp(),
-        // `tool_call` is the call that ran, which a toolbox run carries.
-        .user_answer = try types.isUserAnswer(arena, tool_call.name, result_status, content),
-        .stored_user_answer = types.isStoredUserAnswer(tool_call.name, result_status, result_memory),
-    });
+    try within_turn_suffix.append(arena, try toolResultMessage(arena, tool_call, content, result_memory, result_status));
     if (accounting.record_completion) {
         try runtime_interruption.recordCompletedToolName(arena, completed_tool_names, tool_call.name);
     }
@@ -139,6 +145,7 @@ pub fn appendToolResultContent(
         .call = tool_call,
         .output = content,
         .status = result_status,
+        .hook_replaced = hook_replaced,
     } });
 }
 
@@ -224,11 +231,9 @@ pub fn prepareParallelResult(
         &prepared.memory,
         execution.tool_result_memory,
     );
-    // The parallel run's attempts are deinitialized when this scope exits,
-    // but history keeps prepared.memory. ArenaAllocator.free genuinely
-    // reclaims most-recent and dedicated-chunk allocations, so the
-    // attempt-owned slices must be transferred into the history arena
-    // before that deinit runs.
+    // ParallelBatchScope releases `parallel_run_arena` when the parallel group
+    // exits, while history keeps `prepared.memory` on the turn arena. Transfer
+    // attempt-owned slices into `arena` before that batch arena is freed.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
     try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
     return prepared;
@@ -368,6 +373,7 @@ pub fn assembleParallelToolResults(
                 safe_tool_output,
                 null,
                 null,
+                step_ctx,
             );
         } else if (!parallel_status_terminalized[original_index]) {
             _ = try provisional_statuses.finishExecutedCall(
@@ -465,6 +471,7 @@ pub fn processCommittedFileResult(
     var prepared_memory = result_memory;
     prepared_memory.committed_file_presentation = runtime_execution_memory.captureCommittedFilePresentation(
         history_allocator,
+        presentation_allocator,
         handoff,
     ) catch |err| blk: {
         debug_trace.logf(
@@ -482,9 +489,11 @@ pub fn processCommittedFileResult(
     // already written, so nothing before the append below may return an error.
     var content = model_output;
     var message_memory: ?types.ToolResultMemory = prepared_memory;
+    var hook_replaced = false;
     if (batch.user_hooks) |user_hooks| {
         const applied = user_hooks.postToolResult(history_allocator, batch, tool_call, model_output, result_status == .success);
         if (applied.replaced) {
+            hook_replaced = true;
             // The saved copy of the tool's output is dropped, so resume cannot send the original.
             debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
             content = applied.output;
@@ -504,6 +513,7 @@ pub fn processCommittedFileResult(
         .call = tool_call,
         .output = content,
         .status = result_status,
+        .hook_replaced = hook_replaced,
     } });
     debug_trace.eventf(
         "tool",
@@ -603,7 +613,6 @@ pub fn processCommittedFileResult(
         .{ tool_call.id, tool_call.name, model_output.len },
     );
     batch.step_total_count += 1;
-    batch.step_had_writes = true;
     batch.step_changed_files = true;
     completed_tool_names.appendAssumeCapacity(committed_file_tool_name);
 }
@@ -634,7 +643,6 @@ pub fn appendOrdinaryExecutedResult(
         .{
             .increment_error = failed,
             .record_completion = true,
-            .mark_write = is_write,
             .status = runtime_execution_memory.persistedStatusForCurrentFxLocalResult(
                 execution.status,
                 model_output,
@@ -642,21 +650,6 @@ pub fn appendOrdinaryExecutedResult(
             .post_hook = true,
         },
     );
-}
-
-/// After a step that wrote files, asks the model to look over its changes. It
-/// is fx's own message, `recovery_prompt`, so a save of the turn keeps it where
-/// the request carried it and the next request starts with this one.
-pub fn appendReviewContinuationSuffix(
-    review_enabled: bool,
-    arena: Allocator,
-    within_turn_suffix: *std.ArrayList(ChatMessage),
-    batch: *const StepBatchState,
-) !void {
-    if (review_enabled and batch.step_had_writes) {
-        const review_prompt = "Review the changes you just made. Re-read any modified files and briefly note any issues (syntax errors, missing imports, logic bugs). If everything looks correct, say so.";
-        try within_turn_suffix.append(arena, .{ .role = .user, .content = review_prompt, .recovery_prompt = true });
-    }
 }
 
 test "appendPermissionFeedback marks typed approval feedback" {
@@ -898,4 +891,80 @@ test "malformed argument rejections never escalate through the identical failure
         try std.testing.expectEqualStrings(rejected_output, message.content.?);
     }
     try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+}
+
+test "prepareParallelResult copies tool images once and keeps store scratch off the turn arena" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const session_child_store = @import("../../session/session_child_store.zig");
+    const tool_image_display = @import("../../images/tool_image_display.zig");
+    const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+
+    const png = try tool_image_display.testPng(alloc, 320, 180, 64 * 1024);
+    defer alloc.free(png);
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, png);
+    const mime = try alloc.dupe(u8, "image/png");
+    defer alloc.free(mime);
+    const images = [_]types.ToolImage{.{ .data = encoded, .mime_type = mime }};
+    const call: ToolCall = .{ .id = "call_par_img", .name = "read_file", .arguments_json = "{\"path\":\"frame.png\"}" };
+    const execution: ToolExecutionResult = .{
+        .model_output = "<path>frame.png</path>",
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var saved_turn = TurnArena.init();
+    defer saved_turn.deinit();
+    const saved = try prepareParallelResult(
+        saved_turn.allocator(),
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
+            .session_child_capability = &capability,
+        },
+        tool_result_limits.min_configured_tool_result_bytes,
+        call,
+        execution,
+    );
+    try std.testing.expect(saved.memory.tool_image_handle != null);
+    try std.testing.expectEqual(@as(usize, 1), saved.memory.tool_images.len);
+    try std.testing.expect(saved.memory.tool_images[0].data.ptr != encoded.ptr);
+    try std.testing.expectEqualStrings(encoded, saved.memory.tool_images[0].data);
+    // Only the single arena copy of the image lands on the turn arena; store
+    // serialization scratch stays off the turn arena.
+    try std.testing.expect(saved_turn.requested_bytes < encoded.len + 4096);
+
+    // Without a session store, the inline image is still copied into the turn arena.
+    var unsaved_turn = TurnArena.init();
+    defer unsaved_turn.deinit();
+    const unsaved = try prepareParallelResult(
+        unsaved_turn.allocator(),
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
+        },
+        tool_result_limits.min_configured_tool_result_bytes,
+        call,
+        execution,
+    );
+    try std.testing.expect(unsaved.memory.tool_image_handle == null);
+    try std.testing.expectEqual(@as(usize, 1), unsaved.memory.tool_images.len);
+    try std.testing.expect(unsaved.memory.tool_images[0].data.ptr != encoded.ptr);
 }

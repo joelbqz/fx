@@ -8,6 +8,7 @@ const PackedRange = packed struct(u32) {
 };
 
 fn packedRangeCount(comptime source: []const unicode_data.Range) comptime_int {
+    @setEvalBranchQuota(10_000);
     const max_span: u21 = std.math.maxInt(u14);
     var count: usize = 0;
     for (source) |range| {
@@ -17,6 +18,7 @@ fn packedRangeCount(comptime source: []const unicode_data.Range) comptime_int {
 }
 
 fn packRanges(comptime source: []const unicode_data.Range) [packedRangeCount(source)]PackedRange {
+    @setEvalBranchQuota(10_000);
     const max_span: u21 = std.math.maxInt(u14);
     var encoded: [packedRangeCount(source)]PackedRange = undefined;
     var index: usize = 0;
@@ -41,6 +43,10 @@ const variation_bases = packRanges(&unicode_data.variation_bases);
 // three, checked as they are.
 const ambiguous_high_ranges = 3;
 const ambiguous_ranges = packRanges(unicode_data.ambiguous_ranges[0 .. unicode_data.ambiguous_ranges.len - ambiguous_high_ranges]);
+// The last Mn range is the Variation Selectors Supplement (U+E0100..U+E01EF),
+// checked directly above U+3FFFF.
+const combining_high_ranges = 1;
+const combining_ranges = packRanges(unicode_data.combining_ranges[0 .. unicode_data.combining_ranges.len - combining_high_ranges]);
 
 const RgiNode = packed struct(u32) {
     edge_start: u13,
@@ -180,6 +186,11 @@ pub const DisplayUnit = struct {
     cell_width: usize,
 };
 
+/// The most cells one unit takes: a wide character or an emoji sequence
+/// takes two, and `displayUnitAt` gives no unit more. So a row this wide or
+/// wider holds every unit.
+pub const max_cell_width: usize = 2;
+
 pub noinline fn visibleWidth(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
@@ -194,6 +205,40 @@ pub noinline fn visibleWidth(text: []const u8) usize {
 // Same as visibleWidth, but skips over ANSI escape sequences so callers can
 // measure the rendered cell width of text that already contains styling.
 pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
+    var scan: VisibleWidthScan = .{ .text = text };
+    while (scan.next()) |_| {}
+    return scan.width;
+}
+
+/// Reads `text` for `visibleWidthIgnoringAnsi` one escape sequence or display
+/// unit at a time, so a caller can count each step's bytes as work.
+pub const VisibleWidthScan = struct {
+    text: []const u8,
+    index: usize = 0,
+    /// The width of the text read so far.
+    width: usize = 0,
+
+    /// Reads the next escape sequence or display unit, and returns how many
+    /// bytes it read, or null at the end of the text.
+    pub fn next(self: *VisibleWidthScan) ?usize {
+        if (self.index >= self.text.len) return null;
+        const start = self.index;
+        if (self.text[start] == 0x1b) {
+            self.index = ansiSequenceEnd(self.text, start);
+        } else {
+            const unit = displayUnitAt(self.text, start);
+            self.width +|= unit.cell_width;
+            self.index += unit.byte_len;
+        }
+        return self.index - start;
+    }
+};
+
+/// Whether `text`, without its ANSI escape sequences, fits `max_width`
+/// columns: `visibleWidthIgnoringAnsi(text) <= max_width`. It stops at the
+/// first unit that does not fit, so it reads at most one unit past the
+/// columns, not the whole text.
+pub noinline fn fitsWidthIgnoringAnsi(text: []const u8, max_width: usize) bool {
     var width: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
@@ -202,10 +247,11 @@ pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
             continue;
         }
         const unit = displayUnitAt(text, i);
-        width +|= unit.cell_width;
+        if (unit.cell_width > max_width - width) return false;
+        width += unit.cell_width;
         i += unit.byte_len;
     }
-    return width;
+    return true;
 }
 
 // Returns the first variant whose visible width fits max_width, falling back
@@ -236,16 +282,35 @@ pub noinline fn prefixByWidth(text: []const u8, max_width: usize) []const u8 {
 // text that already carries styling bytes without the escape sequences eating
 // into the width budget.
 pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
+    return countedPrefixByWidthIgnoringAnsi(text, max_width, no_work) catch |err| switch (err) {};
+}
+
+/// The `work` of a plain scan: each plain scan is its counted form with this,
+/// so the two read the text the same way.
+const NoWork = struct {
+    pub fn consume(_: NoWork, _: usize) error{}!void {}
+};
+
+pub const no_work: NoWork = .{};
+
+/// `prefixByWidthIgnoringAnsi` that hands the bytes of each escape sequence
+/// and display unit it reads to `work.consume(bytes)`, which can end the scan
+/// with an error. So a caller can stop a long run of zero-width units, which
+/// take no width (`transcript_blocks`, R2.1).
+pub fn countedPrefixByWidthIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
     if (max_width == 0) return "";
 
     var width: usize = 0;
     var i: usize = 0;
     while (i < text.len) {
+        const step_start = i;
         if (text[i] == 0x1b) {
             i = ansiSequenceEnd(text, i);
+            try work.consume(i - step_start);
             continue;
         }
         const unit = displayUnitAt(text, i);
+        try work.consume(unit.byte_len);
         if (unit.cell_width > max_width - width) break;
         width += unit.cell_width;
         i += unit.byte_len;
@@ -260,38 +325,48 @@ pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
 /// stay out: a style or a link that opens for the text the cut leaves out
 /// does not reach the marker. When the whole text fits, it is the prefix.
 pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
+    return countedCutPrefixIgnoringAnsi(text, max_width, no_work) catch |err| switch (err) {};
+}
+
+/// `cutPrefixIgnoringAnsi` that hands the bytes it reads to `work`, as
+/// `countedPrefixByWidthIgnoringAnsi` does.
+pub fn countedCutPrefixIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
     if (max_width == 0) return "";
-    return cutPrefix(text, max_width, .keep);
+    return cutPrefix(text, max_width, .keep, work);
 }
 
 /// `text` without the sequences at its end, and the zero-width marks right
 /// after them, for a piece of a longer text that a marker follows: an opener
 /// there is for the text after the piece.
 pub fn withoutTrailingSequences(text: []const u8) []const u8 {
-    return cutPrefix(text, std.math.maxInt(usize), .drop);
+    return cutPrefix(text, std.math.maxInt(usize), .drop, no_work) catch |err| switch (err) {};
 }
 
 /// The prefix of `text` that fits in `max_width` columns, without the
 /// sequences of the first unit that does not fit. When every unit fits,
-/// `tail` says whether the sequences after the last one stay.
-fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }) []const u8 {
+/// `tail` says whether the sequences after the last one stay. The bytes it
+/// reads go to `work`.
+fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }, work: anytype) ![]const u8 {
     var width: usize = 0;
     var cut: usize = 0;
     while (cut < text.len) {
         var unit_start = cut;
         while (unit_start < text.len) {
             if (text[unit_start] == 0x1b) {
+                const sequence_start = unit_start;
                 unit_start = ansiSequenceEnd(text, unit_start);
+                try work.consume(unit_start - sequence_start);
                 continue;
             }
             // Only after a sequence: a mark right after a drawn unit is that
             // unit's.
-            const marks_end = if (unit_start > cut) zeroWidthMarksEnd(text, unit_start) else unit_start;
+            const marks_end = if (unit_start > cut) try countedZeroWidthMarksEnd(text, unit_start, work) else unit_start;
             if (marks_end == unit_start) break;
             unit_start = marks_end;
         }
         if (unit_start >= text.len) return if (tail == .keep) text else text[0..cut];
         const unit = displayUnitAt(text, unit_start);
+        try work.consume(unit.byte_len);
         if (unit.byte_len == 0 or unit.cell_width > max_width - width) break;
         width += unit.cell_width;
         cut = unit_start + unit.byte_len;
@@ -304,13 +379,98 @@ fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }) []co
 /// marks of it too, so they do not join what the caller draws next to the
 /// kept text.
 pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
+    return countedZeroWidthMarksEnd(text, start, no_work) catch |err| switch (err) {};
+}
+
+/// `zeroWidthMarksEnd` that hands the bytes of each unit it reads to `work`.
+fn countedZeroWidthMarksEnd(text: []const u8, start: usize, work: anytype) !usize {
     var end = start;
     while (end < text.len and text[end] != 0x1b) {
+        const unit = displayUnitAt(text, end);
+        try work.consume(unit.byte_len);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
+    }
+    return end;
+}
+
+/// Where the zero-width marks at `text[start..]` end: the ones that go with
+/// the character before them when a row draws it as `?` because it is wider
+/// than the row (`transcript_blocks.unitOnRow`). Such a row has one column
+/// for text, where a tab moves no column, so the terminal joins a mark after
+/// a tab to the character's cell, and the tabs before a mark go with the
+/// marks too. A mark is never ASCII, so a line break, a sequence,
+/// or a tab that no mark follows ends them.
+pub fn marksRunEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (true) {
+        var marks_start = end;
+        while (marks_start < text.len and text[marks_start] == '\t') marks_start += 1;
+        const marks_end = nonAsciiMarksEnd(text, marks_start);
+        if (marks_end == marks_start) return end;
+        end = marks_end;
+    }
+}
+
+/// Whether the marks that `marksRunEnd` ended at `end` can go on in the text
+/// that comes after `text`: only tabs follow them, so a mark that starts the
+/// next piece still goes with the character. A writer that takes a text in
+/// pieces carries this to the next piece.
+pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
+    for (text[end..]) |byte| if (byte != '\t') return false;
+    return true;
+}
+
+/// The end of the zero-width units at `text[start..]` that are not ASCII. It
+/// stops at the first ASCII byte, such as a tab, a line break, or an escape,
+/// without reading past it, so `marksRunEnd` reads each unit of a run once.
+pub fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len and text[end] >= 0x80) {
         const unit = displayUnitAt(text, end);
         if (unit.byte_len == 0 or unit.cell_width > 0) break;
         end += unit.byte_len;
     }
     return end;
+}
+
+test "the marks that go with a character drawn as ? read each unit of a long tab-separated run once" {
+    const alloc = std.testing.allocator;
+    const pairs = 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..pairs) |_| try text.appendSlice(alloc, "\t\u{301}");
+    const reads_before = unitReadsForTest();
+    try std.testing.expectEqual(text.items.len, marksRunEnd(text.items, 0));
+    try std.testing.expect(unitReadsForTest() - reads_before <= 2 * pairs + 2);
+}
+
+// At one column a tab moves no column, so the terminal joins a mark
+// after it to the cell before: tmux 3.6 draws `?\t\u{301}` as one `?` with
+// the accent.
+test "the marks that go with a character drawn as ? go on past a tab that a mark follows" {
+    const Case = struct { text: []const u8, end: usize, goes_on: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{301}\u{302}x", .end = 4, .goes_on = false },
+        .{ .text = "\t\u{301}x", .end = 3, .goes_on = false },
+        .{ .text = "\t\t\u{301}\t\u{302}x", .end = 7, .goes_on = false },
+        .{ .text = "\u{301}\t\t", .end = 2, .goes_on = true },
+        .{ .text = "\t", .end = 0, .goes_on = true },
+        .{ .text = "", .end = 0, .goes_on = true },
+        // A tab that no mark follows, a line break, a space, and a sequence
+        // end the marks.
+        .{ .text = "\tx", .end = 0, .goes_on = false },
+        .{ .text = "\u{301}\tx", .end = 2, .goes_on = false },
+        .{ .text = "\u{301}\n\u{302}", .end = 2, .goes_on = false },
+        .{ .text = "\t \u{301}", .end = 0, .goes_on = false },
+        .{ .text = "\t\x1b[1m\u{301}", .end = 0, .goes_on = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const end = marksRunEnd(case.text, 0);
+        try std.testing.expectEqual(case.end, end);
+        try std.testing.expectEqual(case.goes_on, marksRunGoesOn(case.text, end));
+    }
 }
 
 /// The end of `text` that fits `max_width` columns. A cut leaves out the
@@ -377,18 +537,18 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     }
 
     const rgi_len = matchRgiSequence(text, index);
-    if (rgi_len != 0) return .{ .byte_len = rgi_len, .cell_width = 2 };
+    if (rgi_len != 0) return .{ .byte_len = rgi_len, .cell_width = max_cell_width };
 
     const first = decodeNextRune(text, index);
     const next_index = index + first.len;
     if (next_index < text.len and isInRanges(first.codepoint, &variation_bases)) {
         const selector = decodeNextRune(text, next_index);
         if (selector.codepoint == 0xfe0e) {
-            const cell_width: usize = if (isInRanges(first.codepoint, &wide_ranges)) 2 else 1;
+            const cell_width: usize = if (isInRanges(first.codepoint, &wide_ranges)) max_cell_width else 1;
             return .{ .byte_len = first.len + selector.len, .cell_width = cell_width };
         }
         if (selector.codepoint == 0xfe0f) {
-            return .{ .byte_len = first.len + selector.len, .cell_width = 2 };
+            return .{ .byte_len = first.len + selector.len, .cell_width = max_cell_width };
         }
     }
 
@@ -401,7 +561,7 @@ fn isKeycapBase(byte: u8) bool {
 
 /// The most bytes `displayUnitAt` reads for one unit: the longest RGI emoji
 /// sequence, at four bytes a codepoint.
-pub const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
+const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
 
 /// The end of the units of `text` that no text after it can change. A text
 /// handed over in pieces is measured in pieces: when the next piece starts
@@ -459,8 +619,54 @@ noinline fn runeWidth(codepoint: u21) usize {
     if (codepoint < 32 or (codepoint >= 0x7f and codepoint < 0xa0)) return 0;
     if (isZeroWidthContinuation(codepoint)) return 0;
     if (isInRanges(codepoint, &wide_ranges) or
-        isInRanges(codepoint, &emoji_presentation_ranges)) return 2;
+        isInRanges(codepoint, &emoji_presentation_ranges)) return max_cell_width;
     return 1;
+}
+
+// A row `max_cell_width` columns wide
+// skips the check for a unit wider than itself, so no unit may be wider.
+test "no character, variation, or emoji sequence is wider than max_cell_width" {
+    // Each scalar alone, and with what can join it into one unit: text or
+    // emoji presentation, a keycap mark, a joiner, or a skin tone.
+    const joiners = [_][]const u8{ "", "\u{fe0e}", "\u{fe0f}", "\u{20e3}", "\u{200d}", "\u{1f3fb}" };
+    var buffer: [8]u8 = undefined;
+    var codepoint: u21 = 0;
+    while (codepoint <= 0x10ffff) : (codepoint += 1) {
+        if (codepoint >= 0xd800 and codepoint <= 0xdfff) continue;
+        errdefer std.debug.print("U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(runeWidth(codepoint) <= max_cell_width);
+        const len = try std.unicode.utf8Encode(codepoint, &buffer);
+        for (joiners) |joiner| {
+            @memcpy(buffer[len..][0..joiner.len], joiner);
+            try std.testing.expect(displayUnitAt(buffer[0 .. len + joiner.len], 0).cell_width <= max_cell_width);
+        }
+    }
+    // Every RGI emoji sequence, from the trie `matchRgiSequence` reads.
+    var sequence: [max_unit_bytes]u8 = undefined;
+    var sequences: usize = 0;
+    if (rgiSequenceThatDoesNotFit(0, &sequence, 0, &sequences)) |misfit| {
+        std.debug.print("RGI sequence {f}\n", .{std.zig.fmtString(misfit)});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(sequences > 0);
+}
+
+/// The first RGI sequence that ends at or below trie node `node_index` and is
+/// not one unit at most `max_cell_width` wide, or null. `sequence` holds the
+/// first `len` bytes of the path to the node, and `sequences` counts the
+/// sequences checked.
+fn rgiSequenceThatDoesNotFit(node_index: u32, sequence: []u8, len: usize, sequences: *usize) ?[]const u8 {
+    const node = unicode_data.rgi_trie_nodes[node_index];
+    if (node.terminal) {
+        sequences.* += 1;
+        const unit = displayUnitAt(sequence[0..len], 0);
+        if (unit.byte_len != len or unit.cell_width > max_cell_width) return sequence[0..len];
+    }
+    for (unicode_data.rgi_trie_edges[node.edge_start..][0..node.edge_len]) |edge| {
+        const codepoint_len = std.unicode.utf8Encode(edge.codepoint, sequence[len..]) catch return sequence[0..len];
+        if (rgiSequenceThatDoesNotFit(edge.child, sequence, len + codepoint_len, sequences)) |misfit| return misfit;
+    }
+    return null;
 }
 
 /// Returns whether width `w` at one-based `col` exceeds `cols` under DECAWM-OFF.
@@ -552,6 +758,35 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
 }
 
+/// Whether the escape at `bytes[start..end]`, where `end` is
+/// `ansiSequenceEnd(bytes, start)`, is whole: a later byte cannot make it
+/// longer. One that ends with `bytes` before its final byte or terminator,
+/// such as a lone ESC, `ESC [ 3`, or an OSC with no BEL or ST, is not, so a
+/// reader that gets text in chunks holds it for the next chunk.
+pub fn ansiSequenceComplete(bytes: []const u8, start: usize, end: usize) bool {
+    if (end <= start + 1) return false;
+    if (start + 1 >= bytes.len) return false;
+    const kind = bytes[start + 1];
+    if (kind == '[') {
+        if (end <= start + 2) return false;
+        const last = bytes[end - 1];
+        return last >= '@' and last <= '~';
+    }
+    if (kind == ']') {
+        if (end <= start + 2) return false;
+        const last = bytes[end - 1];
+        if (last == 0x07) return true;
+        if (end >= start + 4 and bytes[end - 2] == 0x1b and last == '\\') return true;
+        return false;
+    }
+    // ESC ( B is whole at its final byte. One that a byte cut short,
+    // with more bytes after it, cannot grow.
+    if (isEscapeIntermediate(kind)) {
+        return end < bytes.len or isEscapeFinal(bytes[end - 1]);
+    }
+    return end == start + 2;
+}
+
 /// An escape sequence is ESC, then any intermediate bytes, then one final
 /// byte (ECMA-35), as in ESC ( B.
 pub fn isEscapeIntermediate(byte: u8) bool {
@@ -562,7 +797,7 @@ pub fn isEscapeFinal(byte: u8) bool {
     return byte >= 0x30 and byte <= 0x7e;
 }
 
-pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
+noinline fn previousRuneStart(text: []const u8, end: usize) usize {
     if (end == 0) return 0;
     var i = end - 1;
     while (i > 0 and (text[i] & 0b1100_0000) == 0b1000_0000) : (i -= 1) {}
@@ -572,55 +807,74 @@ pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
 pub noinline fn statusPrefixEnd(label: []const u8) usize {
     if (label.len == 0) return 0;
     const first = displayUnitAt(label, 0);
-    if (first.byte_len == 0 or first.byte_len >= label.len) return 0;
+    // A unit that draws no cell, such as an escape, is no status mark.
+    if (first.byte_len == 0 or first.byte_len >= label.len or first.cell_width == 0) return 0;
     return if (label[first.byte_len] == ' ') first.byte_len + 1 else 0;
 }
 
 pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
-    const prefix = prefixByWidthIgnoringAnsi(text, max_width);
+    return countedWrapCutIgnoringAnsi(text, max_width, no_work) catch |err| switch (err) {};
+}
+
+/// `wrapCutIgnoringAnsi` that hands the bytes it reads to `work`, as
+/// `countedPrefixByWidthIgnoringAnsi` does.
+pub fn countedWrapCutIgnoringAnsi(text: []const u8, max_width: usize, work: anytype) ![]const u8 {
+    const prefix = try countedPrefixByWidthIgnoringAnsi(text, max_width, work);
     if (prefix.len == text.len) return prefix;
     // A cut right before a space keeps the whole word before it, without the
     // spaces between that word and the cut. The prefix takes every escape and
     // every tab (a tab has no width) before the next visible byte, so only a
     // space can come right after it.
-    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix);
+    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix, work);
 
     var last_space: ?usize = null;
     var index: usize = 0;
     while (index < prefix.len) {
+        const step_start = index;
         // A space inside an escape, such as an OSC 8 URL, is not a break.
         if (prefix[index] == 0x1b) {
             index = ansiSequenceEnd(prefix, index);
+            try work.consume(index - step_start);
             continue;
         }
         const unit = displayUnitAt(prefix, index);
         if (prefix[index] == ' ' or prefix[index] == '\t') last_space = index;
         index += unit.byte_len;
+        try work.consume(unit.byte_len);
     }
     if (last_space) |space_index| {
         // The spaces before that space stay off the line too.
-        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index]);
+        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index], work);
     }
     return prefix;
 }
 
 /// `line` without the spaces and tabs at its end, while something visible is
 /// left. A line of only spaces, even after an escape, keeps them, so it still
-/// takes its columns. A space before an escape at the end stays.
-fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
-    const kept = withoutSpacesAtEnd(line);
-    return if (visibleWidthIgnoringAnsi(kept) > 0) kept else line;
+/// takes its columns. A space before an escape at the end stays. The bytes it
+/// reads go to `work`.
+fn withoutBreakSpacesAtEnd(line: []const u8, work: anytype) ![]const u8 {
+    const kept = try countedWithoutSpacesAtEnd(line, work);
+    var scan: VisibleWidthScan = .{ .text = kept };
+    while (scan.next()) |read| try work.consume(read);
+    return if (scan.width > 0) kept else line;
 }
 
 /// `text` without the spaces and tabs at its end. A space or a tab that is
 /// part of a sequence, such as the last byte of `ESC` and a tab or a space
 /// in an OSC 8 URL, is not at the end of the text: the sequence stays whole.
 pub fn withoutSpacesAtEnd(text: []const u8) []const u8 {
+    return countedWithoutSpacesAtEnd(text, no_work) catch |err| switch (err) {};
+}
+
+/// `withoutSpacesAtEnd` that hands the bytes of each step to `work`.
+fn countedWithoutSpacesAtEnd(text: []const u8, work: anytype) ![]const u8 {
     var kept: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
         const sequence = text[index] == 0x1b;
         const next = if (sequence) ansiSequenceEnd(text, index) else index + @max(displayUnitAt(text, index).byte_len, 1);
+        try work.consume(next - index);
         const space = !sequence and next - index == 1 and (text[index] == ' ' or text[index] == '\t');
         if (!space) kept = next;
         index = next;
@@ -634,40 +888,188 @@ pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
     return text[index..];
 }
 
+/// Whether `text` holds a zero-width character, such as a joiner or a
+/// combining mark, and nothing else but break spaces and tabs, so a row of
+/// it draws no cell of its own. Text with an escape sequence is not.
+pub fn onlyZeroWidthCharacters(text: []const u8) bool {
+    var zero_width = false;
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == ' ' or byte == '\t') {
+            index += 1;
+            continue;
+        }
+        if (byte == 0x1b) return false;
+        const unit = displayUnitAt(text, index);
+        if (unit.byte_len == 0 or unit.cell_width > 0) return false;
+        zero_width = true;
+        index += unit.byte_len;
+    }
+    return zero_width;
+}
+
+/// How many bytes at the start of `line`, a whole line from a row's start,
+/// are rows of only zero-width characters when `wrapCutIgnoringAnsi` cuts it
+/// into rows of `columns`, with the break spaces after them. A break can
+/// leave such characters alone, such as a combining mark between two spaces.
+/// tmux 3.6 draws such a character on the space before it, which the wrap
+/// drops at the break, so the characters go with that break and make no row
+/// of their own. A line of only such characters keeps its last
+/// row, as an empty line keeps its row.
+pub fn zeroWidthRowsLenAtLineStart(line: []const u8, columns: usize) usize {
+    return zeroWidthRows(line, columns).len;
+}
+
+/// `zeroWidthRowsLenAtLineStart` for `rest`, the line after a break: a rest
+/// of only zero-width characters goes with the break too.
+pub fn zeroWidthRowsLenAfterBreak(rest: []const u8, columns: usize) usize {
+    const rows = zeroWidthRows(rest, columns);
+    return if (rows.only) rest.len else rows.len;
+}
+
+const ZeroWidthRows = struct {
+    /// The rows of only zero-width characters before the first row that
+    /// draws a cell, with the break spaces after each; when every row holds
+    /// only such characters, all but the last.
+    len: usize,
+    /// Whether every row holds only such characters.
+    only: bool,
+};
+
+fn zeroWidthRows(text: []const u8, columns: usize) ZeroWidthRows {
+    var skipped: usize = 0;
+    while (skipped < text.len) {
+        const row = wrapCutIgnoringAnsi(text[skipped..], columns);
+        if (!onlyZeroWidthCharacters(row)) return .{ .len = skipped, .only = false };
+        const after = trimBreakWhitespace(text[skipped + row.len ..]);
+        if (after.len == 0) return .{ .len = skipped, .only = true };
+        skipped = text.len - after.len;
+    }
+    return .{ .len = skipped, .only = false };
+}
+
+test "the rows of only zero-width characters that a break leaves alone make no row" {
+    // A mark or a zero-width space between two break spaces.
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAtLineStart("\u{301} cd", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{200b} ".len), zeroWidthRowsLenAfterBreak("\u{301} \u{200b} cd", 2));
+    // A row with a cell, or one that a zero-width character starts before
+    // its text with no break, stays.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("ab cd", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\u{301}cd", 2));
+    // After a break, a rest of only such characters goes with the break; a
+    // line of only them keeps its last row.
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLenAfterBreak("\u{301}", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301}", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLenAtLineStart("\u{301}  \u{302}", 1));
+    // An escape draws no cell, but it is no zero-width character.
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b[1m\u{301}"));
+    try std.testing.expect(!onlyZeroWidthCharacters(" \t"));
+    try std.testing.expect(onlyZeroWidthCharacters(" \u{301}\t"));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\x1b[1m\u{301} cd", 2));
+}
+
+test "each guard of the zero-width row rule has a case that fails without it" {
+    // An escape draws no cell, and it is a control character of no width,
+    // but it starts a sequence, so it is no zero-width character, alone or
+    // before a mark.
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b\u{301}"));
+    try std.testing.expect(!onlyZeroWidthCharacters(" \x1b \u{301} "));
+    // A character with a cell makes a row of its own, wherever it is.
+    try std.testing.expect(!onlyZeroWidthCharacters("a"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{301}a"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{301} \u{65e5}"));
+    // Nothing, or only break spaces, holds no zero-width character.
+    try std.testing.expect(!onlyZeroWidthCharacters(""));
+    try std.testing.expect(!onlyZeroWidthCharacters("  \t "));
+    try std.testing.expect(onlyZeroWidthCharacters("\t\u{200d}"));
+
+    // Nothing to skip.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("", 2));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("", 2));
+    // A row of no columns holds nothing, so nothing is skipped.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\u{301} cd", 0));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301} cd", 0));
+    // The skip stops at the first row that draws a cell, after one row or
+    // more, and takes the break spaces after each row it skips.
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAtLineStart("\u{301} ab \u{302} cd", 2));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{302}\t".len), zeroWidthRowsLenAfterBreak("\u{301} \u{302}\tab", 1));
+    // A mark that a cut leaves alone before a character too wide for the
+    // row goes too, and the wide character stays.
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLenAtLineStart("\u{301}\u{65e5}", 1));
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLenAfterBreak("\u{301} \u{65e5}", 1));
+    // A whole line of only such rows keeps its last row, and one that fits
+    // in a row keeps it whole; after a break, they all go.
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLenAtLineStart("\u{301}  \u{302}", 1));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAtLineStart("\u{301} \u{302}", 1));
+    try std.testing.expectEqual(@as(usize, "\u{301}  \u{302}".len), zeroWidthRowsLenAfterBreak("\u{301}  \u{302}", 1));
+}
+
 fn isCombining(codepoint: u21) bool {
-    return (codepoint >= 0x0300 and codepoint <= 0x036f) or
-        (codepoint >= 0x1ab0 and codepoint <= 0x1aff) or
-        (codepoint >= 0x1dc0 and codepoint <= 0x1dff) or
-        (codepoint >= 0x20d0 and codepoint <= 0x20ff) or
-        (codepoint >= 0xfe20 and codepoint <= 0xfe2f) or
-        (codepoint >= 0xfe00 and codepoint <= 0xfe0f);
+    if (codepoint < 0x0300) return false;
+    for (unicode_data.combining_ranges[unicode_data.combining_ranges.len - combining_high_ranges ..]) |range| {
+        if (codepoint >= range.first and codepoint <= range.last) return true;
+    }
+    return isInRanges(codepoint, &combining_ranges);
+}
+
+/// Format characters, General_Category Cf in Unicode 17.0's
+/// DerivedGeneralCategory.txt (such as soft hyphen U+00AD, Arabic format
+/// controls, Mongolian vowel separator U+180E, and bidi/tag controls).
+/// One owner shared by display width (where every Cf except U+00AD takes zero
+/// cells) and link-address validation (`RULES.md` R1.8).
+pub fn isFormatCodepoint(codepoint: u21) bool {
+    return switch (codepoint) {
+        0x00ad,
+        0x0600...0x0605,
+        0x061c,
+        0x06dd,
+        0x070f,
+        0x0890...0x0891,
+        0x08e2,
+        0x180e,
+        0x200b...0x200f,
+        0x202a...0x202e,
+        0x2060...0x2064,
+        0x2066...0x206f,
+        0xfeff,
+        0xfff9...0xfffb,
+        0x110bd,
+        0x110cd,
+        0x13430...0x1343f,
+        0x1bca0...0x1bca3,
+        0x1d173...0x1d17a,
+        0xe0001,
+        0xe0020...0xe007f,
+        => true,
+        else => false,
+    };
+}
+
+fn isHangulJamoContinuation(codepoint: u21) bool {
+    return (codepoint >= 0x1160 and codepoint <= 0x11ff) or
+        (codepoint >= 0xd7b0 and codepoint <= 0xd7c6) or
+        (codepoint >= 0xd7cb and codepoint <= 0xd7fb);
 }
 
 fn isZeroWidthContinuation(codepoint: u21) bool {
     return isCombining(codepoint) or
-        isInRanges(codepoint, &emoji_modifier_ranges) or
-        codepoint == 0x061c or
-        codepoint == 0x200c or
-        codepoint == 0x200d or
-        (codepoint >= 0x200b and codepoint <= 0x200f) or
-        (codepoint >= 0x202a and codepoint <= 0x202e) or
-        (codepoint >= 0x2060 and codepoint <= 0x206f) or
-        codepoint == 0xfeff or
-        (codepoint >= 0xe0001 and codepoint <= 0xe007f) or
-        (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
+        isHangulJamoContinuation(codepoint) or
+        (isFormatCodepoint(codepoint) and codepoint != 0x00ad);
 }
 
 /// True when the code point at `index` joins the one before it into one
 /// shown character, so a word piece that ends at `index` is not finished:
 /// a zero-width mark, a ZWJ sequence, a kana voiced mark, a conjoining
-/// Hangul vowel or final, or the second half of a flag. A run of flags may
-/// count as joined when it is not, which only holds a flag back longer.
+/// Hangul vowel or final, an RGI emoji skin-tone modifier, or the second
+/// half of a flag. A run of flags may count as joined when it is not, which
+/// only holds a flag back longer.
 pub fn joinsPrevious(text: []const u8, index: usize) bool {
     if (index == 0 or index >= text.len) return false;
     const next = decodeNextRune(text, index).codepoint;
     if (isZeroWidthContinuation(next)) return true;
-    if (next == 0x3099 or next == 0x309a) return true;
-    if ((next >= 0x1160 and next <= 0x11ff) or (next >= 0xd7b0 and next <= 0xd7ff)) return true;
+    if (isInRanges(next, &emoji_modifier_ranges) and mayBeInsideEmojiSequence(text, index)) return true;
     var start = index - 1;
     while (start > 0 and index - start < 4 and text[start] & 0xc0 == 0x80) start -= 1;
     const previous = decodeNextRune(text, start).codepoint;
@@ -815,14 +1217,30 @@ fn isWordPieceWhitespace(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
 
-pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool) usize {
+/// The end of the word piece at `start`, with the whitespace after it. A
+/// piece ends at whitespace or before a character two or more cells wide,
+/// which is a piece of its own. The bytes of an ANSI escape sequence count
+/// as text.
+pub fn nextWordPieceEnd(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .text);
+}
+
+/// `nextWordPieceEnd` for text with ANSI escape sequences in it: a sequence
+/// takes no cell, and a piece never ends inside one.
+pub fn nextWordPieceEndIgnoringAnsi(bytes: []const u8, start: usize) usize {
+    return wordPieceEnd(bytes, start, .ignored);
+}
+
+const AnsiEscapes = enum { text, ignored };
+
+fn wordPieceEnd(bytes: []const u8, start: usize, escapes: AnsiEscapes) usize {
     if (start >= bytes.len) return bytes.len;
     var i = start;
     var saw_visible = false;
 
     while (i < bytes.len) {
         const byte = bytes[i];
-        if (skip_ansi_escapes and byte == 0x1b) {
+        if (escapes == .ignored and byte == 0x1b) {
             const end = ansiSequenceEnd(bytes, i);
             i = if (end > i) end else i + 1;
             continue;
@@ -830,7 +1248,7 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
         if (isWordPieceWhitespace(byte)) break;
         if (byte < 0x80) {
             const unit = displayUnitAt(bytes, i);
-            if (unit.cell_width == 2) {
+            if (unit.cell_width > 1) {
                 if (!saw_visible) i += unit.byte_len;
                 break;
             }
@@ -845,7 +1263,7 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
         };
         if (i + seq_len > bytes.len) return bytes.len;
         const unit = displayUnitAt(bytes, i);
-        if (unit.cell_width == 2) {
+        if (unit.cell_width > 1) {
             if (!saw_visible) i += unit.byte_len;
             break;
         }
@@ -898,6 +1316,7 @@ test "packed display ranges preserve every scalar classification" {
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.emoji_modifier_ranges), isInRanges(codepoint, &emoji_modifier_ranges));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.variation_bases), isInRanges(codepoint, &variation_bases));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.ambiguous_ranges), isAmbiguousWidth(codepoint));
+        try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.combining_ranges), isCombining(codepoint));
     }
 }
 
@@ -947,8 +1366,6 @@ test "visibleWidth counts emoji as two cells" {
 }
 
 test "visibleWidth counts the Arabic letter mark as no cell, like the other bidi marks" {
-    // The deep review of #4645: U+061C took a cell, so text after it was
-    // measured one column too wide.
     try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{061c}b"));
     try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{200e}b"));
     // Its neighbours are Arabic punctuation, which takes a cell.
@@ -959,6 +1376,53 @@ test "visibleWidthIgnoringAnsi skips CSI sequences" {
     try std.testing.expectEqual(@as(usize, 5), visibleWidthIgnoringAnsi("\x1b[1mhello\x1b[22m"));
     try std.testing.expectEqual(@as(usize, 3), visibleWidthIgnoringAnsi("\x1b[48;5;236mfoo\x1b[49m"));
     try std.testing.expectEqual(@as(usize, 7), visibleWidthIgnoringAnsi("\x1b[1mEnfoque\x1b[22m"));
+}
+
+// The fit check takes the place of a whole-text measure, so it must
+// give the same answer for every text and width, at no columns too.
+test "fitsWidthIgnoringAnsi answers as the whole-text width does" {
+    const texts = [_][]const u8{
+        "",
+        "\x1b[1m\x1b[22m",
+        "\u{301}\u{200b}",
+        "\x1b[2m\u{301}\x1b[22m",
+        "hello",
+        "\x1b[1mhello\x1b[22m world",
+        "\u{65e5}\u{672c}a",
+        "a\u{65e5}",
+        "\u{1f469}\u{200d}\u{1f4bb}x",
+        "1\u{fe0f}\u{20e3}",
+        "e\u{301}e\u{301}",
+        "\xff\xfe a \xc3",
+        "ab\x1b[",
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+        "a\x00b\x07c\x7f",
+        "\tab\tc",
+        "one\ntwo",
+    };
+    for (texts) |text| {
+        const width = visibleWidthIgnoringAnsi(text);
+        for (0..width + 3) |max_width| {
+            errdefer std.debug.print("text {f} max_width {d}\n", .{ std.zig.fmtString(text), max_width });
+            try std.testing.expectEqual(width <= max_width, fitsWidthIgnoringAnsi(text, max_width));
+        }
+        try std.testing.expect(fitsWidthIgnoringAnsi(text, std.math.maxInt(usize)));
+    }
+}
+
+test "fitsWidthIgnoringAnsi reads a long text only up to the columns" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, &reads) |words, *read| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..words) |_| try text.appendSlice(alloc, "\x1b[1mword\x1b[22m ");
+        const before = unitReadsForTest();
+        try std.testing.expect(!fitsWidthIgnoringAnsi(text.items, 20));
+        read.* = unitReadsForTest() - before;
+    }
+    try std.testing.expectEqual(reads[0], reads[1]);
+    try std.testing.expect(reads[0] <= 21);
 }
 
 test "shouldWrapAt is strictly overflow-based" {
@@ -1197,6 +1661,13 @@ test "statusPrefixEnd detects a leading status rune and space" {
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("error text"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("▲"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd(""));
+    // A first unit that draws no cell,
+    // such as the escape of an `ESC SP` sequence, is no status mark, and
+    // taking it would split the sequence.
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b  bcd"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b ?x yz"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\u{200d} joined"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\t tabbed"));
 }
 
 test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
@@ -1213,9 +1684,9 @@ test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
 }
 
 test "wrapCutIgnoringAnsi keeps whole a sequence that ends in a space or a tab" {
-    // From #4741's review: the trim of the spaces before a break took the
-    // tab off `ESC` and a tab, and the space and the tab off `ESC`, a
-    // space, and a tab, which left the line inside the sequence.
+    // The trim of the spaces before a break never takes the tab off `ESC`
+    // and a tab, or the space and the tab off `ESC`, a space, and a tab,
+    // which would leave the line inside the sequence.
     // At 3 columns the sequence after the space is inside the cut.
     const Case = struct { text: []const u8, width: usize, visible: usize };
     for ([_]Case{
@@ -1408,7 +1879,7 @@ test "fuzz display unit boundaries" {
             "ab\x1b\t cd",
             "ab\x1b \t cd",
             "ab\x1b[1m\u{0301}",
-            // FXC-3703: a long unit that starts 33 to 40 bytes before the end
+            // A long unit that starts 33 to 40 bytes before the end
             // of a run of non-ASCII text, so the cuts inside it fall where
             // `finalUnitsEnd` must hold it back. A forward bound k bytes short
             // hands it on when it is longer than `max_unit_bytes - k` bytes:
@@ -1419,6 +1890,8 @@ test "fuzz display unit boundaries" {
             "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F1EF}\u{1F1F5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{e9} tl\n",
             "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\u{65e5}\u{65e5}\u{e9} tl\n",
             "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F469}\u{1F3FB}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}\u{1F3FC}\u{65e5}\u{e9} tl\n",
+            "か\u{3099}き\u{3099}は\u{309a}\u{1100}\u{1161}\u{11a8}\u{1100}\u{d7b0}\u{d7cb}\u{ac00}\u{d7cb}",
+            "م\u{064e}\u{0600}\u{06dd}ש\u{05b8}\u{05c1}ผ\u{0e39}\u{0e49}a\u{180e}\u{fff9}\u{1f3fb}\u{1f44d}\u{1f3fb}",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1442,7 +1915,7 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         const unit = displayUnitAt(text, index);
         try std.testing.expect(unit.byte_len > 0);
         try std.testing.expect(unit.byte_len <= text.len - index);
-        try std.testing.expect(unit.cell_width <= 2);
+        try std.testing.expect(unit.cell_width <= max_cell_width);
         try std.testing.expectEqual(unit, displayUnitAt(text, index));
         expected_width +|= unit.cell_width;
         index += unit.byte_len;
@@ -1460,8 +1933,24 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         const suffix = suffixByWidth(text, budget);
         try std.testing.expect(isDisplayUnitBoundary(text, prefix.len));
         try std.testing.expect(isDisplayUnitBoundary(text, text.len - suffix.len));
-        try std.testing.expect(visibleWidth(prefix) <= budget);
-        try std.testing.expect(visibleWidth(suffix) <= budget);
+        const prefix_width = visibleWidth(prefix);
+        const suffix_width = visibleWidth(suffix);
+        try std.testing.expect(prefix_width <= budget);
+        try std.testing.expect(suffix_width <= budget);
+        try std.testing.expect(prefix_width <= expected_width);
+        try std.testing.expect(suffix_width <= expected_width);
+        // Cutting after a non-empty prefix must keep trailing zero-width
+        // combining/format/jamo marks attached to their base rather than
+        // stranding them at the start of the remainder.
+        if (prefix.len > 0 and prefix.len < text.len) {
+            const next_cp = decodeNextRune(text, prefix.len).codepoint;
+            try std.testing.expect(!isZeroWidthContinuation(next_cp));
+        }
+        // Cutting a suffix must not begin on a stranded zero-width mark.
+        if (suffix.len > 0 and suffix.len < text.len) {
+            const start_cp = decodeNextRune(suffix, 0).codepoint;
+            try std.testing.expect(!isZeroWidthContinuation(start_cp));
+        }
     }
 
     // A cut that a marker follows draws the same columns as the plain prefix
@@ -1637,13 +2126,14 @@ fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
 
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, false));
-    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, true));
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len));
+    try std.testing.expectEqual(text.len, nextWordPieceEndIgnoringAnsi(text, text.len));
 
-    for ([_]bool{ false, true }) |skip_ansi| {
+    inline for (.{ .{ nextWordPieceEnd, false }, .{ nextWordPieceEndIgnoringAnsi, true } }) |case| {
+        const pieceEnd, const skip_ansi = case;
         var pos: usize = 0;
         while (pos < text.len) {
-            const end = nextWordPieceEnd(text, pos, skip_ansi);
+            const end = pieceEnd(text, pos);
             try std.testing.expect(end > pos and end <= text.len);
             try std.testing.expect(isValidUtf8Boundary(text, end));
             if (skip_ansi) {
@@ -1678,4 +2168,84 @@ test "minimized RGI DAFSA matches original Unicode trie on every node and edge" 
         }
     };
     try Check.walk(0, rgi_data.root);
+}
+
+test "combining marks across scripts and Hangul jamo continuations take zero width" {
+    // Decomposed kana voiced/semi-voiced marks and CJK tone marks carry East
+    // Asian Width W in EastAsianWidth.txt, yet are Unicode Mn nonspacing marks.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("か\u{3099}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("は\u{309a}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("中\u{302a}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("中\u{302d}"));
+    try std.testing.expectEqual(@as(usize, 10), visibleWidth("か\u{3099}き\u{3099}く\u{3099}け\u{3099}こ\u{3099}"));
+
+    // Non-Latin Mn and Me combining marks take zero cells.
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("ב\u{05b0}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("ب\u{064e}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("क\u{093c}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("ก\u{0e31}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("а\u{0488}"));
+
+    // Hangul conjoining Jamo medial vowels and trailing consonants combine onto
+    // the leading consonant without advancing columns.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1100}\u{1161}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1100}\u{1161}\u{11a8}"));
+
+    // Soft hyphen stays one cell wide, matching terminal emulators.
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("a\u{00ad}b"));
+}
+
+test "wide_ranges and combining_ranges are disjoint" {
+    var codepoint: u21 = 0;
+    while (codepoint <= 0x10ffff) : (codepoint += 1) {
+        if (codepoint >= 0xd800 and codepoint <= 0xdfff) continue;
+        if (isCombining(codepoint)) {
+            errdefer std.debug.print("overlap U+{X:0>4}\n", .{codepoint});
+            try std.testing.expect(!isInSourceRanges(codepoint, &unicode_data.wide_ranges));
+        }
+    }
+}
+
+test "format characters, Hangul Jamo Extended-B, and standalone skin-tone modifiers match terminal widths" {
+    // Hangul Jamo Extended-B medial vowels (U+D7B0..U+D7C6) and trailing
+    // consonants (U+D7CB..U+D7FB) combine with zero extra width, while the
+    // unassigned gaps between them keep width 1 and do not join.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1100}\u{d7b0}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1100}\u{d7b0}\u{d7cb}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{a960}\u{1161}\u{d7cb}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{ac00}\u{d7cb}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{ac00}\u{d7fb}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("\u{d7c7}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("\u{d7fc}"));
+    try std.testing.expect(!joinsPrevious("\u{1100}\u{d7c7}", 3));
+    try std.testing.expect(!joinsPrevious("\u{1100}\u{d7fc}", 3));
+
+    // Every Unicode 17.0 Cf format codepoint except soft hyphen (U+00AD)
+    // draws zero cells, matching tmux and macOS wcwidth.
+    const zero_cf = [_]u21{
+        0x0600,  0x0605,  0x061c,  0x06dd,  0x070f,  0x0890,  0x0891,  0x08e2,
+        0x180e,  0x200b,  0x200f,  0x202a,  0x202e,  0x2060,  0x2064,  0x2066,
+        0x206f,  0xfeff,  0xfff9,  0xfffb,  0x110bd, 0x110cd, 0x13430, 0x1343f,
+        0x1bca0, 0x1bca3, 0x1d173, 0x1d17a, 0xe0001, 0xe0020, 0xe007f,
+    };
+    var buf: [16]u8 = undefined;
+    for (zero_cf) |cp| {
+        errdefer std.debug.print("Cf U+{X:0>4}\n", .{cp});
+        const sample = try std.mem.print(&buf, "a{u}b", .{cp});
+        try std.testing.expectEqual(@as(usize, 2), visibleWidth(sample));
+    }
+    // Unassigned codepoints beside Cf ranges keep width 1.
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("a\u{2065}b"));
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("a\u{e0002}b"));
+
+    // Standalone emoji skin-tone modifiers draw as 2-cell swatches; RGI
+    // modifier sequences still combine into one 2-cell unit.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1f3fb}"));
+    try std.testing.expectEqual(@as(usize, 4), visibleWidth("\u{1f3fb}\u{1f3fc}"));
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("a\u{1f3fb}"));
+    try std.testing.expectEqual(@as(usize, 4), visibleWidth("\u{1f600}\u{1f3fb}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1f44d}\u{1f3fb}"));
+    try std.testing.expect(!onlyZeroWidthCharacters("\u{1f3fb}\u{1f3fc}"));
+    try std.testing.expect(!joinsPrevious("a\u{1f3fb}", 1));
+    try std.testing.expect(joinsPrevious("\u{1f44d}\u{1f3fb}", 4));
 }

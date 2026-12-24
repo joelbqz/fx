@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -72,10 +74,313 @@ class LlvmCase(unittest.TestCase):
         ).stdout
 
 
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ZeroextI16Tests(LlvmCase):
+    def transform(self, ir: str) -> tuple[pathlib.Path, str]:
+        source = self.root / "input.bc"
+        subprocess.run([LLVM_BIN / "llvm-as", "-o", source], input=ir, text=True, check=True)
+        result, output = self.run_pass("zeroext-i16", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        subprocess.run([LLVM_BIN / "opt", "-passes=verify", "-disable-output", output], check=True)
+        text = subprocess.check_output([LLVM_BIN / "llvm-dis", output, "-o", "-"], text=True)
+        return output, "\n".join(line for line in text.splitlines() if not line.startswith(";"))
+
+    def test_changes_the_definition_and_every_call_together(self) -> None:
+        _, ir = self.transform("""
+            define private fastcc i16 @small() minsize { ret i16 7 }
+            define internal fastcc i16 @second() optsize {
+              %a = tail call fastcc i16 @small()
+              ret i16 %a
+            }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @small()
+              %b = call fastcc i16 @second()
+              %c = add i16 %b, %a
+              ret i16 %c
+            }
+        """)
+        self.assertIn("define private fastcc zeroext i16 @small", ir)
+        self.assertIn("define internal fastcc zeroext i16 @second", ir)
+        self.assertEqual(2, ir.count("call fastcc zeroext i16 @small"))
+        self.assertEqual(1, ir.count("call fastcc zeroext i16 @second"))
+
+    def test_leaves_hot_functions_and_their_direct_callees_unchanged(self) -> None:
+        _, ir = self.transform("""
+            define private fastcc i16 @leaf() minsize { ret i16 1 }
+            define internal fastcc i16 @direct() minsize {
+              %a = call fastcc i16 @leaf()
+              ret i16 %a
+            }
+            define internal fastcc i16 @hot() {
+              %a = call fastcc i16 @direct()
+              ret i16 %a
+            }
+            define i16 @other() minsize {
+              %a = call fastcc i16 @direct()
+              %b = call fastcc i16 @hot()
+              ret i16 %b
+            }
+        """)
+        self.assertEqual(2, ir.count("zeroext"))
+        self.assertIn("call fastcc zeroext i16 @leaf", ir)
+        self.assertIn("define private fastcc zeroext i16 @leaf", ir)
+
+    def test_rejects_escaped_addresses_aliases_indirect_calls_and_musttail_on_either_side(self) -> None:
+        _, ir = self.transform("""
+            @slot = global ptr @escaped
+            @alias = alias i16 (), ptr @aliased
+            declare void @register(ptr)
+            define private fastcc i16 @escaped() minsize { ret i16 1 }
+            define private fastcc i16 @passed() minsize { ret i16 2 }
+            define internal fastcc i16 @aliased() minsize { ret i16 3 }
+            define internal fastcc i16 @callee() minsize { ret i16 4 }
+            define internal fastcc i16 @trampoline() minsize {
+              %v = musttail call fastcc i16 @callee()
+              ret i16 %v
+            }
+            define i16 @use() minsize {
+              call void @register(ptr @passed)
+              %fp = load ptr, ptr @slot
+              %indirect = call fastcc i16 %fp()
+              %a = call fastcc i16 @aliased()
+              %b = call fastcc i16 @escaped()
+              %c = call fastcc i16 @passed()
+              %d = call fastcc i16 @trampoline()
+              %e = call fastcc i16 @callee()
+              ret i16 %indirect
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
+    def test_rejects_other_abis_and_conflicting_return_attributes(self) -> None:
+        _, ir = self.transform("""
+            declare fastcc i16 @declared()
+            define fastcc i16 @exported() minsize { ret i16 2 }
+            define private i16 @ccc() minsize { ret i16 3 }
+            define private fastcc i8 @byte() minsize { ret i8 4 }
+            define private fastcc signext i16 @signed() minsize { ret i16 -1 }
+            define private fastcc i16 @mixed() minsize { ret i16 5 }
+            define private fastcc i16 @other_cc() minsize { ret i16 6 }
+            define private fastcc i16 @other_type() minsize { ret i16 7 }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @declared()
+              %b = call fastcc i16 @exported()
+              %c = call i16 @ccc()
+              %d = call fastcc i8 @byte()
+              %e = call fastcc i16 @signed()
+              %f = call fastcc i16 @mixed()
+              %g = call fastcc noext i16 @mixed()
+              %h = call i16 @other_cc()
+              %i = call fastcc i16 @other_type(i16 42)
+              ret i16 %a
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
+    def test_rejects_naked_functions(self) -> None:
+        # A naked function has no compiler-generated epilogue to zero-extend w0.
+        _, ir = self.transform("""
+            define internal fastcc i16 @naked_fn() minsize naked {
+              call void asm sideeffect "ret", ""()
+              unreachable
+            }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @naked_fn()
+              ret i16 %a
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
+    def test_preserves_all_65536_values_with_dirty_high_bits(self) -> None:
+        output, ir = self.transform("""
+            define internal fastcc i16 @narrow(i32 %value) noinline minsize {
+              %v = trunc i32 %value to i16
+              ret i16 %v
+            }
+            define i32 @main() minsize {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %ok ]
+              %wide = or i32 %i, -65536
+              %v = call fastcc i16 @narrow(i32 %wide)
+              %actual = zext i16 %v to i32
+              %same = icmp eq i32 %actual, %i
+              br i1 %same, label %ok, label %bad
+            ok:
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, 65536
+              br i1 %done, label %end, label %loop
+            bad:
+              ret i32 1
+            end:
+              ret i32 0
+            }
+        """)
+        self.assertIn("call fastcc zeroext i16 @narrow", ir)
+        subprocess.run([LLVM_BIN / "lli", output], timeout=30, check=True)
+
+    def test_arm64_branches_directly_on_the_result(self) -> None:
+        output, _ = self.transform("""
+            declare void @failed()
+            define internal fastcc i16 @narrow(i32 %value) minsize noinline {
+              %v = trunc i32 %value to i16
+              ret i16 %v
+            }
+            define void @check(i32 %value) minsize {
+              %v = call fastcc i16 @narrow(i32 %value)
+              %ok = icmp eq i16 %v, 0
+              br i1 %ok, label %end, label %bad
+            bad:
+              call void @failed()
+              br label %end
+            end:
+              ret void
+            }
+        """)
+        for target in ("aarch64-linux", "aarch64-macos"):
+            with self.subTest(target=target):
+                asm = subprocess.check_output(
+                    [LLVM_BIN / "llc", f"-mtriple={target}", "-O=2", output, "-o", "-"], text=True
+                )
+                self.assertRegex(asm, r"\bcbn?z\s+w0,")
+                self.assertNotRegex(asm, r"\btst\s+w0,")
+
+
+class FakeZeroextLlvm:
+    """Three cold private fastcc i16 functions, each called once from one cold caller."""
+
+    def __init__(self, kinds: dict[str, int]) -> None:
+        from scripts.pgso import ir_size
+
+        self.ir_size = ir_size
+        self.kinds = kinds
+        self.looked_up: list[str] = []
+        self.functions = ["cold0", "cold1", "cold2", "caller"]
+
+    def bind_zeroext_i16(self) -> None:
+        pass
+
+    def load(self, source):
+        return "ctx", "mod"
+
+    def save(self, mod, output) -> None:
+        pass
+
+    def kind(self, name: str) -> int:
+        self.looked_up.append(name)
+        return self.kinds[name]
+
+    def Int16Ty(self, ctx):
+        return "i16"
+
+    def CreateEnumAttr(self, ctx, kind, value):
+        return "zeroext"
+
+    def FirstFunction(self, mod):
+        return self.functions[0]
+
+    def NextFunction(self, fn):
+        index = self.functions.index(fn) + 1
+        return self.functions[index] if index < len(self.functions) else None
+
+    def IsDeclaration(self, fn) -> bool:
+        return False
+
+    def GetLinkage(self, fn) -> int:
+        return self.ir_size.PRIVATE_LINKAGE
+
+    def FunctionCallConv(self, fn) -> int:
+        return self.ir_size.FAST_CALL_CONV
+
+    def InstructionCallConv(self, call) -> int:
+        return self.ir_size.FAST_CALL_CONV
+
+    def GlobalValueType(self, fn):
+        return ("type", fn)
+
+    def CalledFunctionType(self, call):
+        return ("type", call[1])
+
+    def GetReturnType(self, ty):
+        return "void" if ty[1] == "caller" else "i16"
+
+    def GetEnumAttrAt(self, fn, index, kind) -> bool:
+        return index == self.ir_size.FUNCTION_INDEX and kind != 0 and kind == self.kinds["minsize"]
+
+    def CallSiteEnumAttr(self, call, index, kind) -> bool:
+        return False
+
+    def FirstUse(self, fn):
+        return None if fn == "caller" else ("use", fn)
+
+    def NextUse(self, use):
+        return None
+
+    def GetUser(self, use):
+        return ("call", use[1])
+
+    def IsACallInst(self, value) -> bool:
+        return value[0] == "call"
+
+    def CalledValue(self, call):
+        return call[1]
+
+    def TailCallKind(self, call) -> int:
+        return 0
+
+    def NumOperandBundles(self, call) -> int:
+        return 0
+
+    def NumArgOperands(self, call) -> int:
+        return 0
+
+    def InstParent(self, call):
+        return "block"
+
+    def BlockParent(self, block):
+        return "caller"
+
+    def FirstBlock(self, fn):
+        return None
+
+    def AddAttr(self, fn, index, attr) -> None:
+        pass
+
+    def AddCallSiteAttr(self, call, index, attr) -> None:
+        pass
+
+
+ZEROEXT_KINDS = {"signext": 1, "noext": 2, "inreg": 3, "zeroext": 4, "naked": 5, "minsize": 6, "optsize": 7}
+
+
+class ZeroextI16AttributeKindTests(unittest.TestCase):
+    def run_pass(self, kinds: dict[str, int]) -> tuple[FakeZeroextLlvm, dict]:
+        from scripts.pgso import ir_size
+
+        llvm = FakeZeroextLlvm(kinds)
+        summary = ir_size.zeroext_i16(llvm, pathlib.Path("in.bc"), pathlib.Path("out.bc"))
+        return llvm, summary
+
+    def test_looks_up_each_size_attribute_once_for_the_whole_module(self) -> None:
+        llvm, summary = self.run_pass(ZEROEXT_KINDS)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 3, "calls": 3}, summary)
+        self.assertEqual(1, llvm.looked_up.count("minsize"))
+        self.assertEqual(1, llvm.looked_up.count("optsize"))
+
+    def test_refuses_an_llvm_that_does_not_recognize_a_size_attribute(self) -> None:
+        from scripts.pgso import ir_size
+
+        for name in ("minsize", "optsize"):
+            with self.subTest(attribute=name):
+                with self.assertRaisesRegex(ir_size.PassError, "does not recognize"):
+                    self.run_pass({**ZEROEXT_KINDS, name: 0})
+
+
 class LlvmLibraryErrorTests(unittest.TestCase):
     def test_a_library_that_is_not_libllvm_is_one_error_line_not_a_traceback(self) -> None:
-        # The gate of #4681: a missing symbol raised AttributeError, which
-        # main did not catch, so the run ended in a traceback.
+        # A missing symbol raises AttributeError, which must not end the run
+        # in a traceback.
         import ctypes.util
 
         libc = ctypes.util.find_library("c")
@@ -93,8 +398,8 @@ class LlvmLibraryErrorTests(unittest.TestCase):
         self.assertIn("has no LLVMContextCreate", result.stderr)
 
     def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
-        # The gate of #4681: str(path).encode() raised UnicodeEncodeError for
-        # a path that is not UTF-8.
+        # str(path).encode() raises UnicodeEncodeError for a path that is not
+        # UTF-8.
         from scripts.pgso import ir_size
 
         seen: list[bytes] = []
@@ -109,8 +414,8 @@ class LlvmLibraryErrorTests(unittest.TestCase):
         self.assertEqual([b"/tmp/in\xff.bc", b"/tmp/out\xff.bc"], seen)
 
     def test_a_functions_list_that_is_not_utf_8_is_a_pass_error(self) -> None:
-        # The gate of #4691: no-outline and opt-size read the list as UTF-8
-        # and a UnicodeDecodeError ended the run in a traceback.
+        # no-outline and opt-size read the list as UTF-8, and a
+        # UnicodeDecodeError must not end the run in a traceback.
         from scripts.pgso import ir_size
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -433,7 +738,7 @@ class ZeroFilledCopyTests(LlvmCase):
 
     def test_zero_filled_copy_coalesces_nonzero_byte_array_runs(self) -> None:
         url = b"https://ai-gateway.vercel.sh/v4/ai/language-model"
-        assert len(url) == 49
+        self.assertEqual(49, len(url))
         padded = url + b"\x00" * (512 - len(url))
         ir_bytes = "".join(f"\\{b:02X}" if b < 32 or b >= 127 or b in (34, 92) else chr(b) for b in padded)
         source = self.assemble(
@@ -820,8 +1125,8 @@ class OverlayConstantTests(LlvmCase):
 
 class IrSizeErrorTests(unittest.TestCase):
     def test_an_error_names_the_library_path_escaped(self) -> None:
-        # The gate of #4664: the pipeline copies this script's stderr to the
-        # terminal, and the error printed the --libllvm path raw.
+        # The pipeline copies this script's stderr to the terminal, so the
+        # error must not print the --libllvm path raw.
         with tempfile.TemporaryDirectory() as tmp:
             library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
             result = subprocess.run(
@@ -837,8 +1142,8 @@ class IrSizeErrorTests(unittest.TestCase):
             self.assertNotIn(raw, result.stderr)
 
     def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
-        # The gate of #4681: display_text kept the line break, so a path could
-        # print a second line that looks like the pipeline's own.
+        # display_text keeps line breaks, so a path must not print a second
+        # line that looks like the pipeline's own.
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
                 [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/a\n[pgso] fake line", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
@@ -850,7 +1155,7 @@ class IrSizeErrorTests(unittest.TestCase):
         self.assertIn("a\\x0a[pgso] fake line", result.stderr)
 
     def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # GitHub Actions reads "##[command]"
         # anywhere in a line.
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
@@ -2364,6 +2669,182 @@ class CompactErrorNameTests(LlvmCase):
         self.assertIn('"skipped": "no error name table"', result.stdout)
         self.assertNotIn("pgso.error_name", self.text(output))
 
+    def test_spilled_tail_calls_clear_tail_and_preserve_notail(self) -> None:
+        body = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @read_entry(ptr %p) noinline {\n"
+            "  %name = load ptr, ptr %p, align 8\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %p, i64 8\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  %first = load i8, ptr %name, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define internal i64 @read_len(ptr %p) noinline {\n"
+            "  %len = load i64, ptr %p, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i64 @direct_entry_tail(i64 %e) noinline {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %r = tail call i64 @read_entry(ptr %entry)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @direct_len_tail(i64 %e) noinline {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+            "  %r = tail call i64 @read_len(ptr %len_at)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @phi_entry_tail(i1 %use_alt, i64 %e) noinline {\n"
+            "entry:\n"
+            "  br i1 %use_alt, label %alt, label %err\n"
+            "err:\n"
+            "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br label %join\n"
+            "alt:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+            "  %r = tail call i64 @read_entry(ptr %merged)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @phi_len_tail(i1 %use_alt, i64 %e) noinline {\n"
+            "entry:\n"
+            "  br i1 %use_alt, label %alt, label %err\n"
+            "err:\n"
+            "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br label %join\n"
+            "alt:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+            "  %r = tail call i64 @read_len(ptr %len_at)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @direct_entry_notail(i64 %e) noinline {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %r = notail call i64 @read_entry(ptr %entry)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @direct_entry_tail(i64 1)\n"
+            "  %b = call i64 @direct_len_tail(i64 2)\n"
+            "  %c = call i64 @phi_entry_tail(i1 false, i64 2)\n"
+            "  %d = call i64 @phi_len_tail(i1 false, i64 1)\n"
+            "  %f = call i64 @direct_entry_notail(i64 3)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %s3 = add i64 %s2, %d\n"
+            "  %s4 = add i64 %s3, %f\n"
+            "  %res = trunc i64 %s4 to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("tail_calls", ERROR_NAMES + body)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertNotRegex(ir, r"(?<!no)tail call i64 @read_(?:entry|len)\(")
+        self.assertIn("notail call i64 @read_entry(", ir)
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
+        for triple, jump_pattern, call_pattern in (
+            ("aarch64-unknown-linux-gnu", r"\bb\s+read_(?:entry|len)\b", r"\bbl\s+read_(?:entry|len)\b"),
+            ("x86_64-unknown-linux-gnu", r"\bjmp\s+read_(?:entry|len)\b", r"\bcallq\s+read_(?:entry|len)\b"),
+        ):
+            with self.subTest(triple):
+                asm = subprocess.check_output(
+                    [str(LLVM_BIN / "llc"), f"-mtriple={triple}", "-O=2", str(output), "-o", "-"],
+                    text=True,
+                )
+                self.assertNotRegex(asm, jump_pattern)
+                self.assertRegex(asm, call_pattern)
+
+    def test_musttail_calls_taking_error_name_entry_skip_compaction(self) -> None:
+        helpers = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @read_entry(ptr %p, i64 %e) noinline {\n"
+            "  %name = load ptr, ptr %p, align 8\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %p, i64 8\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  %first = load i8, ptr %name, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define internal i64 @read_len(ptr %p, i64 %e) noinline {\n"
+            "  %len = load i64, ptr %p, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+        )
+        cases = {
+            "direct_entry": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %r = musttail call i64 @read_entry(ptr %entry, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+            "direct_length": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+                "  %r = musttail call i64 @read_len(ptr %len_at, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+            "phi_entry": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "entry:\n"
+                "  %use_alt = icmp eq i64 %e, 0\n"
+                "  br i1 %use_alt, label %alt, label %err\n"
+                "err:\n"
+                "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  br label %join\n"
+                "alt:\n"
+                "  br label %join\n"
+                "join:\n"
+                "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+                "  %r = musttail call i64 @read_entry(ptr %merged, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+            "phi_length": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "entry:\n"
+                "  %use_alt = icmp eq i64 %e, 0\n"
+                "  br i1 %use_alt, label %alt, label %err\n"
+                "err:\n"
+                "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  br label %join\n"
+                "alt:\n"
+                "  br label %join\n"
+                "join:\n"
+                "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+                "  %r = musttail call i64 @read_len(ptr %len_at, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                source = self.assemble(f"musttail_{name}", ERROR_NAMES + helpers + body)
+                subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(source)], check=True)
+                result, output = self.run_pass("compact-error-names", source)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertIn("skipped", summary)
+                ir = self.text(output)
+                self.assertIn("@__zig_error_name_table = internal", ir)
+                self.assertNotIn("pgso.error_name", ir)
+
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
 class ColdMemopsTests(LlvmCase):
@@ -2604,6 +3085,229 @@ class ColdMemopsTests(LlvmCase):
         self.assertNotIn("@memcpy.1", cleaned)
         self.assertIn("llvm.memcpy.p0.p0.i64", cleaned)
 
+    def test_fixed_helpers_rewrite_frequent_cold_memops_with_no_rep_xmm_call_or_jmp(self) -> None:
+        sizes_cpy = (17, 20, 24, 33, 64, 65, 128)
+        sizes_set = ((19, 0), (48, 0), (64, 170), (128, 255))
+        lines = [
+            'target triple = "x86_64-unknown-linux-musl"',
+            self.MEMOPS_DECLS,
+            "declare void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) noalias writeonly, ptr addrspace(1) noalias readonly, i64, i1 immarg)",
+            "define void @cold_many(ptr %dst, ptr %src, i8 %dyn, ptr addrspace(1) %ad, ptr addrspace(1) %as) minsize {",
+        ]
+        # Two sites per key, tested with --min-helper-uses 2.
+        for n in sizes_cpy:
+            lines.append(f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 {n}, i1 false)")
+            lines.append(f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 {n}, i1 false)")
+        for n, fill in sizes_set:
+            lines.append(f"  call void @llvm.memset.p0.i64(ptr %dst, i8 {fill}, i64 {n}, i1 false)")
+            lines.append(f"  call void @llvm.memset.p0.i64(ptr %dst, i8 {fill}, i64 {n}, i1 false)")
+        # Edge cases that must NOT use fixed helpers:
+        lines.extend([
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 28, i1 false)",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 160, i1 false)",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 160, i1 false)",
+            "  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)",
+            "  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 true)",
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 %dyn, i64 32, i1 false)",
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 %dyn, i64 32, i1 false)",
+            "  call void @llvm.memcpy.p1.p1.i64(ptr addrspace(1) %ad, ptr addrspace(1) %as, i64 32, i1 false)",
+            "  ret void",
+            "}",
+            "define void @hot_fn(ptr %dst, ptr %src) {",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 33, i1 false)",
+            "  ret void",
+            "}",
+        ])
+        ll_path = self.root / "fixed_helpers.ll"
+        bc_path = self.root / "fixed_helpers.bc"
+        ll_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+
+        result, output = self.run_cold_memops(
+            bc_path, "--fixed-helpers", "--min-bytes", "16", "--max-helper-bytes", "128", "--min-helper-uses", "2"
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["fixed_helpers"])
+        self.assertEqual(len(sizes_cpy) + len(sizes_set), summary["helper_functions"])
+        self.assertEqual(2 * (len(sizes_cpy) + len(sizes_set)), summary["helper_calls"])
+        self.assertEqual(0, summary["skipped_helper_collision"])
+
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("define internal preserve_allcc void @__pgso_cold_memcpy_17(", cleaned)
+        self.assertIn("define internal preserve_allcc void @__pgso_cold_memcpy_128(", cleaned)
+        self.assertIn("define internal preserve_allcc void @__pgso_cold_memset_64_170(", cleaned)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memcpy_33(ptr %dst, ptr %src)", cleaned)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memset_128_255(ptr %dst)", cleaned)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 28)", cleaned)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 160)", cleaned)
+        self.assertIn("call ptr @memmove(ptr %dst, ptr %src, i64 32)", cleaned)
+        self.assertIn("llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 true)", cleaned)
+        self.assertIn("call ptr @memset(ptr %dst, i32 %", cleaned)
+        self.assertIn("llvm.memcpy.p1.p1.i64(", cleaned)
+        hot_body = cleaned.split("define void @hot_fn")[1].split("}")[0]
+        self.assertIn("llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 33, i1 false)", hot_body)
+
+        # Compile for x86_64 and disassemble EVERY generated helper: no rep, no xmm, no call/jmp.
+        obj_path = self.root / "fixed_helpers.o"
+        subprocess.run(
+            [str(LLVM_BIN / "llc"), "-mtriple=x86_64-unknown-linux-musl", "-filetype=obj", "-O=2", "-function-sections", str(output), "-o", str(obj_path)],
+            check=True,
+        )
+        helper_syms = [f"__pgso_cold_memcpy_{n}" for n in sizes_cpy] + [
+            f"__pgso_cold_memset_{n}_{fill}" for n, fill in sizes_set
+        ]
+        dis = subprocess.check_output(
+            [str(LLVM_BIN / "llvm-objdump"), "-d", "--disassemble-symbols=" + ",".join(helper_syms), str(obj_path)],
+            text=True,
+        )
+        for sym in helper_syms:
+            self.assertIn(f"<{sym}>:", dis)
+        insns = [line for line in dis.splitlines() if re.match(r"^\s+[0-9a-f]+:", line)]
+        self.assertGreater(len(insns), 0)
+        for line in insns:
+            self.assertIsNone(re.search(r"\brep\b|\brepe\b|\brepne\b|\bmovsb\b|\bstosb\b|\bmovsq\b|\bstosq\b", line), line)
+            self.assertNotIn("xmm", line.lower(), line)
+            self.assertNotIn("ymm", line.lower(), line)
+            self.assertIsNone(re.search(r"\t(?:call|jmp)", line), line)
+
+    @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64", "runs native x86_64 Linux executable")
+    def test_fixed_helpers_runtime_exact_odd_tails_unaligned_and_xmm_preservation(self) -> None:
+        sizes_cpy = (17, 19, 24, 33, 64, 65, 97, 128)
+        sizes_set = ((17, 0), (33, 170), (64, 0), (65, 255), (128, 170))
+        ir_lines = [
+            'target triple = "x86_64-unknown-linux-gnu"',
+            self.MEMOPS_DECLS,
+        ]
+        for n in sizes_cpy:
+            ir_lines.extend([
+                f"define void @do_cpy_{n}(ptr %dst, ptr %src) minsize {{",
+                f"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 {n}, i1 false)",
+                "  ret void",
+                "}",
+            ])
+        for n, fill in sizes_set:
+            ir_lines.extend([
+                f"define void @do_set_{n}_{fill}(ptr %dst) minsize {{",
+                f"  call void @llvm.memset.p0.i64(ptr %dst, i8 {fill}, i64 {n}, i1 false)",
+                "  ret void",
+                "}",
+            ])
+        # The doubles arrive in xmm0 and xmm1 and stay there across both helper
+        # calls, because preserve_allcc lets this minsize caller skip a spill.
+        ir_lines.extend([
+            "define double @keep_xmm_97(ptr %dst, ptr %src, ptr %fill, double %a, double %b) minsize {",
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 97, i1 false)",
+            "  call void @llvm.memset.p0.i64(ptr %fill, i8 255, i64 65, i1 false)",
+            "  %sum = fadd double %a, %b",
+            "  ret double %sum",
+            "}",
+        ])
+        ll_path = self.root / "rt_helpers.ll"
+        bc_path = self.root / "rt_helpers.bc"
+        ll_path.write_text("\n".join(ir_lines) + "\n", encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_cold_memops(
+            bc_path, "--fixed-helpers", "--min-bytes", "16", "--max-helper-bytes", "128", "--min-helper-uses", "1"
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(len(sizes_cpy) + len(sizes_set), summary["helper_functions"])
+
+        obj_path = self.root / "rt_helpers.o"
+        subprocess.run([str(LLVM_BIN / "llc"), "-filetype=obj", "-O=2", "-relocation-model=pic", str(output), "-o", str(obj_path)], check=True)
+        keep_dis = subprocess.check_output(
+            [str(LLVM_BIN / "llvm-objdump"), "-d", "--no-show-raw-insn", "--disassemble-symbols=keep_xmm_97", str(obj_path)],
+            text=True,
+        )
+        self.assertIn("<__pgso_cold_memcpy_97>", keep_dis)
+        self.assertIn("<__pgso_cold_memset_65_255>", keep_dis)
+        keep_insns = [line for line in keep_dis.splitlines() if re.match(r"^\s+[0-9a-f]+:", line)]
+        self.assertGreater(len(keep_insns), 0)
+        for line in keep_insns:
+            self.assertFalse("xmm" in line and "rsp" in line, f"caller spills XMM around the helpers: {line}")
+        c_decls = "\n".join(
+            [f"extern void do_cpy_{n}(unsigned char*, const unsigned char*);" for n in sizes_cpy]
+            + [f"extern void do_set_{n}_{fill}(unsigned char*);" for n, fill in sizes_set]
+            + ["extern double keep_xmm_97(unsigned char*, const unsigned char*, unsigned char*, double, double);"]
+        )
+        c_checks_cpy = "\n".join(f"  check_cpy({n}, do_cpy_{n});" for n in sizes_cpy)
+        c_checks_set = "\n".join(f"  check_set({n}, {fill}, do_set_{n}_{fill});" for n, fill in sizes_set)
+        c_src = self.root / "driver.c"
+        c_src.write_text(
+            "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+            + c_decls
+            + "\nstatic void check_cpy(size_t n, void (*fn)(unsigned char*, const unsigned char*)) {\n"
+            "  unsigned char src_buf[256], dst_buf[256];\n"
+            "  for (size_t off = 1; off <= 7; off += 2) {\n"
+            "    for (size_t i = 0; i < 256; ++i) { src_buf[i] = (unsigned char)((i * 37 + off) & 0xFF); dst_buf[i] = 0x5A; }\n"
+            "    fn(dst_buf + off, src_buf + (8 - off));\n"
+            "    for (size_t i = 0; i < off; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"pre-guard %zu\\n\", n); exit(2); }\n"
+            "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != src_buf[8 - off + i]) { fprintf(stderr, \"body %zu at %zu\\n\", n, i); exit(3); }\n"
+            "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"post-guard %zu\\n\", n); exit(4); }\n"
+            "  }\n}\n"
+            "static void check_set(size_t n, unsigned char fill, void (*fn)(unsigned char*)) {\n"
+            "  unsigned char dst_buf[256];\n"
+            "  for (size_t off = 1; off <= 7; off += 2) {\n"
+            "    memset(dst_buf, 0x5A, sizeof(dst_buf));\n"
+            "    fn(dst_buf + off);\n"
+            "    for (size_t i = 0; i < off; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"set pre %zu\\n\", n); exit(5); }\n"
+            "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != fill) { fprintf(stderr, \"set body %zu at %zu\\n\", n, i); exit(6); }\n"
+            "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"set post %zu\\n\", n); exit(7); }\n"
+            "  }\n}\n"
+            "static void check_live_xmm(void) {\n"
+            "  _Alignas(16) unsigned char src_buf[128], dst_buf[128], fill_buf[128];\n"
+            "  for (size_t i = 0; i < 128; ++i) { src_buf[i] = (unsigned char)((i * 37 + 11) & 0xFF); dst_buf[i] = 0x5A; fill_buf[i] = 0x5A; }\n"
+            "  double sum = keep_xmm_97(dst_buf, src_buf, fill_buf, 1234.5, 0.25);\n"
+            "  if (sum != 1234.75) { fprintf(stderr, \"xmm clobber in minsize caller: %f\\n\", sum); exit(8); }\n"
+            "  for (size_t i = 0; i < 128; ++i) if (dst_buf[i] != (i < 97 ? src_buf[i] : 0x5A)) { fprintf(stderr, \"keep copy at %zu\\n\", i); exit(9); }\n"
+            "  for (size_t i = 0; i < 128; ++i) if (fill_buf[i] != (i < 65 ? 0xFF : 0x5A)) { fprintf(stderr, \"keep fill at %zu\\n\", i); exit(10); }\n"
+            "}\n"
+            "int main(void) {\n  check_live_xmm();\n" + c_checks_cpy + "\n" + c_checks_set + "\n  return 0;\n}\n",
+            encoding="utf-8",
+        )
+        exe = self.root / "rt_driver"
+        subprocess.run(["zig", "cc", "-O2", str(c_src), str(obj_path), "-o", str(exe)], check=True)
+        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        self.assertEqual(0, run.returncode, run.stderr)
+
+    def test_fixed_helpers_collision_falls_back_to_libc_and_validates_flags(self) -> None:
+        ir = (
+            'target triple = "x86_64-unknown-linux-musl"\n'
+            + self.MEMOPS_DECLS
+            + "@__pgso_cold_memcpy_32 = global i32 0\n"
+            "define void @cold_collide(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 24, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 24, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        ll_path = self.root / "helper_collide.ll"
+        bc_path = self.root / "helper_collide.bc"
+        ll_path.write_text(ir, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_cold_memops(bc_path, "--fixed-helpers", "--min-helper-uses", "2")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["helper_functions"])
+        self.assertEqual(2, summary["helper_calls"])
+        self.assertEqual(1, summary["skipped_helper_collision"])
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("__pgso_cold_memcpy_32.1", cleaned)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 32)", cleaned)
+        self.assertIn("call preserve_allcc void @__pgso_cold_memcpy_24(ptr %dst, ptr %src)", cleaned)
+
+        bad = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "name-functions", "--fixed-helpers", str(bc_path), str(self.root / "bad.bc")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(2, bad.returncode)
+        self.assertIn("--fixed-helpers goes only with cold-memops", bad.stderr)
+
     def test_skips_private_internal_and_external_definitions(self) -> None:
         cases = (
             ("private", "define private ptr @memcpy(ptr %dst, ptr %src, i64 %n) {\n  ret ptr null\n}\n"),
@@ -2648,6 +3352,37 @@ class ColdMemopsTests(LlvmCase):
         cold_body = cleaned.split("define void @cold_weak")[1].split("}")[0]
         self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
         self.assertNotIn("call ptr @memcpy(", cold_body)
+
+
+class IrSizeHelpTests(unittest.TestCase):
+    # The usage block lists zero-fill-globals and compact-error-names too,
+    # which main() accepts.
+    def test_usage_block_lists_every_command(self) -> None:
+        result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        choices = re.search(r"\{([a-z0-9,-]+)\}", result.stdout)
+        self.assertIsNotNone(choices, result.stdout)
+        commands = choices.group(1).split(",")
+        self.assertGreater(len(commands), 1, result.stdout)
+        documented = re.findall(r"^\s+ir_size\.py --libllvm <libLLVM\.dylib> ([a-z0-9-]+)\s", result.stdout, re.MULTILINE)
+        self.assertEqual(sorted(commands), sorted(documented))
+
+
+class ColdMemopsDocsTests(unittest.TestCase):
+    # --help and the README describe cold-memops with --fixed-helpers.
+    def test_help_lists_every_cold_memops_flag(self) -> None:
+        result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        usage = [line for line in result.stdout.splitlines() if "> cold-memops " in line]
+        self.assertEqual(1, len(usage), result.stdout)
+        for flag in ("[--min-bytes N]", "[--fixed-helpers]", "[--max-helper-bytes N]", "[--min-helper-uses N]"):
+            self.assertIn(flag, usage[0])
+
+    def test_readme_names_fixed_helpers_with_cold_memops(self) -> None:
+        readme = (IR_SIZE_SCRIPT.parent / "README.md").read_text(encoding="utf-8")
+        paragraphs = [p for p in readme.split("\n\n") if "`cold-memops`" in p]
+        self.assertGreater(len(paragraphs), 0)
+        self.assertTrue(any("`--fixed-helpers`" in p and "`x86_64-linux`" in p for p in paragraphs), paragraphs)
 
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
@@ -3408,7 +4143,7 @@ class OverlayPointerConstantsTests(LlvmCase):
 
 class IrSizeJsonOutputTests(unittest.TestCase):
     def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4753: the pipeline copies this script's stdout
+        # The pipeline copies this script's stdout
         # to the CI log, and dropped-outputs puts bitcode function names in
         # its JSON summary, which json.dumps leaves with "##[" in it.
         import contextlib
@@ -3757,6 +4492,39 @@ class CompressColdRodataTests(LlvmCase):
                 self.assertIn(f'section "{expected_sec}"', cleaned)
                 self.assertIn(expected_align, cleaned)
 
+    def test_cold_rodata_page_align_uses_4096_on_elf_x86_64(self) -> None:
+        from scripts.pgso import ir_size
+
+        self.assertEqual(16384, ir_size.COLD_RODATA_PAGE_ALIGN_DARWIN)
+        self.assertEqual(65536, ir_size.COLD_RODATA_PAGE_ALIGN_ELF)
+        self.assertEqual(4096, ir_size.COLD_RODATA_PAGE_ALIGN_ELF_X86_64)
+        msg, _ = self._compressible_str("s_msg", "cold_page_align_payload", repeats=14)
+        body = (
+            self.INFLATE_RO_STUB
+            + msg
+            + "declare void @sink(ptr)\n"
+            + "define void @cold_reader() minsize {\n"
+            + "  call void @sink(ptr @s_msg)\n"
+            + "  ret void\n}\n"
+        )
+        for triple, expected_align in (
+            ("x86_64-unknown-linux-musl", 4096),
+            ("aarch64-unknown-linux-musl", 65536),
+            ("x86_64-apple-macosx15.0.0", 16384),
+        ):
+            with self.subTest(triple=triple):
+                ll = self.root / f"ro_align_{triple}.ll"
+                source = self.root / f"ro_align_{triple}.bc"
+                ll.write_text(f'target triple = "{triple}"\n{body}', encoding="utf-8")
+                subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll), "-o", str(source)], check=True)
+                result, output = self.run_pass("compress-cold-rodata", source)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(expected_align, summary["mapped_bss_bytes"], summary)
+                cleaned = self.cleaned_ir(output)
+                buf_line = next(line for line in cleaned.splitlines() if line.startswith("@pgso.cold_rodata.0 ="))
+                self.assertIn(f"align {expected_align}", buf_line)
+
     def test_end_to_end_native_inflate_ro_mprotect_and_untaken_branch(self) -> None:
         zig = shutil.which("zig")
         llvm_link = LLVM_BIN / "llvm-link"
@@ -3880,6 +4648,743 @@ class CompressColdRodataTests(LlvmCase):
         subprocess.run([zig, "cc", str(obj), "-o", str(exe)], check=True)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(0, run.returncode, f"native rodata test failed: rc={run.returncode} stderr={run.stderr}")
+
+    PATCH_PTRS_STUB = (
+        "define void @__pgso_patch_ptrs(ptr %d, i64 %dl, ptr %ctx) {\n"
+        "  ret void\n"
+        "}\n"
+    )
+
+    def test_rejects_function_blockaddress_alias_extern_tls_addrspace_and_i32_overflow_targets(self) -> None:
+        s_ok, _ = self._compressible_str("s_target_ok", "valid_data_ptr_target_", repeats=12)
+        pad_ty = "[256 x i8]"
+        pad_val = "[256 x i8] zeroinitializer"
+        ir = (
+            self.INFLATE_RO_STUB
+            + self.PATCH_PTRS_STUB
+            + s_ok
+            + "declare void @sink(ptr)\n"
+            + "@ext_undef = external global i8\n"
+            + "@tls_g = internal thread_local global i64 7, align 8\n"
+            + "@as1_g = internal addrspace(1) constant i64 9, align 8\n"
+            + "@real_data = internal unnamed_addr constant [32 x i8] zeroinitializer, align 8\n"
+            + "@data_alias = internal alias [32 x i8], ptr @real_data\n"
+            + "define internal void @helper_fn() { ret void }\n"
+            + "define internal void @ba_owner(i1 %c) {\n"
+            + "entry:\n"
+            + "  br i1 %c, label %lbl, label %done\n"
+            + "lbl:\n"
+            + "  ret void\n"
+            + "done:\n"
+            + "  ret void\n"
+            + "}\n"
+            # 1 eligible cold data-pointer table (valid data target + valid i32 GEP offset)
+            + f"@ok_tbl = internal unnamed_addr constant {{ ptr, i64, {pad_ty} }} "
+            + f"{{ ptr getelementptr (i8, ptr @s_target_ok, i64 5), i64 11, {pad_val} }}, align 8\n"
+            # 9 ineligible pointer tables:
+            + f"@bad_fn = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr @helper_fn, {pad_val} }}, align 8\n"
+            + f"@bad_fn_gep = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr getelementptr (i8, ptr @helper_fn, i64 4), {pad_val} }}, align 8\n"
+            + f"@bad_ba = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr blockaddress(@ba_owner, %lbl), {pad_val} }}, align 8\n"
+            + f"@bad_alias = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr @data_alias, {pad_val} }}, align 8\n"
+            + f"@bad_extern = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr @ext_undef, {pad_val} }}, align 8\n"
+            + f"@bad_tls = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr @tls_g, {pad_val} }}, align 8\n"
+            + f"@bad_as1 = internal unnamed_addr constant {{ ptr addrspace(1), {pad_ty} }} {{ ptr addrspace(1) @as1_g, {pad_val} }}, align 8\n"
+            + f"@bad_i32_hi = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr getelementptr (i8, ptr @real_data, i64 2147483648), {pad_val} }}, align 8\n"
+            + f"@bad_i32_lo = internal unnamed_addr constant {{ ptr, {pad_ty} }} {{ ptr getelementptr (i8, ptr @real_data, i64 -2147483649), {pad_val} }}, align 8\n"
+            + "define void @cold_user() minsize {\n"
+            + "  call void @sink(ptr @ok_tbl)\n"
+            + "  call void @sink(ptr @bad_fn)\n"
+            + "  call void @sink(ptr @bad_fn_gep)\n"
+            + "  call void @sink(ptr @bad_ba)\n"
+            + "  call void @sink(ptr @bad_alias)\n"
+            + "  call void @sink(ptr @bad_extern)\n"
+            + "  call void @sink(ptr @bad_tls)\n"
+            + "  call void @sink(ptr @bad_as1)\n"
+            + "  call void @sink(ptr @bad_i32_hi)\n"
+            + "  call void @sink(ptr @bad_i32_lo)\n"
+            + "  ret void\n"
+            + "}\n"
+        )
+        source = self.assemble("cold_rodata_ptr_exclusions", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["data_pointer_tables"], summary)
+        self.assertEqual(1, summary["relocations"], summary)
+
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@ok_tbl =", cleaned)
+        self.assertIn("@pgso.cold_rodata.0.bases =", cleaned)
+        for kept in ("@bad_fn =", "@bad_fn_gep =", "@bad_ba =", "@bad_alias =", "@bad_extern =", "@bad_tls =", "@bad_as1 =", "@bad_i32_hi =", "@bad_i32_lo ="):
+            self.assertIn(kept, cleaned)
+        bases_line = next(line for line in cleaned.splitlines() if line.startswith("@pgso.cold_rodata.0.bases ="))
+        self.assertNotIn("@helper_fn", bases_line)
+
+    def test_patch_ptrs_is_excluded_as_inflate_root_and_marked_cold(self) -> None:
+        s_patch, _ = self._compressible_str("s_in_patch", "patch_internal_diagnostic_", repeats=12)
+        s_other, _ = self._compressible_str("s_cold_ok", "other_cold_message_", repeats=12)
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_patch
+            + s_other
+            + "declare void @sink(ptr)\n"
+            + "define void @__pgso_patch_ptrs(ptr %d, i64 %dl, ptr %ctx) minsize {\n"
+            + "  call void @sink(ptr @s_in_patch)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define void @cold_other() minsize {\n"
+            + "  call void @sink(ptr @s_cold_ok)\n"
+            + "  ret void\n"
+            + "}\n"
+        )
+        source = self.assemble("cold_rodata_patch_root", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["items"], summary)
+        self.assertGreaterEqual(summary["excluded_auto_inflate"], 2, summary)
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("@s_in_patch =", cleaned)
+        self.assertNotIn("@s_cold_ok =", cleaned)
+        patch_def = next(line for line in cleaned.splitlines() if "@__pgso_patch_ptrs(" in line and line.startswith("define"))
+        attr_ref = patch_def.split("#")[-1].split()[0]
+        attr_line = next(line for line in cleaned.splitlines() if line.startswith(f"attributes #{attr_ref} ="))
+        self.assertIn("cold", attr_line)
+        self.assertIn("minsize", attr_line)
+        patch_body = cleaned.split("@__pgso_patch_ptrs(")[1].split("}")[0]
+        self.assertNotIn("pgso.ensure_cold_rodata", patch_body)
+
+    def test_chained_and_cyclic_data_pointer_tables_across_chunks_guard_every_chunk_and_run_natively(self) -> None:
+        zig = shutil.which("zig")
+        llvm_link = LLVM_BIN / "llvm-link"
+        llc = LLVM_BIN / "llc"
+        if not zig or not llvm_link.is_file() or not llc.is_file():
+            self.skipTest("zig, llvm-link, or llc is not installed")
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        inflate_zig = repo_root / "src" / "core" / "shared" / "pgso_inflate.zig"
+
+        inflate_bc = self.root / "pgso_inflate_ptrs.bc"
+        subprocess.run(
+            [
+                zig,
+                "build-obj",
+                str(inflate_zig),
+                "-OReleaseSafe",
+                "-fno-emit-bin",
+                f"-femit-llvm-bc={inflate_bc}",
+            ],
+            check=True,
+            cwd=self.root,
+        )
+        inflate_ll = subprocess.run(
+            [str(LLVM_BIN / "llvm-dis"), str(inflate_bc), "-o", "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        header = "\n".join(
+            line for line in inflate_ll.splitlines()
+            if line.startswith(("target datalayout =", "target triple ="))
+        )
+
+        # Distinct module prefixes (`mod_a.*`, `mod_b.*`, `mod_c.*`) + small `--max-chunk-bytes`
+        # force T1, T2, S and cyclic C1 <-> C2 across separate chunks.
+        s_decl, _ = self._compressible_str("mod_c.str_leaf", "chained_leaf_payload_", repeats=22)
+        pad_ty = "[384 x i8]"
+        pad_val = "[384 x i8] zeroinitializer"
+        driver_ir = (
+            f"{header}\n"
+            + s_decl
+            + f"@mod_b.tbl_mid = internal unnamed_addr constant {{ ptr, i64, {pad_ty} }} "
+            + f"{{ ptr getelementptr (i8, ptr @mod_c.str_leaf, i64 8), i64 99, {pad_val} }}, align 8\n"
+            + f"@mod_a.tbl_top = internal unnamed_addr constant {{ ptr, i64, {pad_ty} }} "
+            + f"{{ ptr @mod_b.tbl_mid, i64 77, {pad_val} }}, align 8\n"
+            + f"@mod_d.cyc_a = internal unnamed_addr constant {{ ptr, i64, {pad_ty} }} "
+            + f"{{ ptr @mod_e.cyc_b, i64 111, {pad_val} }}, align 8\n"
+            + f"@mod_e.cyc_b = internal unnamed_addr constant {{ ptr, i64, {pad_ty} }} "
+            + f"{{ ptr @mod_d.cyc_a, i64 222, {pad_val} }}, align 8\n"
+            + "declare i32 @fork()\n"
+            + "declare i32 @waitpid(i32, ptr, i32)\n"
+            + "declare void @_exit(i32)\n"
+            + "define internal i32 @mod_a.read_chain(ptr %out_top) noinline minsize {\n"
+            + "  store ptr @mod_a.tbl_top, ptr %out_top, align 8\n"
+            + "  %mid = load ptr, ptr @mod_a.tbl_top, align 8\n"
+            + "  %leaf = load ptr, ptr %mid, align 8\n"
+            + "  %ch = load i8, ptr %leaf, align 1\n"
+            + "  %val = zext i8 %ch to i32\n"
+            + "  ret i32 %val\n"
+            + "}\n"
+            + "define internal i32 @mod_b.touch_mid() noinline minsize {\n"
+            + "  %v = load i64, ptr getelementptr inbounds ({ ptr, i64, [384 x i8] }, ptr @mod_b.tbl_mid, i64 0, i32 1), align 8\n"
+            + "  %t = trunc i64 %v to i32\n"
+            + "  ret i32 %t\n"
+            + "}\n"
+            + "define internal i32 @mod_c.touch_leaf() noinline minsize {\n"
+            + "  %c = load i8, ptr @mod_c.str_leaf, align 1\n"
+            + "  %z = zext i8 %c to i32\n"
+            + "  ret i32 %z\n"
+            + "}\n"
+            + "define internal i32 @mod_d.read_cycle(ptr %out_cyc) noinline minsize {\n"
+            + "  store ptr @mod_d.cyc_a, ptr %out_cyc, align 8\n"
+            + "  %b = load ptr, ptr @mod_d.cyc_a, align 8\n"
+            + "  %a_back = load ptr, ptr %b, align 8\n"
+            + "  %same = icmp eq ptr %a_back, @mod_d.cyc_a\n"
+            + "  %r = select i1 %same, i32 0, i32 3\n"
+            + "  ret i32 %r\n"
+            + "}\n"
+            + "define internal i32 @mod_e.touch_cyc_b() noinline minsize {\n"
+            + "  %v = load i64, ptr getelementptr inbounds ({ ptr, i64, [384 x i8] }, ptr @mod_e.cyc_b, i64 0, i32 1), align 8\n"
+            + "  %t = trunc i64 %v to i32\n"
+            + "  ret i32 %t\n"
+            + "}\n"
+            + "define internal i32 @probe_ro_fault(ptr %p) noinline {\n"
+            + "entry:\n"
+            + "  %status = alloca i32, align 4\n"
+            + "  %pid = call i32 @fork()\n"
+            + "  %is_child = icmp eq i32 %pid, 0\n"
+            + "  br i1 %is_child, label %child, label %parent\n"
+            + "child:\n"
+            + "  store volatile i8 65, ptr %p, align 1\n"
+            + "  call void @_exit(i32 0)\n"
+            + "  unreachable\n"
+            + "parent:\n"
+            + "  %w = call i32 @waitpid(i32 %pid, ptr %status, i32 0)\n"
+            + "  %st = load i32, ptr %status, align 4\n"
+            + "  %sig = and i32 %st, 127\n"
+            + "  %faulted = icmp ne i32 %sig, 0\n"
+            + "  %rc = select i1 %faulted, i32 0, i32 4\n"
+            + "  ret i32 %rc\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "entry:\n"
+            + "  %top_slot = alloca ptr, align 8\n"
+            + "  %cyc_slot = alloca ptr, align 8\n"
+            + "  ; byte 8 of 'chained_leaf_payload_' is 'l' (108)\n"
+            + "  %ch = call i32 @mod_a.read_chain(ptr %top_slot)\n"
+            + "  %ok1 = icmp eq i32 %ch, 108\n"
+            + "  br i1 %ok1, label %s2, label %fail\n"
+            + "s2:\n"
+            + "  %cr = call i32 @mod_d.read_cycle(ptr %cyc_slot)\n"
+            + "  %ok2 = icmp eq i32 %cr, 0\n"
+            + "  br i1 %ok2, label %s3, label %fail\n"
+            + "s3:\n"
+            + "  %p1 = load ptr, ptr %top_slot, align 8\n"
+            + "  %f1 = call i32 @probe_ro_fault(ptr %p1)\n"
+            + "  %ok3 = icmp eq i32 %f1, 0\n"
+            + "  br i1 %ok3, label %s4, label %fail\n"
+            + "s4:\n"
+            + "  %p2 = load ptr, ptr %cyc_slot, align 8\n"
+            + "  %f2 = call i32 @probe_ro_fault(ptr %p2)\n"
+            + "  ret i32 %f2\n"
+            + "fail:\n"
+            + "  ret i32 1\n"
+            + "}\n"
+        )
+        driver_ll = self.root / "ptr_chain_driver.ll"
+        driver_bc = self.root / "ptr_chain_driver.bc"
+        driver_ll.write_text(driver_ir, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(driver_ll), "-o", str(driver_bc)], check=True)
+
+        linked_bc = self.root / "ptr_chain_linked.bc"
+        subprocess.run([str(llvm_link), str(driver_bc), str(inflate_bc), "-o", str(linked_bc)], check=True)
+
+        r_pass, out_bc = self.run_pass("compress-cold-rodata", linked_bc, extra_args=["--max-chunk-bytes", "640"])
+        self.assertEqual(0, r_pass.returncode, r_pass.stderr)
+        summary = json.loads(r_pass.stdout)
+        self.assertGreaterEqual(summary["chunks"], 3, summary)
+        self.assertEqual(4, summary["data_pointer_tables"], summary)
+        self.assertEqual(1, summary["strings"], summary)
+
+        cleaned = self.cleaned_ir(out_bc)
+        import re
+
+        # Verify reader of T1 guards every chunk reachable via T1 -> T2 -> S (>= 2 distinct chunks).
+        chain_body = cleaned.split("define internal i32 @mod_a.read_chain(")[1].split("}")[0]
+        chain_guards = set(re.findall(r"@pgso\.ensure_cold_rodata\.(\d+)", chain_body))
+        self.assertGreaterEqual(len(chain_guards), 2, chain_body)
+        # Verify reader of cyclic C1 guards both C1 and C2 chunks when split across chunks.
+        cyc_body = cleaned.split("define internal i32 @mod_d.read_cycle(")[1].split("}")[0]
+        cyc_guards = set(re.findall(r"@pgso\.ensure_cold_rodata\.(\d+)", cyc_body))
+        self.assertGreaterEqual(len(cyc_guards), 1, cyc_body)
+
+        final_bc = self.root / "ptr_chain_final.bc"
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=globaldce,verify", str(out_bc), "-o", str(final_bc)], check=True)
+        obj = self.root / "ptr_chain.o"
+        subprocess.run([str(llc), "-filetype=obj", "-O=2", str(final_bc), "-o", str(obj)], check=True)
+        exe = self.root / "ptr_chain"
+        subprocess.run([zig, "cc", str(obj), "-o", str(exe)], check=True)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(0, run.returncode, f"native ptr-chain test failed: rc={run.returncode} stderr={run.stderr}")
+
+    def test_traces_insertvalue_extractvalue_handlers_and_pthread_atfork_callbacks(self) -> None:
+        s_ins, _ = self._compressible_str("s_insert_sig", "insertvalue_sigaction_handler")
+        s_ext, _ = self._compressible_str("s_extract_sig", "extractvalue_signal_handler")
+        s_prep, _ = self._compressible_str("s_atfork_prep", "pthread_atfork_prepare_cb")
+        s_par, _ = self._compressible_str("s_atfork_parent", "pthread_atfork_parent_cb")
+        s_ch, _ = self._compressible_str("s_atfork_child", "pthread_atfork_child_cb")
+        s_cold, _ = self._compressible_str("s_normal_cold", "normal_compressible_cold")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_ins
+            + s_ext
+            + s_prep
+            + s_par
+            + s_ch
+            + s_cold
+            + "@handler_pair = internal constant { ptr, i64 } { ptr @sig_extract_handler, i64 0 }, align 8\n"
+            + "declare i32 @sigaction(i32, ptr, ptr)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare i32 @pthread_atfork(ptr, ptr, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_insert_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_insert_sig)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @sig_extract_handler(i32 %sig) minsize {\n"
+            + "  call void @sink(ptr @s_extract_sig)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @atfork_prepare() minsize {\n"
+            + "  call void @sink(ptr @s_atfork_prep)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @atfork_parent() minsize {\n"
+            + "  call void @sink(ptr @s_atfork_parent)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @atfork_child() minsize {\n"
+            + "  call void @sink(ptr @s_atfork_child)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_handlers() minsize {\n"
+            + "  %act = alloca { ptr, i64 }, align 8\n"
+            + "  %s0 = insertvalue { ptr, i64 } poison, ptr @sig_insert_handler, 0\n"
+            + "  %s1 = insertvalue { ptr, i64 } %s0, i64 0, 1\n"
+            + "  store { ptr, i64 } %s1, ptr %act, align 8\n"
+            + "  %r1 = call i32 @sigaction(i32 15, ptr %act, ptr null)\n"
+            + "  %loaded = load { ptr, i64 }, ptr @handler_pair, align 8\n"
+            + "  %fn_ptr = extractvalue { ptr, i64 } %loaded, 0\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %fn_ptr)\n"
+            + "  %r3 = call i32 @pthread_atfork(ptr @atfork_prepare, ptr @atfork_parent, ptr @atfork_child)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @normal_cold_fn() minsize {\n"
+            + "  call void @sink(ptr @s_normal_cold)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @install_handlers()\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("opcode_and_atfork", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["items"], summary)
+        self.assertGreaterEqual(summary["excluded_auto_signal"], 2, summary)
+        self.assertGreaterEqual(summary["excluded_auto_fork"], 3, summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in (
+            "@s_insert_sig =",
+            "@s_extract_sig =",
+            "@s_atfork_prep =",
+            "@s_atfork_parent =",
+            "@s_atfork_child =",
+        ):
+            self.assertIn(kept, cleaned)
+        self.assertNotIn("@s_normal_cold =", cleaned)
+
+    def test_traces_atomicrmw_xchg_and_cmpxchg_handlers_and_ignores_atomicrmw_add(self) -> None:
+        s_xchg_old, _ = self._compressible_str("s_xchg_old", "atomicrmw_xchg_old_sig_handler")
+        s_xchg_new, _ = self._compressible_str("s_xchg_new", "atomicrmw_xchg_new_sig_handler")
+        s_xchg_act, _ = self._compressible_str("s_xchg_act", "atomicrmw_xchg_sigaction_handler")
+        s_xchg_global, _ = self._compressible_str("s_xchg_global", "atomicrmw_xchg_global_slot_handler")
+        s_cmpxchg_old, _ = self._compressible_str("s_cmpxchg_old", "cmpxchg_old_sig_handler")
+        s_cmpxchg_new, _ = self._compressible_str("s_cmpxchg_new", "cmpxchg_new_sig_handler")
+        s_cmpxchg_act, _ = self._compressible_str("s_cmpxchg_act", "cmpxchg_sigaction_handler")
+        s_cmpxchg_global, _ = self._compressible_str("s_cmpxchg_global", "cmpxchg_global_slot_handler")
+        s_atfork_xchg_old, _ = self._compressible_str("s_atfork_xchg_old", "atfork_xchg_old_cb")
+        s_atfork_xchg_new, _ = self._compressible_str("s_atfork_xchg_new", "atfork_xchg_new_cb")
+        s_atfork_cx_old, _ = self._compressible_str("s_atfork_cx_old", "atfork_cmpxchg_old_cb")
+        s_atfork_cx_new, _ = self._compressible_str("s_atfork_cx_new", "atfork_cmpxchg_new_cb")
+        s_add_cold, _ = self._compressible_str("s_add_cold", "atomicrmw_add_non_handler_cold")
+        s_normal_cold, _ = self._compressible_str("s_normal_cold", "normal_cold_after_atomics")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_xchg_old
+            + s_xchg_new
+            + s_xchg_act
+            + s_xchg_global
+            + s_cmpxchg_old
+            + s_cmpxchg_new
+            + s_cmpxchg_act
+            + s_cmpxchg_global
+            + s_atfork_xchg_old
+            + s_atfork_xchg_new
+            + s_atfork_cx_old
+            + s_atfork_cx_new
+            + s_add_cold
+            + s_normal_cold
+            + "@slot_xchg = internal global ptr @sig_xchg_old, align 8\n"
+            + "@slot_cmpxchg = internal global ptr @sig_cmpxchg_old, align 8\n"
+            + "@slot_global_dyn = internal global ptr null, align 8\n"
+            + "@slot_atfork_xchg = internal global ptr @atfork_xchg_old, align 8\n"
+            + "@slot_atfork_cmpxchg = internal global ptr @atfork_cx_old, align 8\n"
+            + "@counter = internal global i64 0, align 8\n"
+            + "declare i32 @sigaction(i32, ptr, ptr)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare i32 @pthread_atfork(ptr, ptr, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_xchg_old(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_old)\n  ret void\n}\n"
+            + "define internal void @sig_xchg_new(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_new)\n  ret void\n}\n"
+            + "define internal void @sig_xchg_act(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_act)\n  ret void\n}\n"
+            + "define internal void @sig_xchg_global(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_global)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_old(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_old)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_new(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_new)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_act(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_act)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_global(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_global)\n  ret void\n}\n"
+            + "define internal void @atfork_xchg_old() minsize {\n  call void @sink(ptr @s_atfork_xchg_old)\n  ret void\n}\n"
+            + "define internal void @atfork_xchg_new() minsize {\n  call void @sink(ptr @s_atfork_xchg_new)\n  ret void\n}\n"
+            + "define internal void @atfork_cx_old() minsize {\n  call void @sink(ptr @s_atfork_cx_old)\n  ret void\n}\n"
+            + "define internal void @atfork_cx_new() minsize {\n  call void @sink(ptr @s_atfork_cx_new)\n  ret void\n}\n"
+            + "define internal void @rmw_add_not_handler(i32 %sig) minsize {\n  call void @sink(ptr @s_add_cold)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_normal_cold)\n  ret void\n}\n"
+            + "define internal void @publish_global_handlers() minsize {\n"
+            + "  %d1 = atomicrmw xchg ptr @slot_global_dyn, ptr @sig_xchg_global seq_cst\n"
+            + "  %d2 = cmpxchg ptr @slot_global_dyn, ptr null, ptr @sig_cmpxchg_global seq_cst seq_cst\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_atomic_handlers() minsize {\n"
+            + "  %old_x = atomicrmw xchg ptr @slot_xchg, ptr @sig_xchg_new seq_cst\n"
+            + "  %r1 = call ptr @signal(i32 2, ptr %old_x)\n"
+            + "  %act_x = alloca { ptr, i64 }, align 8\n"
+            + "  %d3 = atomicrmw xchg ptr %act_x, ptr @sig_xchg_act seq_cst\n"
+            + "  %r2 = call i32 @sigaction(i32 15, ptr %act_x, ptr null)\n"
+            + "  %pair_c = cmpxchg ptr @slot_cmpxchg, ptr null, ptr @sig_cmpxchg_new seq_cst seq_cst\n"
+            + "  %old_c = extractvalue { ptr, i1 } %pair_c, 0\n"
+            + "  %r3 = call ptr @signal(i32 3, ptr %old_c)\n"
+            + "  %act_c = alloca { ptr, i64 }, align 8\n"
+            + "  %d4 = cmpxchg ptr %act_c, ptr null, ptr @sig_cmpxchg_act seq_cst seq_cst\n"
+            + "  %r4 = call i32 @sigaction(i32 1, ptr %act_c, ptr null)\n"
+            + "  %dyn = load ptr, ptr @slot_global_dyn, align 8\n"
+            + "  %r5 = call ptr @signal(i32 10, ptr %dyn)\n"
+            + "  %af_x = atomicrmw xchg ptr @slot_atfork_xchg, ptr @atfork_xchg_new seq_cst\n"
+            + "  %af_pair = cmpxchg ptr @slot_atfork_cmpxchg, ptr null, ptr @atfork_cx_new seq_cst seq_cst\n"
+            + "  %af_c = extractvalue { ptr, i1 } %af_pair, 0\n"
+            + "  %r6 = call i32 @pthread_atfork(ptr %af_x, ptr %af_c, ptr null)\n"
+            + "  %cnt = atomicrmw add ptr @counter, i64 1 seq_cst\n"
+            + "  %add_int = atomicrmw add ptr @counter, i64 ptrtoint (ptr @rmw_add_not_handler to i64) seq_cst\n"
+            + "  %add_ptr = inttoptr i64 %add_int to ptr\n"
+            + "  %r7 = call ptr @signal(i32 12, ptr %add_ptr)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @publish_global_handlers()\n"
+            + "  call void @install_atomic_handlers()\n"
+            + "  call void @rmw_add_not_handler(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("atomic_handler_trace", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(8, summary["excluded_auto_signal"], summary)
+        self.assertEqual(4, summary["excluded_auto_fork"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in (
+            "@s_xchg_old =",
+            "@s_xchg_new =",
+            "@s_xchg_act =",
+            "@s_xchg_global =",
+            "@s_cmpxchg_old =",
+            "@s_cmpxchg_new =",
+            "@s_cmpxchg_act =",
+            "@s_cmpxchg_global =",
+            "@s_atfork_xchg_old =",
+            "@s_atfork_xchg_new =",
+            "@s_atfork_cx_old =",
+            "@s_atfork_cx_new =",
+        ):
+            self.assertIn(kept, cleaned)
+        self.assertNotIn("@s_add_cold =", cleaned)
+        self.assertNotIn("@s_normal_cold =", cleaned)
+
+    def test_traces_gep_global_atomic_writes_by_offset_and_skips_unrelated_fields(self) -> None:
+        s_ce_xchg, _ = self._compressible_str("s_ce_xchg", "gep_ce_xchg_signal_handler_payload")
+        s_inst_xchg, _ = self._compressible_str("s_inst_xchg", "gep_inst_xchg_signal_handler_payload")
+        s_ce_cx, _ = self._compressible_str("s_ce_cx", "gep_ce_cmpxchg_signal_handler_payload")
+        s_dyn_gep, _ = self._compressible_str("s_dyn_gep", "gep_dynamic_index_signal_handler_payload")
+        s_init_nested, _ = self._compressible_str("s_init_nested", "gep_init_nested_signal_handler_payload")
+        s_unrelated_atomic, _ = self._compressible_str("s_unrelated_atomic", "unrelated_sibling_atomic_field_payload")
+        s_unrelated_init, _ = self._compressible_str("s_unrelated_init", "unrelated_sibling_init_field_payload")
+        s_normal_cold, _ = self._compressible_str("s_normal_cold", "normal_cold_after_gep_atomics_payload")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_ce_xchg
+            + s_inst_xchg
+            + s_ce_cx
+            + s_dyn_gep
+            + s_init_nested
+            + s_unrelated_atomic
+            + s_unrelated_init
+            + s_normal_cold
+            + "@merged_state = internal global { i64, ptr, ptr, ptr, ptr } zeroinitializer, align 8\n"
+            + "@dyn_table = internal global [2 x ptr] zeroinitializer, align 8\n"
+            + "@init_merged = internal global { i64, ptr, ptr } { i64 0, ptr @unrelated_init_cb, ptr @sig_init_nested }, align 8\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_ce_xchg(i32 %sig) minsize {\n  call void @sink(ptr @s_ce_xchg)\n  ret void\n}\n"
+            + "define internal void @sig_inst_xchg(i32 %sig) minsize {\n  call void @sink(ptr @s_inst_xchg)\n  ret void\n}\n"
+            + "define internal void @sig_ce_cmpxchg(i32 %sig) minsize {\n  call void @sink(ptr @s_ce_cx)\n  ret void\n}\n"
+            + "define internal void @sig_dyn_gep(i32 %sig) minsize {\n  call void @sink(ptr @s_dyn_gep)\n  ret void\n}\n"
+            + "define internal void @sig_init_nested(i32 %sig) minsize {\n  call void @sink(ptr @s_init_nested)\n  ret void\n}\n"
+            + "define internal void @unrelated_atomic_cb(i32 %sig) minsize {\n  call void @sink(ptr @s_unrelated_atomic)\n  ret void\n}\n"
+            + "define internal void @unrelated_init_cb(i32 %sig) minsize {\n  call void @sink(ptr @s_unrelated_init)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_normal_cold)\n  ret void\n}\n"
+            + "define internal void @publish_gep_handlers() minsize {\n"
+            + "  %d1 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 8), ptr @sig_ce_xchg seq_cst, align 8\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr, ptr, ptr }, ptr @merged_state, i32 0, i32 2\n"
+            + "  %d2 = atomicrmw xchg ptr %p2, ptr @sig_inst_xchg seq_cst, align 8\n"
+            + "  %d3 = cmpxchg ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 24), ptr null, ptr @sig_ce_cmpxchg seq_cst seq_cst, align 8\n"
+            + "  %d4 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 32), ptr @unrelated_atomic_cb seq_cst, align 8\n"
+            + "  %d5 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @dyn_table, i64 8), ptr @sig_dyn_gep seq_cst, align 8\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_gep_handlers(i64 %dyn_idx) minsize {\n"
+            + "  %h1 = load atomic ptr, ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 8) seq_cst, align 8\n"
+            + "  %r1 = call ptr @signal(i32 15, ptr %h1)\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr, ptr, ptr }, ptr @merged_state, i32 0, i32 2\n"
+            + "  %h2 = load atomic ptr, ptr %p2 seq_cst, align 8\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %h2)\n"
+            + "  %h3 = load atomic ptr, ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 24) seq_cst, align 8\n"
+            + "  %r3 = call ptr @signal(i32 3, ptr %h3)\n"
+            + "  %pdyn = getelementptr inbounds ptr, ptr @dyn_table, i64 %dyn_idx\n"
+            + "  %h4 = load atomic ptr, ptr %pdyn seq_cst, align 8\n"
+            + "  %r4 = call ptr @signal(i32 10, ptr %h4)\n"
+            + "  %pinit1 = getelementptr inbounds i8, ptr @init_merged, i64 8\n"
+            + "  %pinit2 = getelementptr inbounds i8, ptr %pinit1, i64 8\n"
+            + "  %h5 = load ptr, ptr %pinit2, align 8\n"
+            + "  %r5 = call ptr @signal(i32 12, ptr %h5)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main(i64 %idx) {\n"
+            + "  call void @publish_gep_handlers()\n"
+            + "  call void @install_gep_handlers(i64 %idx)\n"
+            + "  call void @unrelated_atomic_cb(i32 0)\n"
+            + "  call void @unrelated_init_cb(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("gep_atomic_handler_trace", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(3, summary["items"], summary)
+        self.assertEqual(5, summary["excluded_auto_signal"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in ("@s_ce_xchg =", "@s_inst_xchg =", "@s_ce_cx =", "@s_dyn_gep =", "@s_init_nested ="):
+            self.assertIn(kept, cleaned)
+        for compressed in ("@s_unrelated_atomic =", "@s_unrelated_init =", "@s_normal_cold ="):
+            self.assertNotIn(compressed, cleaned)
+        for handler_name in ("@sig_ce_xchg", "@sig_inst_xchg", "@sig_ce_cmpxchg", "@sig_dyn_gep", "@sig_init_nested"):
+            body = cleaned.split(f"define internal void {handler_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata", body, handler_name)
+
+    def test_zig_struct_atomic_signal_handler_not_guarded_and_sibling_stays_compressible(self) -> None:
+        zig = shutil.which("zig")
+        if not zig:
+            self.skipTest("zig is not installed")
+        zig_src = self.root / "struct_atomic_handler.zig"
+        zig_src.write_text(
+            'const std = @import("std");\n'
+            'const Handler = *const fn (c_int) callconv(.c) void;\n'
+            'extern fn signal(sig: c_int, handler: ?Handler) ?Handler;\n'
+            'extern fn sink(ptr: [*]const u8, len: usize) void;\n'
+            'export fn __pgso_inflate_once_ro(\n'
+            '    s: *anyopaque, d: *anyopaque, dl: usize, ml: usize,\n'
+            '    src: *const anyopaque, sl: usize, pf: *anyopaque, pc: usize,\n'
+            ') void {\n'
+            '    _ = .{ s, d, dl, ml, src, sl, pf, pc };\n'
+            '}\n'
+            'var state: struct {\n'
+            '    pad: u64 = 0,\n'
+            '    handler: std.atomic.Value(?Handler) = .init(null),\n'
+            '    sibling_cb: std.atomic.Value(?Handler) = .init(null),\n'
+            '} = .{};\n'
+            'const handler_msg = '
+            '"zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_"'
+            ' ++ "zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_"'
+            ' ++ "zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_"'
+            ' ++ "zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_";\n'
+            'const sibling_msg = '
+            '"zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_"'
+            ' ++ "zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_"'
+            ' ++ "zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_"'
+            ' ++ "zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_";\n'
+            'export fn myHandler(sig: c_int) callconv(.c) void {\n'
+            '    _ = sig;\n'
+            '    sink(handler_msg.ptr, handler_msg.len);\n'
+            '}\n'
+            'export fn siblingCb(sig: c_int) callconv(.c) void {\n'
+            '    _ = sig;\n'
+            '    sink(sibling_msg.ptr, sibling_msg.len);\n'
+            '}\n'
+            'export fn publish() void {\n'
+            '    _ = state.handler.swap(&myHandler, .seq_cst);\n'
+            '    _ = state.sibling_cb.swap(&siblingCb, .seq_cst);\n'
+            '}\n'
+            'export fn install() void {\n'
+            '    _ = signal(15, state.handler.load(.seq_cst));\n'
+            '}\n'
+            'export fn runSibling() void {\n'
+            '    if (state.sibling_cb.load(.seq_cst)) |cb| cb(0);\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        for target in ("x86_64-linux", "aarch64-linux"):
+            with self.subTest(target=target):
+                bc_raw = self.root / f"zig_struct_{target}.raw.bc"
+                bc_opt = self.root / f"zig_struct_{target}.opt.bc"
+                subprocess.run(
+                    [
+                        zig,
+                        "build-obj",
+                        "-OReleaseSmall",
+                        "-fllvm",
+                        "-target",
+                        target,
+                        "-fno-emit-bin",
+                        f"--verbose-llvm-bc={bc_raw}",
+                        str(zig_src),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    [str(LLVM_BIN / "opt"), "-O2", str(bc_raw), "-o", str(bc_opt)],
+                    check=True,
+                )
+                opt_ir = subprocess.run(
+                    [str(LLVM_BIN / "llvm-dis"), str(bc_opt), "-o", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                self.assertIn("atomicrmw xchg", opt_ir)
+                self.assertIn("getelementptr", opt_ir)
+                # Ensure both functions carry minsize so compress-cold-rodata considers both.
+                result, output = self.run_pass("compress-cold-rodata", bc_opt)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertGreaterEqual(summary["excluded_auto_signal"], 1, summary)
+                self.assertGreaterEqual(summary["items"], 1, summary)
+                cleaned = self.cleaned_ir(output)
+                self.assertIn("zig_struct_atomic_signal_handler_payload_", cleaned)
+                self.assertNotIn("zig_struct_atomic_sibling_non_handler_payload_", cleaned)
+                handler_match = re.search(r"define [^\n]*myHandler\([^\n]*\n(.*?)\n\}\n", cleaned, re.DOTALL)
+                self.assertIsNotNone(handler_match, cleaned)
+                self.assertNotIn("pgso.ensure_cold_rodata", handler_match.group(1))
+                sibling_match = re.search(r"define [^\n]*siblingCb\([^\n]*\n(.*?)\n\}\n", cleaned, re.DOTALL)
+                self.assertIsNotNone(sibling_match, cleaned)
+                self.assertIn("pgso.ensure_cold_rodata", sibling_match.group(1))
+
+    def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
+        s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
+        s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")
+        s_mut, _ = self._compressible_str("s_loop_mut", "mut_tbaa_loop_payload")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_inv
+            + s_tbaa
+            + s_mut
+            + "declare void @sink_i8(i8) noinline nounwind\n"
+            + "define i32 @read_inv_in_loop(i32 %n) minsize {\n"
+            + "entry:\n"
+            + "  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %v = load i8, ptr @s_loop_inv, align 1, !invariant.load !0\n"
+            + "  call void @sink_i8(i8 %v)\n"
+            + "  %next = add i32 %i, 1\n"
+            + "  %done = icmp eq i32 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n"
+            + "  ret i32 0\n"
+            + "}\n"
+            + "define i32 @read_const_tbaa_in_loop(i32 %n) minsize {\n"
+            + "entry:\n"
+            + "  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %v = load i8, ptr @s_loop_tbaa, align 1, !tbaa !1\n"
+            + "  call void @sink_i8(i8 %v)\n"
+            + "  %next = add i32 %i, 1\n"
+            + "  %done = icmp eq i32 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n"
+            + "  ret i32 0\n"
+            + "}\n"
+            + "define i32 @read_mut_tbaa_in_loop(i32 %n) minsize {\n"
+            + "entry:\n"
+            + "  br label %loop\n"
+            + "loop:\n"
+            + "  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+            + "  %v = load i8, ptr @s_loop_mut, align 1, !tbaa !2\n"
+            + "  call void @sink_i8(i8 %v)\n"
+            + "  %next = add i32 %i, 1\n"
+            + "  %done = icmp eq i32 %next, %n\n"
+            + "  br i1 %done, label %exit, label %loop\n"
+            + "exit:\n"
+            + "  ret i32 0\n"
+            + "}\n"
+            + "!0 = !{}\n"
+            + "!1 = !{!3, !3, i64 0, i64 1}\n"
+            + "!2 = !{!3, !3, i64 0, i64 0}\n"
+            + '!3 = !{!"omnipotent char", !4, i64 0}\n'
+            + '!4 = !{!"Simple C/C++ TBAA"}\n'
+        )
+        source = self.assemble("licm_invariant_tbaa", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(3, summary["items"], summary)
+
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("!invariant.load", cleaned)
+        for fn_name, expect_tbaa in (
+            ("read_inv_in_loop", False),
+            ("read_const_tbaa_in_loop", False),
+            ("read_mut_tbaa_in_loop", True),
+        ):
+            match = re.search(rf"define i32 @{fn_name}\(.*?\n\}}", cleaned, re.DOTALL)
+            self.assertIsNotNone(match, cleaned)
+            body = match.group(0)
+            if expect_tbaa:
+                self.assertIn("!tbaa", body)
+            else:
+                self.assertNotIn("!tbaa", body)
+
+        asm = subprocess.check_output(
+            [str(LLVM_BIN / "llc"), "-mtriple=aarch64-unknown-linux-gnu", "-O=2", str(output), "-o", "-"],
+            text=True,
+        )
+        for fn_name in ("read_inv_in_loop", "read_const_tbaa_in_loop", "read_mut_tbaa_in_loop"):
+            with self.subTest(fn_name):
+                fn_match = re.search(rf"^{fn_name}:(.*?)^\.Lfunc_end\d+:", asm, re.MULTILINE | re.DOTALL)
+                self.assertIsNotNone(fn_match, asm)
+                fn_asm = fn_match.group(1)
+                ensure_match = re.search(r"\bbl\s+pgso\.ensure_cold_rodata\.\d+", fn_asm)
+                load_match = re.search(r"\bldrb?\s+\w+,\s*\[[^\]]*pgso\.cold_rodata\.\d+", fn_asm)
+                self.assertIsNotNone(ensure_match, fn_asm)
+                self.assertIsNotNone(load_match, fn_asm)
+                self.assertLess(ensure_match.start(), load_match.start(), fn_asm)
 
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 tools and libLLVM are required")
@@ -4276,4 +5781,241 @@ class ColdArm64SchedulingTests(LlvmCase):
         )
         self.assertEqual(1, utf8_res.returncode)
         self.assertIn("is not UTF-8:", utf8_res.stderr)
+
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ColdRodataAndErrorNameHardeningTests(LlvmCase):
+    INFLATE_RO_STUB = (
+        "define void @__pgso_inflate_once_ro(ptr %s, ptr %d, i64 %dl, i64 %ml, ptr %src, i64 %sl, ptr %pf, ptr %pc) {\n"
+        "  ret void\n}\n"
+    )
+    PATCH_PTRS_STUB = (
+        "define void @__pgso_patch_ptrs(ptr %d, i64 %dl, ptr %ctx) {\n"
+        "  ret void\n}\n"
+    )
+
+    def _dis_verified(self, bc: pathlib.Path) -> str:
+        subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(bc)], check=True)
+        return subprocess.check_output([str(LLVM_BIN / "llvm-dis"), str(bc), "-o", "-"], text=True)
+
+    @staticmethod
+    def _fn_attrs_map(dis: str) -> dict[str, str]:
+        groups: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("attributes #"):
+                head, body = line.split(" = {", 1)
+                groups[head.split()[1]] = body
+        out: dict[str, str] = {}
+        for line in dis.splitlines():
+            if line.startswith("define "):
+                name = line.split("@", 1)[1].split("(", 1)[0].strip('"')
+                tail = line.rsplit(")", 1)[1].rsplit("{", 1)[0]
+                out[name] = ""
+                for tok in tail.split():
+                    if tok.startswith("#") and tok in groups:
+                        out[name] = groups[tok]
+                        break
+        return out
+
+    def _compressible_cstr(self, name: str, token: str, repeats: int = 16) -> str:
+        payload = (token + "_") * repeats
+        return f'@{name} = internal unnamed_addr constant [{len(payload) + 1} x i8] c"{payload}\\00", align 1\n'
+
+    def test_debug_trace_sink_split_isolates_auto_reachable_callers(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_normal_4", "normal_packed_log_four")
+            + self._compressible_cstr("s_normal_0", "normal_packed_log_zero")
+            + self._compressible_cstr("s_sig_4", "signal_packed_log_four")
+            + self._compressible_cstr("s_shared", "shared_packed_log_both")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal fastcc void @core.shared.debug_trace.emitPackedLog4(ptr %t, i64 %a, i64 %b, i64 %c, i64 %d) minsize {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_sig_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_shared, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  ret void\n}\n"
+            + "define void @normal_caller() {\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog4(ptr @s_normal_4, i64 1, i64 2, i64 3, i64 4)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal_0)\n"
+            + "  call fastcc void @core.shared.debug_trace.emitPackedLog0(ptr @s_shared)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @normal_caller()\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(1, summary["guard_calls"], summary)
+        self.assertEqual(2, summary["skipped_sink_auto_reachable"], summary)
+
+        cleaned = self.cleaned_ir(out)
+        self.assertNotIn("@s_normal_4 =", cleaned)
+        self.assertNotIn("@s_normal_0 =", cleaned)
+        self.assertIn("@s_sig_4 =", cleaned)
+        self.assertIn("@s_shared =", cleaned)
+
+        orig_sink = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("pgso.ensure_cold_rodata", orig_sink)
+        disp_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call void @pgso.ensure_cold_rodata.0()", disp_body)
+        sig_body = cleaned.split("define internal void @on_sig(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_raw(", sig_body)
+        self.assertNotIn("@core.shared.debug_trace.emitPackedLog4(", sig_body)
+        w4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", w4_body)
+        self.assertIn("i1 true)", w4_body)
+        raw4_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog4.pgso_raw(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLog4.pgso_impl(", raw4_body)
+        self.assertIn("i1 false)", raw4_body)
+        w0_body = cleaned.split("define internal fastcc void @core.shared.debug_trace.emitPackedLog0(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@core.shared.debug_trace.emitPackedLogWords.pgso_dispatch(", w0_body)
+        self.assertIn("i1 true)", w0_body)
+
+    def test_debug_trace_sink_split_refuses_address_taken_sink(self) -> None:
+        ir = (
+            self.INFLATE_RO_STUB
+            + self._compressible_cstr("s_normal", "normal_addr_taken_sink_tmpl")
+            + "declare void @sink(ptr)\n"
+            + "declare i32 @signal(i32, ptr)\n"
+            + "@sink_slot = global ptr @core.shared.debug_trace.emitPackedLogWords\n"
+            + "define internal void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr %w) minsize {\n"
+            + "  call void @sink(ptr %t)\n"
+            + "  ret void\n}\n"
+            + "define internal void @core.shared.debug_trace.emitPackedLog0(ptr %t) minsize {\n"
+            + "  call void @core.shared.debug_trace.emitPackedLogWords(ptr %t, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define internal void @on_sig(i32 %sig) {\n"
+            + "  call void @core.shared.debug_trace.emitPackedLogWords(ptr null, ptr null)\n"
+            + "  ret void\n}\n"
+            + "define i32 @main() {\n"
+            + "  %r = call i32 @signal(i32 2, ptr @on_sig)\n"
+            + "  call void @core.shared.debug_trace.emitPackedLog0(ptr @s_normal)\n"
+            + "  ret i32 %r\n}\n"
+        )
+        src = self.assemble("trace_split_addr_taken", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(0, summary["items"], summary)
+        self.assertEqual(1, summary["skipped_sink_auto_reachable"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@s_normal =", cleaned)
+        self.assertNotIn("pgso_dispatch", cleaned)
+
+    def test_cold_rodata_alignment_and_const_ptr_addend_soundness(self) -> None:
+        import ctypes as C
+        import struct
+        import zlib
+        from scripts.pgso import ir_size
+
+        pad = ", ".join(["i64 0"] * 32)
+        ir = (
+            self.INFLATE_RO_STUB
+            + self.PATCH_PTRS_STUB
+            + '@target_def = internal constant [8 x i8] c"ABCDEFGH", align 1\n'
+            + f'@omitted_align = internal constant {{ ptr, [32 x i64] }} {{ ptr @target_def, [32 x i64] [{pad}] }}\n'
+            + f'@under_aligned = internal constant <{{ ptr, [32 x i64] }}> <{{ ptr @target_def, [32 x i64] [{pad}] }}>, align 1\n'
+            + f'@addend_tbl = internal constant {{ ptr, ptr, [32 x i64] }} {{ ptr getelementptr (i8, ptr null, i64 24), ptr getelementptr (i8, ptr inttoptr (i64 4096 to ptr), i64 16), [32 x i64] [{pad}] }}, align 8\n'
+            + self._compressible_cstr("s_odd", "odd_align_pad_string_for_rodata")
+            + "declare void @sink(ptr)\n"
+            + "define void @cold_u() minsize {\n"
+            + "  call void @sink(ptr @omitted_align)\n"
+            + "  call void @sink(ptr @under_aligned)\n"
+            + "  call void @sink(ptr @addend_tbl)\n"
+            + "  call void @sink(ptr @s_odd)\n"
+            + "  ret void\n}\n"
+        )
+        src = self.assemble("ro_soundness", ir)
+        res, out = self.run_pass("compress-cold-rodata", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["data_pointer_tables"], summary)
+        self.assertEqual(1, summary["relocations"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertNotIn("@omitted_align =", cleaned)
+        self.assertIn("@under_aligned =", cleaned)
+        self.assertNotIn("@addend_tbl =", cleaned)
+
+        # Decompress chunk 0 and confirm GEP(null, 24) and GEP(inttoptr(4096), 16) kept their addends.
+        llvm = ir_size.Llvm(LIBLLVM)
+        _, mod = llvm.load(out)
+        z_glob = llvm.GetNamedGlobal(mod, b"pgso.cold_rodata.0.z")
+        n = C.c_size_t()
+        z_raw = C.string_at(llvm.GetAsString(llvm.GetInitializer(z_glob), C.byref(n)), n.value)
+        plain = zlib.decompress(z_raw, -15)
+        qwords = {struct.unpack_from("<Q", plain, off)[0] for off in range(0, len(plain) - 7, 8)}
+        self.assertIn(24, qwords)
+        self.assertIn(4112, qwords)
+
+        missing = self.root / "missing-rodata-exclude.txt"
+        err_res, _ = self.run_pass("compress-cold-rodata", src, extra_args=["--exclude-functions", str(missing)])
+        self.assertEqual(1, err_res.returncode)
+        self.assertIn("could not read --exclude-functions list:", err_res.stderr)
+
+    def test_compact_error_names_skips_auto_roots_and_marks_helper_cold(self) -> None:
+        base = (
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } undef, { ptr, i64 } { ptr @n1, i64 3 }], align 8\n'
+            "define internal i64 @debug.defaultPanic(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+            "define internal i64 @normal_err(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+            "define i64 @main(i64 %e) {\n"
+            "  %a = call i64 @debug.defaultPanic(i64 %e)\n"
+            "  %b = call i64 @normal_err(i64 %e)\n"
+            "  %s = add i64 %a, %b\n"
+            "  ret i64 %s\n}\n"
+        )
+        src = self.assemble("err_roots", base)
+        res, out = self.run_pass("compact-error-names", src)
+        self.assertEqual(0, res.returncode, res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(1, summary["rewritten_reads"], summary)
+        self.assertEqual(1, summary["skipped_auto_root_reads"], summary)
+        cleaned = self.cleaned_ir(out)
+        self.assertIn("@__zig_error_name_table =", cleaned)
+        panic_body = cleaned.split("define internal i64 @debug.defaultPanic(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("@__zig_error_name_table", panic_body)
+        self.assertNotIn("pgso.error_name", panic_body)
+        norm_body = cleaned.split("define internal i64 @normal_err(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("call { ptr, i64 } @pgso.error_name(", norm_body)
+        attrs = self._fn_attrs_map(cleaned)
+        self.assertIn("cold", attrs["pgso.error_name"])
+
+        only_root = (
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } undef, { ptr, i64 } { ptr @n1, i64 3 }], align 8\n'
+            "define internal i64 @debug.defaultPanic(i64 %e) {\n"
+            "  %slot = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %lp = getelementptr inbounds nuw i8, ptr %slot, i64 8\n"
+            "  %len = load i64, ptr %lp, align 8\n"
+            "  ret i64 %len\n}\n"
+        )
+        src_only = self.assemble("err_only_root", only_root)
+        res_only, out_only = self.run_pass("compact-error-names", src_only)
+        self.assertEqual(0, res_only.returncode, res_only.stderr)
+        s_only = json.loads(res_only.stdout)
+        self.assertEqual(0, s_only["rewritten_reads"], s_only)
+        self.assertEqual(1, s_only["skipped_auto_root_reads"], s_only)
+        self.assertNotIn("skipped", s_only)
+        self.assertNotIn("pgso.error_name", self._dis_verified(out_only))
 

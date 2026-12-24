@@ -34,10 +34,18 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         .title_model = definition.title_model,
         // Each protocol sends signed or encrypted reasoning back, so a model
         // that binds it does here too.
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic },
+        .agent_stream = .{
+            .context = context,
+            .stream_fn = stream,
+            .build_request_fn = build,
+            .project_replay_fn = replay_projection(definition.protocol),
+            .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+            .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+            .fixed_efforts_fn = declared_efforts,
+        },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
-        .permission_reviewer = .{ .context = context, .review_fn = review },
+        .permission_reviewer = .{ .context = context, .review_fn = review, .records_network_calls = true },
     };
 }
 
@@ -91,23 +99,27 @@ pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, re
     }
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
-    const level = effort_fields(metadata, request.provider_options.reasoning);
+    var outbound = request;
+    if (outbound.provider_options.reasoning) |effort| {
+        if (effort.isDefault()) outbound.provider_options.reasoning = null;
+    }
+    const level = effort_fields(metadata, outbound.provider_options.reasoning);
     return switch (definition.protocol) {
-        .@"openai-chat-completions" => codec.build_request(alloc, request, .{
+        .@"openai-chat-completions" => codec.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .output_limit_field = if (metadata) |known| known.output_limit_field orelse .max_tokens else .max_tokens,
             .request_fields = request_fields,
             .effort_fields = level,
         }),
-        .@"openai-responses" => responses.build_request(alloc, request, .{
+        .@"openai-responses" => responses.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .request_fields = request_fields,
             .effort_fields = level,
             .include_reasoning = declares_efforts(metadata),
         }),
-        .@"anthropic-messages" => anthropic_messages.build_request(alloc, request, .{
+        .@"anthropic-messages" => anthropic_messages.build_request(alloc, outbound, .{
             .tool_choice_mode = definition.tool_choice_mode,
             .provider = &identity,
             .request_fields = request_fields,
@@ -146,7 +158,7 @@ fn declares_efforts(metadata: ?definitions.ModelMetadata) bool {
 fn effort_fields(metadata: ?definitions.ModelMetadata, effort: ?types.ReasoningEffort) ?request_fragment.Fragment {
     const known = metadata orelse return null;
     const chosen = effort orelse return null;
-    const level = known.effort(chosen.label()) orelse return null;
+    const level = known.effort(chosen.gatewayValue() orelse return null) orelse return null;
     return level.fields;
 }
 
@@ -196,6 +208,36 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
     try std.testing.expect(request.messages[0].provider_replay.?.parts_json.ptr == replay.parts_json.ptr);
 }
 
+test "chat completions adapter clears auto reasoning across all protocols" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{
+        \\  "chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "chathi":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"model_metadata":{"model":{"reasoning_efforts":{"high":{"reasoning_effort":"high"}}}}},
+        \\  "resp":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "anth":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}
+        \\}
+    );
+    defer registry.deinit(alloc);
+    const base: streams.RequestData = .{
+        .model = "model",
+        .messages = &.{.{ .role = .user, .content = "hello" }},
+        .tool_choice = .none,
+        .provider_options = .{},
+    };
+    var auto_req = base;
+    auto_req.provider_options.reasoning = types.ReasoningEffort.auto;
+    for ([_][]const u8{ "chat", "chathi", "resp", "anth" }) |name| {
+        const def = registry.get(name).?;
+        const omitted = try build_for(def, alloc, base);
+        defer alloc.free(omitted);
+        const with_auto = try build_for(def, alloc, auto_req);
+        defer alloc.free(with_auto);
+        try std.testing.expectEqualStrings(omitted, with_auto);
+    }
+    try std.testing.expect(effort_fields(registry.get("chathi").?.metadata_for("model"), types.ReasoningEffort.auto) == null);
+}
+
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !streams.Result {
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     _ = try transport.tokenOf(definition_at(raw), request);
@@ -206,15 +248,19 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
 }
 
 /// Parses a successful streamed Chat Completions reply from `reader`,
-/// telling `progress` about each event when it is set.
-pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+/// telling `progress` about each event when it is set. Its failures carry no
+/// detail, so it masks no secret.
+pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: codec.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
     return codec.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
 }
 
-/// The same for an Anthropic Messages reply.
-fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+/// The same for an Anthropic Messages reply. Its failures do carry detail:
+/// an error event's whole data, or a fixed message in place of data past
+/// the local limit, never a cut of it. So it masks no secret itself, and
+/// `configured_transport` masks the whole detail after it returns.
+fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: anthropic_messages.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
     return anthropic_messages.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
@@ -236,6 +282,14 @@ fn metadata_entry(metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry
         .context_window = metadata.context_window orelse 0,
         .max_tokens = metadata.max_output_tokens orelse 0,
     };
+}
+
+/// The levels the connection's settings declare for `model`, its own or its
+/// `model_defaults`, and none for a model they say nothing about: the only
+/// levels `effort_fields` can send, known with no catalog.
+fn declared_efforts(raw: ?*anyopaque, model: []const u8) model_capabilities.ReasoningEffortOptions {
+    const metadata = definition_at(raw).metadata_for(model) orelse return .{};
+    return effort_options(metadata);
 }
 
 /// The levels a model's settings declare, in their order.
@@ -323,6 +377,26 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     errdefer entry.reasoning_efforts.deinit(alloc);
     try entry.reasoning_efforts.appendSlice(alloc, effort_options(metadata).slice());
     try entries.append(alloc, entry);
+}
+
+test "a custom connection never asks its provider for a compaction block, on every protocol, though its Claude and GPT replies still bind" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "responses":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "messages":{"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}}
+    );
+    defer registry.deinit(alloc);
+    for ([_][]const u8{ "chat", "responses", "messages" }) |id| {
+        errdefer std.debug.print("failed connection: {s}\n", .{id});
+        const adapter = bundle(registry.get(id).?).agent_stream.?;
+        try std.testing.expect(adapter.provider_compaction_fn == null);
+        for ([_][]const u8{ "claude-opus-4-6", "anthropic/claude-opus-5.5", "gpt-6.1-sol", "openai/gpt-6.3-astra" }) |model| {
+            try std.testing.expect(adapter.providerCompaction(model) == null);
+            // fx's own summary keeps no turn of these, as on any route.
+            try std.testing.expect(adapter.bindsReasoning(model));
+        }
+    }
 }
 
 test "configured connections never claim an authoritative model catalog" {
@@ -415,7 +489,7 @@ fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const
     // A thinking endpoint such as DeepSeek's refuses an earlier assistant tool
     // call without its reasoning_content, or restores the reasoning from the
     // call ID, and the reviewer must never see that reasoning. So the pending
-    // call stays out of the request; the instruction carries the exact action
+    // call stays out of the request; the user message carries the exact action
     // and its call ID as text (`tests/tla/auto_classifier/ReviewPacket.tla`
     // ReviewNeverRejected, NoReasoningToReviewer).
     const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
@@ -433,9 +507,9 @@ test "chat completions review request sends only the instruction and the user co
     var state = Review{ .definition = registry.get("local").?, .input = .{} };
     var cancel = std.atomic.Value(bool).init(false);
     const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
-    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action.\ntarget_tool_call_id: \"call_ds_1\"" }};
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action." }};
     const messages = [_]types.ChatMessage{
-        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .user, .content = "review_context_kind: normal\n\n<review_data encoding=\"xml-escaped-text\">target_tool_call_id: \"call_ds_1\"</review_data>\n" },
         .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_ds_1", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"rm victim.txt\"}}" }} },
     };
     const body = try build_review(&state, alloc, "model", "", &instructions, &messages, &.{}, "call_ds_1", deadline, &cancel);
@@ -446,7 +520,7 @@ test "chat completions review request sends only the instruction and the user co
     // A thinking endpoint such as DeepSeek's refuses an assistant tool call
     // without its reasoning, or restores that reasoning from the call ID, so
     // neither the call nor its ID goes out natively. The ID stays only as text
-    // in the instruction, and the call's arguments not at all.
+    // in the user message, and the call's arguments not at all.
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"assistant\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_calls\"") == null);
@@ -487,16 +561,23 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         .events = .{ .context = &event_context, .emit_fn = ignore_event },
         .cancel_flag = cancel,
     });
-    return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
+    return reviewSendOutcome(alloc, sent, delivery.load(), cancel.load(.seq_cst));
 }
 
-/// How a review send ends, from what its stream returned and whether the
-/// review was cancelled by then. It takes ownership of `sent`.
-fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
+/// How a review send ends, from what its stream returned, whether the request
+/// may have left, and whether the review was cancelled by then. Takes ownership
+/// of `sent`.
+fn reviewSendOutcome(
+    alloc: Allocator,
+    sent: anyerror!streams.Result,
+    delivery: streams.DeliveryCertainty.State,
+    cancelled: bool,
+) !classifier.TransportOutcome {
     var result = sent catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.RequiredToolMissing and !cancelled) return .{ .completion = .{ .completion = .{} } };
-        return classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+        const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+        return classifier.TransportOutcome.ofSendError(err, cancelled, cause);
     };
     errdefer result.deinit(alloc);
     if (cancelled) {
@@ -533,6 +614,7 @@ test "a custom connection's review send ends like the other reviewers' sends" {
     const cases = [_]struct {
         name: []const u8,
         sent: anyerror!streams.Result,
+        delivery: streams.DeliveryCertainty.State = .definitely_unsent,
         cancelled: bool = false,
         outcome: Tag,
         kind: ?classifier.TransportFailure.Kind = null,
@@ -549,13 +631,15 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         .{ .name = "a reply cut at its limit", .sent = finished(.length), .outcome = .failed, .kind = .rejected },
         .{ .name = "a proxy that refuses the sign-in", .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
         .{ .name = "no connection", .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .name = "timeout after send", .sent = error.ConnectionTimedOut, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
+        .{ .name = "network down after send", .sent = error.NetworkDown, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
         .{ .name = "a rate limit", .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
         .{ .name = "tool calls", .sent = finished(.tool_calls), .outcome = .completion },
         .{ .name = "no finish reason", .sent = finished(null), .outcome = .completion },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
-        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
+        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.delivery, case.cancelled);
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
         if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
@@ -604,5 +688,300 @@ test "eb03: ChatMessage.input_id leaves configured protocol request bodies byte-
         });
         defer alloc.free(body_with);
         try std.testing.expectEqualStrings(body_without, body_with);
+    }
+}
+
+// The Fast Talker of live steering v2 on a custom connection: the real
+// attempts send on this adapter, over loopback HTTP, to the URL the
+// connection's settings name (`tests/tla/talker/TalkerCustom.tla`).
+const talker_route = @import("talker_route_testing.zig");
+const talker_test_server = @import("responses_test_server.zig");
+const talker_module = @import("../core/talker/talker.zig");
+const profile_paths = @import("../core/shared/profile_paths.zig");
+const custom_replies = talker_route.custom_replies;
+
+const talker_key = "local-key";
+const talker_team = "team-a";
+
+/// A custom connection `local` on a loopback server, written to a private
+/// home's settings.json as a person writes it and read as fx reads it at
+/// launch, with real Talker attempts sending on it. Its `main` model
+/// declares high before low, `unranked` fast and deep, which no ladder
+/// ranks; each level sends its own `x_level` field.
+const CustomTalker = struct {
+    alloc: Allocator,
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    protocol: talker_route.CustomProtocol,
+    fetch: bool,
+    base_url: []u8,
+    registry: definitions.Registry,
+    harness: *talker_route.Harness,
+
+    fn start(alloc: Allocator, protocol: talker_route.CustomProtocol, fetch: bool, answers: []const talker_route.Reply) !*CustomTalker {
+        const self = try alloc.create(CustomTalker);
+        errdefer alloc.destroy(self);
+        self.* = .{ .alloc = alloc, .tmp = std.testing.tmpDir(.{}), .home = undefined, .protocol = protocol, .fetch = fetch, .base_url = undefined, .registry = undefined, .harness = undefined };
+        errdefer self.tmp.cleanup();
+        self.home = try io.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.home);
+        const server = try talker_test_server.Server.start(alloc, std.testing.io, answers);
+        errdefer server.stop();
+        self.base_url = try server.url(alloc, "/v1");
+        errdefer alloc.free(self.base_url);
+        const providers = try self.providersJson(self.base_url);
+        defer alloc.free(providers);
+        try self.writeSettings(providers);
+        self.registry = try definitions.Registry.parse_json(alloc, providers);
+        errdefer self.registry.deinit(alloc);
+        const definition = self.registry.get("local").?;
+        var stream_value = bundle(definition).agent_stream.?;
+        stream_value.trace_name = definition.id;
+        const route: talker_route.Route = .{
+            .provider = stream_value,
+            .provider_id = try model_provider.parse("local").?.bind(self.registry),
+            .endpoint_env = "",
+            .catalog = null,
+            .authoritative = false,
+            .main_model = "main",
+        };
+        self.harness = try talker_route.Harness.adopt(alloc, std.testing.io, route, server, &.{
+            .{ "HOME", self.home },
+            .{ "LOCAL_KEY", talker_key },
+            .{ "LOCAL_TEAM", talker_team },
+        });
+        return self;
+    }
+
+    fn stop(self: *CustomTalker) void {
+        self.harness.stop();
+        self.registry.deinit(self.alloc);
+        self.alloc.free(self.base_url);
+        self.alloc.free(self.home);
+        self.tmp.cleanup();
+        self.alloc.destroy(self);
+    }
+
+    fn providersJson(self: *const CustomTalker, base_url: []const u8) ![]u8 {
+        const protocol_name = switch (self.protocol) {
+            .chat => "openai-chat-completions",
+            .responses => "openai-responses",
+            .messages => "anthropic-messages",
+        };
+        return self.alloc.print(
+            \\{{"local":{{"protocol":"{s}","base_url":"{s}","auth":{{"type":"bearer","env":"LOCAL_KEY"}},"headers":{{"x-team":{{"env":"LOCAL_TEAM"}}}},"fetch_models":{},"model_metadata":{{"main":{{"reasoning_efforts":{{"high":{{"x_level":"high"}},"low":{{"x_level":"low"}}}}}},"unranked":{{"reasoning_efforts":{{"fast":{{"x_level":"fast"}},"deep":{{"x_level":"deep"}}}}}}}}}}}}
+        , .{ protocol_name, base_url, self.fetch });
+    }
+
+    /// Writes the profile's settings.json with `providers`, as a person does.
+    fn writeSettings(self: *CustomTalker, providers: []const u8) !void {
+        const path = try profile_paths.settingsPath(self.alloc, self.home);
+        defer self.alloc.free(path);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, std.Io.Dir.path.dirname(path).?);
+        const text = try self.alloc.print("{{\"providers\":{s}}}", .{providers});
+        defer self.alloc.free(text);
+        var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{ .truncate = true });
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, text);
+    }
+
+    /// Writes the connection to settings.json at `base_url`, such as another
+    /// one than fx launched with.
+    fn rebind(self: *CustomTalker, base_url: []const u8) !void {
+        const providers = try self.providersJson(base_url);
+        defer self.alloc.free(providers);
+        try self.writeSettings(providers);
+    }
+
+    fn credential() types.CredentialLease {
+        return talker_route.signIn(.configured, talker_key, "");
+    }
+
+    /// Asks with the profile's `fast_talker` value `settings_json` and
+    /// returns the report. The caller frees it with `Report.deinit`.
+    fn ask(self: *CustomTalker, input: u64, settings_json: []const u8) !talker_module.Report {
+        try self.harness.ask(input, settings_json, credential());
+        return self.harness.report(input);
+    }
+};
+
+/// The value of the level field a request body sends, or null.
+fn sentLevel(alloc: Allocator, body: []const u8) !?[]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const level = parsed.value.object.get("x_level") orelse return null;
+    return try alloc.dupe(u8, level.string);
+}
+
+fn expectLevel(body: []const u8, want: ?[]const u8) !void {
+    const level = try sentLevel(std.testing.allocator, body);
+    defer if (level) |name| std.testing.allocator.free(name);
+    try std.testing.expectEqualDeep(want, level);
+}
+
+fn expectNoModelList(requests: []const talker_route.Request) !void {
+    for (requests) |request| try std.testing.expect(!std.mem.startsWith(u8, request.head, "GET "));
+}
+
+test "a custom connection's Fast Talker request keeps its endpoint, key, and headers on every protocol, at its lowest declared level, beside an unchanged main request" {
+    const alloc = std.testing.allocator;
+    inline for (comptime std.enums.values(talker_route.CustomProtocol)) |protocol| {
+        errdefer std.debug.print("failed protocol: {t}\n", .{protocol});
+        const answers = [_]talker_route.Reply{
+            .{ .events = custom_replies.text(protocol, custom_replies.status_json) },
+            .{ .events = custom_replies.text(protocol, "The database tests passed.") },
+        };
+        const custom = try CustomTalker.start(alloc, protocol, false, &answers);
+        defer custom.stop();
+
+        // The profile's other entries never apply to the connection.
+        var report = try custom.ask(1, "{\"gateway\":{\"model\":\"openai/gpt-6-mini\",\"effort\":\"xhigh\"}}");
+        defer report.deinit(alloc);
+        try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.status, report.outcome.reply.intent);
+        try std.testing.expectEqual(@as(?u64, 18), report.usage.output_tokens);
+        var main = try custom.harness.startMain(CustomTalker.credential());
+        const main_text = try main.finish(std.testing.io);
+        defer alloc.free(main_text);
+        try std.testing.expectEqualStrings("The database tests passed.", main_text);
+
+        const requests = custom.harness.server.waitFor(2);
+        const sent = requests[0];
+        const path = comptime switch (protocol) {
+            .chat => "/chat/completions",
+            .responses => "/responses",
+            .messages => "/messages",
+        };
+        try std.testing.expect(std.mem.startsWith(u8, sent.head, "POST /v1" ++ path ++ " "));
+        try std.testing.expectEqualStrings("Bearer " ++ talker_key, sent.header("authorization").?);
+        try std.testing.expectEqualStrings(talker_team, sent.header("x-team").?);
+        try std.testing.expect(std.mem.find(u8, sent.body, "\"model\":\"main\"") != null);
+        // High comes first in the settings; low is the lowest rank, sent at
+        // once with no catalog, through its declared field.
+        try expectLevel(sent.body, "low");
+        try std.testing.expect(std.mem.find(u8, sent.body, "Did the connection test pass?") != null);
+        try std.testing.expectEqual(@as(usize, 1), talker_route.count(sent.body, "\"name\":\"ask_user_question\""));
+        try std.testing.expect(std.mem.find(u8, sent.body, "permission_decision") == null);
+        try std.testing.expect(std.mem.find(u8, sent.body, "azure") == null);
+        // The main request keeps its own model and effort.
+        try std.testing.expect(std.mem.find(u8, requests[1].body, "\"model\":\"main\"") != null);
+        try expectLevel(requests[1].body, "high");
+        try expectNoModelList(requests);
+        try custom.harness.expectNoGatewayRequest();
+    }
+}
+
+test "on a custom connection an explicit fast sends its declared fields, and unranked levels or an undeclared one send none" {
+    const alloc = std.testing.allocator;
+    inline for (comptime std.enums.values(talker_route.CustomProtocol)) |protocol| {
+        errdefer std.debug.print("failed protocol: {t}\n", .{protocol});
+        const status: talker_route.Reply = .{ .events = custom_replies.text(protocol, custom_replies.status_json) };
+        const custom = try CustomTalker.start(alloc, protocol, false, &.{ status, status, status, status });
+        defer custom.stop();
+        const Case = struct { settings: []const u8, model: []const u8, level: ?[]const u8 };
+        const cases = [_]Case{
+            .{ .settings = "{\"local\":{\"model\":\"unranked\",\"effort\":\"fast\"}}", .model = "unranked", .level = "fast" },
+            .{ .settings = "{\"local\":{\"model\":\"unranked\"}}", .model = "unranked", .level = null },
+            .{ .settings = "{\"local\":{\"model\":\"unranked\",\"effort\":\"low\"}}", .model = "unranked", .level = null },
+            .{ .settings = "{\"local\":{\"effort\":\"auto\"}}", .model = "main", .level = null },
+        };
+        for (cases, 1..) |case, input| {
+            errdefer std.debug.print("failed case: {s}\n", .{case.settings});
+            var report = try custom.ask(input, case.settings);
+            defer report.deinit(alloc);
+            try std.testing.expect(report.outcome == .reply);
+            const request = custom.harness.server.waitFor(input)[input - 1];
+            var model_field: [64]u8 = undefined;
+            try std.testing.expect(std.mem.find(u8, request.body, try std.mem.print(&model_field, "\"model\":\"{s}\"", .{case.model})) != null);
+            try expectLevel(request.body, case.level);
+        }
+    }
+}
+
+test "a custom connection's Fast Talker never asks the server for its model list, with fetch_models off or on" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |fetch| {
+        const custom = try CustomTalker.start(alloc, .chat, fetch, &.{.{ .events = custom_replies.text(.chat, custom_replies.status_json) }});
+        defer custom.stop();
+        var report = try custom.ask(1, "{}");
+        defer report.deinit(alloc);
+        try std.testing.expect(report.outcome == .reply);
+        try std.testing.expectEqual(@as(usize, 1), custom.harness.server.received().len);
+        try expectNoModelList(custom.harness.server.received());
+    }
+}
+
+test "a custom connection whose binding changed in settings.json, or was removed, sends no Fast Talker request and ends it as one failure" {
+    const alloc = std.testing.allocator;
+    const status: talker_route.Reply = .{ .events = custom_replies.text(.messages, custom_replies.status_json) };
+    const custom = try CustomTalker.start(alloc, .messages, false, &.{ status, status });
+    defer custom.stop();
+
+    var sent = try custom.ask(1, "{}");
+    defer sent.deinit(alloc);
+    try std.testing.expect(sent.outcome == .reply);
+
+    // Another base_url, then no connection at all: nothing goes out, and
+    // live steering gets one failure, so one notice and one post.
+    const moved = try alloc.print("{s}/moved", .{custom.base_url});
+    defer alloc.free(moved);
+    try custom.rebind(moved);
+    var changed = try custom.ask(2, "{}");
+    defer changed.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, changed.outcome);
+    try std.testing.expect(changed.event(0).?.payload == .failed);
+    try custom.writeSettings("{}");
+    var removed = try custom.ask(3, "{}");
+    defer removed.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, removed.outcome);
+    try std.testing.expectEqual(@as(usize, 1), custom.harness.server.received().len);
+    // A settings file caught mid-edit, which does not parse, proves no
+    // binding either.
+    try custom.writeSettings("{\"local\":");
+    var unreadable = try custom.ask(6, "{}");
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, unreadable.outcome);
+    try std.testing.expectEqual(@as(usize, 1), custom.harness.server.received().len);
+
+    // Back to the binding fx launched with: the next steer goes out.
+    try custom.rebind(custom.base_url);
+    var restored = try custom.ask(4, "{}");
+    defer restored.deinit(alloc);
+    try std.testing.expect(restored.outcome == .reply);
+    try std.testing.expectEqual(@as(usize, 2), custom.harness.server.waitFor(2).len);
+
+    // A connection that names no binding has none to keep.
+    custom.harness.route.provider_id.configured.binding = null;
+    var unbound = try custom.ask(5, "{}");
+    defer unbound.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, unbound.outcome);
+    try std.testing.expectEqual(@as(usize, 2), custom.harness.server.received().len);
+    try custom.harness.expectNoGatewayRequest();
+}
+
+test "a custom connection's Fast Talker reply: a refused model is one failure sent nowhere else, a question asks, and other text is malformed" {
+    const alloc = std.testing.allocator;
+    inline for (comptime std.enums.values(talker_route.CustomProtocol)) |protocol| {
+        errdefer std.debug.print("failed protocol: {t}\n", .{protocol});
+        const answers = [_]talker_route.Reply{
+            .{ .refused = .{ .status = "404 Not Found", .body = "{\"error\":{\"message\":\"model 'small/chat' not found\",\"type\":\"not_found_error\"}}" } },
+            .{ .events = custom_replies.call(protocol, "ask_user_question", talker_module.fixtures.question_args) },
+            .{ .events = custom_replies.text(protocol, "Sure, I'll switch to Postgres.") },
+        };
+        const custom = try CustomTalker.start(alloc, protocol, false, &answers);
+        defer custom.stop();
+
+        var refused = try custom.ask(1, "{\"local\":{\"model\":\"small/chat\"}}");
+        defer refused.deinit(alloc);
+        try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, refused.outcome);
+        try std.testing.expectEqual(@as(usize, 1), custom.harness.server.received().len);
+
+        var question = try custom.ask(2, "{}");
+        defer question.deinit(alloc);
+        try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.clarify, question.outcome.reply.intent);
+        var malformed = try custom.ask(3, "{}");
+        defer malformed.deinit(alloc);
+        try std.testing.expectEqual(talker_module.Outcome{ .failed = .malformed }, malformed.outcome);
+        try std.testing.expectEqual(@as(usize, 3), custom.harness.server.received().len);
+        try custom.harness.expectNoGatewayRequest();
     }
 }

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -16,8 +16,9 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
-import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
+import { type FakeVercelFaults, type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import { endedLogLines, onlySessionId } from "./saved-sessions";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -35,6 +36,7 @@ import {
   writeCliLoginAndTeam,
 } from "./remote-setup-fixture";
 import { bunSpawnFxSync, spawnFx } from "./fx-spawn";
+import { waitForFileState } from "./fixtures/shared-helpers";
 
 // The `runner` field of `shell`. With the sandbox policy on, the shell schema
 // advertises it, and a run that names it goes to its placement. The sandbox
@@ -228,7 +230,7 @@ function toolTexts(gateway: Gateway): string {
 function runSessionId(body: string): string {
   for (const text of toolResultsIn(body)) {
     if (!text.startsWith("{")) continue;
-    const sessionId = (JSON.parse(text) as { session_id?: string }).session_id;
+    const sessionId = parseToolResultJson<{ session_id?: string }>(text).session_id;
     if (sessionId) return sessionId;
   }
   throw new Error("the shell result has no session_id");
@@ -814,7 +816,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
           action: "run",
           command: "sleep 2; echo done",
           runner: "remote",
-          yield_time_ms: 200,
+          yield_time_ms: 0,
         }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", {
@@ -1013,8 +1015,26 @@ async function acpRun(
     };
     stopReasons.push(String(result.stopReason));
   }
-  proc.stdin!.end();
+  await endAcp(proc);
   return { elicitations, stopReasons, permissions, updates, sessionId: created.sessionId };
+}
+
+/// Closes the client's input and waits for `fx acp` to exit. Until it exits it
+/// holds the session's writer lock, and another `fx acp` that opens the session
+/// is told it is busy (R3.6).
+async function endAcp(proc: ChildProcess): Promise<void> {
+  const exited =
+    proc.exitCode !== null || proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("fx acp did not exit after its input closed")), TIMEOUT);
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+  proc.stdin!.end();
+  await exited;
 }
 
 describe("a command grant names its placement and project (A1, AC-13)", () => {
@@ -1044,7 +1064,7 @@ describe("a command grant names its placement and project (A1, AC-13)", () => {
   }, TIMEOUT * 3);
 });
 
-// ---- FXC-2596: a hostile refusal reaches the model encoded and the person plain ----
+// ---- A hostile refusal reaches the model encoded and the person plain ----
 
 // The text as it sits inside a JSON string, without the quotes.
 function jsonText(text: string): string {
@@ -1101,7 +1121,8 @@ async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Arra
   const loaded = responseTo(2);
   send({ id: 2, method: "session/load", params: { sessionId, mcpServers: [] } });
   await loaded;
-  proc.stdin!.end();
+  await endAcp(proc);
+  expect(received.find((message) => message.id === 2)?.error).toBeUndefined();
   return received.filter((message) => message.method === "session/update");
 }
 
@@ -1159,7 +1180,7 @@ async function expectHostileRefusal(options: {
   );
 }
 
-describe("FXC-2596: a hostile sandbox config or provider refusal shows plain text to the person", () => {
+describe("a hostile sandbox config or provider refusal shows plain text to the person", () => {
   test("a config path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
     await expectHostileRefusal({
       call: "call_hostile_config",
@@ -1185,7 +1206,7 @@ describe("FXC-2596: a hostile sandbox config or provider refusal shows plain tex
   }, TIMEOUT * 3);
 });
 
-describe("FXC-2621: a hostile remote cwd refusal shows plain text to the person", () => {
+describe("a hostile remote cwd refusal shows plain text to the person", () => {
   test("a workspace folder with ESC, BEL, LF and a quote: the encoded text, the log and ACP show plain text", async () => {
     await expectHostileRefusal({
       call: "call_hostile_cwd",
@@ -2264,7 +2285,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -2327,7 +2348,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = (JSON.parse(raw) as { output_delta?: string }).output_delta ?? "";
+            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -2625,6 +2646,10 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     runner?.stop();
     rmSync(runRoot, { recursive: true, force: true });
   });
+  // A test that sets a fault and ends before the fake uses it must not hand the fault to the next test.
+  afterEach(() => {
+    for (const key of Object.keys(runner.api.faults) as Array<keyof FakeVercelFaults>) delete runner.api.faults[key];
+  });
 
   function makeRepo(key: string): string {
     const repo = join(runRoot, "repos", key);
@@ -2653,6 +2678,9 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     bringBack: string[] = [],
     extra: string[] = [],
     mode: "remote" | "isolated" = "remote",
+    graceMs = 30_000,
+    ignored: Array<"INT" | "HUP"> = [],
+    apiUrl = runner.api.url,
   ): { child: ChildProcess; result: Promise<RunnerResult> } {
     const home = homeOf(repo);
     const state = stateOf(repo);
@@ -2684,15 +2712,22 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       "--user-id",
       "usr_fake",
       "--grace-ms",
-      "30000",
+      String(graceMs),
       ...include.flatMap((path) => ["--include", path]),
       ...bringBack.flatMap((path) => ["--bring-back", path]),
       ...extra,
       "--",
       command,
     ];
-    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env };
-    const child = spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...runner.env, FX_TEST_VERCEL_API_URL: apiUrl };
+    // A shell that ignores a signal and then execs fx hands fx the signal ignored, as nohup does.
+    const child = ignored.length === 0
+      ? spawnFx(args, { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn("sh", ["-c", `trap '' ${ignored.join(" ")}; exec "$0" "$@"`, FX_BIN, ...args], {
+        cwd: repo,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
     children.push(child);
     const result = new Promise<RunnerResult>((resolve, reject) => {
       let stdout = "";
@@ -2752,6 +2787,16 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
 
   const execsSince = (before: number) =>
     runner.api.log.slice(before).filter((entry) => entry.route === "cmd" && entry.kind === "exec").length;
+
+  // The signal of each kill request in `entries`, in the order the runner sent them (V10).
+  const killSignals = (entries: FakeVercelLogEntry[]) =>
+    entries.filter((entry) => entry.route === "kill").map((entry) => (entry.body as { signal?: number } | undefined)?.signal);
+
+  // The fake's view of the command that the exec in `entries` started.
+  const execCommandOf = (entries: FakeVercelLogEntry[]) => {
+    const exec = entries.find((entry) => entry.route === "cmd" && entry.kind === "exec");
+    return runner.api.commands().find((view) => view.id === exec?.commandId);
+  };
 
   test("AC-3: stdout, stderr and exit 7, one N14 line, the write, exec and bring-back in order, and made.txt only after the bring-back request", async () => {
     const repo = makeRepo("ac-3");
@@ -2848,26 +2893,303 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(runner.api.commands().some((view) => view.status === "killed" && view.signals.includes(15))).toBe(true);
   }, TIMEOUT * 2);
 
+  test("a SIGINT stops a running command as SIGTERM does: exit 130, N5, kill 15 then 9, within the grace (V10)", async () => {
+    const graceMs = 2_000;
+    const before = runner.api.log.length;
+    // The command ignores SIGTERM, so only the kill 9 ends it. It says so once the trap is set,
+    // and the stop comes only then: a kill 15 before the trap would end it at once.
+    const run = spawnRemote(makeRepo("stop-sigint"), "trap '' TERM; echo ready; exec sleep 30", [], [], [], "remote", graceMs);
+    await new Promise<void>((ready) => run.child.stdout?.on("data", (chunk) => {
+      if (String(chunk).includes("ready")) ready();
+    }));
+    const stoppedAt = Date.now();
+    run.child.kill("SIGINT");
+    const result = await run.result;
+    expect(Date.now() - stoppedAt).toBeLessThan(graceMs);
+    expect(result.code).toBe(130);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+    const kills = runner.api.log.slice(before).filter((entry) => entry.route === "kill");
+    expect(kills.map((entry) => (entry.body as { signal?: number } | undefined)?.signal)).toEqual([15, 9]);
+  }, TIMEOUT * 2);
+
   test("a connection that drops after the exec body and before the command line is unknown: exit 255 with N3, one exec (V7, AC-10)", async () => {
     runner.api.faults.dropAfterExecBody = "not_run";
-    const before = runner.api.log.length;
-    const result = await runRemote(makeRepo("drop-before-line"), "true");
-    expect(result.code).toBe(255);
-    expect(result.stderr).toBe("fx: result unknown: the command may have run; fx did not send it again\n");
-    expect(execsSince(before)).toBe(1);
+    try {
+      const before = runner.api.log.length;
+      const result = await runRemote(makeRepo("drop-before-line"), "true");
+      expect(result.code).toBe(255);
+      expect(result.stderr).toBe("fx: result unknown: the command may have run; fx did not send it again\n");
+      expect(execsSince(before)).toBe(1);
+    } finally {
+      runner.api.faults.dropAfterExecBody = undefined;
+    }
   }, TIMEOUT * 2);
 
   test("a quiet close reattaches: output a then b once each, exit 0, one exec, one logs and one wait (V8, AC-11)", async () => {
     runner.api.faults.idleCloseAfterBytes = 1;
-    const before = runner.api.log.length;
-    const result = await runRemote(makeRepo("reattach"), "printf a; sleep 0.4; printf b; exit 0");
-    expect(result.stdout).toBe("ab");
-    expect(result.stderr).toBe(ranLine(0));
-    expect(result.code).toBe(0);
-    const routes = runner.api.log.slice(before).map((entry) => entry.route);
-    expect(execsSince(before)).toBe(1);
-    expect(routes.filter((route) => route === "cmdLogs")).toHaveLength(1);
-    expect(routes.filter((route) => route === "cmdGet")).toHaveLength(1);
+    try {
+      const before = runner.api.log.length;
+      const result = await runRemote(makeRepo("reattach"), "printf a; sleep 0.4; printf b; exit 0");
+      expect(result.stdout).toBe("ab");
+      expect(result.stderr).toBe(ranLine(0));
+      expect(result.code).toBe(0);
+      const routes = runner.api.log.slice(before).map((entry) => entry.route);
+      expect(execsSince(before)).toBe(1);
+      expect(routes.filter((route) => route === "cmdLogs")).toHaveLength(1);
+      expect(routes.filter((route) => route === "cmdGet")).toHaveLength(1);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach waits on a stalled exit code stops the run within the grace: exit 143, kills 15 then 9 (V8, V10)", async () => {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.stallWait = true;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-stalled-wait"), "printf a; exit 0", [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: wait answer held")));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await Promise.race([run.result, Bun.sleep(graceMs).then(() => null)]);
+      const elapsed = Date.now() - stoppedAt;
+      // A runner that missed the grace still hangs on the held wait, so the test ends it.
+      if (result === null) run.child.kill("SIGKILL");
+      expect(result).not.toBeNull();
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result!.code).toBe(143);
+      expect(result!.stdout).toBe("a");
+      expect(result!.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+      expect(killSignals(runner.api.log.slice(before))).toEqual([15, 9]);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+      runner.api.faults.stallWait = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  test("a SIGINT while the reattach waits on a stalled exit code stops the run within the grace: exit 130, kills 15 then 9 (V8, V10)", async () => {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.stallWait = true;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-sigint-stalled-wait"), "printf a; exit 0", [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: wait answer held")));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGINT");
+      const result = await Promise.race([run.result, Bun.sleep(graceMs).then(() => null)]);
+      const elapsed = Date.now() - stoppedAt;
+      // A runner that missed the grace still hangs on the held wait, so the test ends it.
+      if (result === null) run.child.kill("SIGKILL");
+      expect(result).not.toBeNull();
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result!.code).toBe(130);
+      expect(result!.stdout).toBe("a");
+      expect(result!.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+      expect(killSignals(runner.api.log.slice(before))).toEqual([15, 9]);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+      runner.api.faults.stallWait = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  // Stops the command with SIGTERM while the reattach reads its logs. The exit the reattach then reads confirms the
+  // stop after `kills`: exit 143 with N5, one exec, no bring-back, and the command killed in the sandbox (V8, V10).
+  async function expectConfirmedStopWhileReattached(key: string, command: string, kills: number[]): Promise<void> {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo(key), command, [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.route === "cmdLogs" && entry.status === 200));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await run.result;
+      const elapsed = Date.now() - stoppedAt;
+      const later = runner.api.log.slice(before);
+      expect({ kills: killSignals(later), command: execCommandOf(later)?.status }).toEqual({ kills, command: "killed" });
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result.code).toBe(143);
+      expect(result.stdout).toBe("a");
+      expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+      expect(execsSince(before)).toBe(1);
+      expect(later.some((entry) => entry.kind === "bring_back")).toBe(false);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+    }
+  }
+
+  test("a SIGTERM while the reattach reads logs is a confirmed stop when kill 15 ends the command: exit 143, N5, kill 15 only (V8, V10)", async () => {
+    await expectConfirmedStopWhileReattached("stop-reattach-kill-15", "printf a; exec sleep 30", [15]);
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach reads logs is a confirmed stop when only kill 9 ends the command: exit 143, N5, kills 15 then 9 (V8, V10)", async () => {
+    // The trap is set before the first byte, and the stop comes only after it, so kill 15 cannot end the command.
+    await expectConfirmedStopWhileReattached("stop-reattach-kill-9", "trap '' TERM; printf a; exec sleep 30", [15, 9]);
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach reads logs that fail as kill 15 lands still sends kill 9 and confirms the stop: exit 143, no command left running (V8, V10)", async () => {
+    // The command ignores SIGTERM, so only kill 9 ends it. Its exec stream closes after the first byte, which comes
+    // once the trap is set, and the reattach's logs answer 502 as soon as kill 15 has acted.
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.failLogsAtKill = 1;
+    try {
+      const graceMs = 2_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-logs-fail-at-kill"), "trap '' TERM; printf a; exec sleep 30", [], [], [], "remote", graceMs);
+      await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: logs answer held until a kill")));
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await run.result;
+      const elapsed = Date.now() - stoppedAt;
+      const later = runner.api.log.slice(before);
+      expect({ kills: killSignals(later), command: execCommandOf(later)?.status }).toEqual({ kills: [15, 9], command: "killed" });
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result.code).toBe(143);
+      expect(result.stdout).toBe("a");
+      expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+      expect(execsSince(before)).toBe(1);
+    } finally {
+      runner.api.faults.idleCloseAfterBytes = undefined;
+      runner.api.faults.failLogsAtKill = undefined;
+    }
+  }, TIMEOUT * 2);
+
+  // A front between the runner and the fake API: it passes every connection through, and after `hold` it makes
+  // the next connect take about 1 s, as a slow network does. Its listener has a backlog of 0, so one connection it
+  // has not accepted fills the queue. A hold puts its own connection there, so Linux drops the next connect's SYN;
+  // as soon as /proc shows that connect waiting, the front frees the queue, and the client's resent SYN, after its
+  // first retransmit timeout of 1 s, connects. Linux only, as /proc/net/tcp and the dropped SYN are.
+  const SLOW_CONNECT_FRONT = [
+    "import select, socket, sys",
+    "upstream_port = int(sys.argv[1])",
+    "listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+    "listener.bind(('127.0.0.1', 0))",
+    "listener.listen(0)",
+    "port = listener.getsockname()[1]",
+    "peers = {}",
+    "held = None",
+    "def say(text):",
+    "    sys.stdout.write(text + '\\n')",
+    "    sys.stdout.flush()",
+    "def connect_waiting():",
+    "    with open('/proc/net/tcp') as table:",
+    "        for row in table.readlines()[1:]:",
+    "            fields = row.split()",
+    "            if fields[2].endswith(':%04X' % port) and fields[3] == '02':",
+    "                return True",
+    "    return False",
+    "def close_pair(sock):",
+    "    other = peers.pop(sock, None)",
+    "    sock.close()",
+    "    if other is not None:",
+    "        peers.pop(other, None)",
+    "        other.close()",
+    "say('port %d' % port)",
+    "while True:",
+    "    watched = [sys.stdin] + list(peers) + ([listener] if held is None else [])",
+    "    ready, _, _ = select.select(watched, [], [], None if held is None else 0.005)",
+    "    if held is not None and connect_waiting():",
+    "        listener.accept()[0].close()",
+    "        held.close()",
+    "        held = None",
+    "        say('released')",
+    "        continue",
+    "    for sock in ready:",
+    "        if sock is sys.stdin:",
+    "            line = sys.stdin.readline()",
+    "            if not line:",
+    "                sys.exit(0)",
+    "            if line.strip() == 'hold':",
+    "                held = socket.create_connection(('127.0.0.1', port), timeout=5)",
+    "                say('holding')",
+    "        elif sock is listener:",
+    "            client = listener.accept()[0]",
+    "            server = socket.create_connection(('127.0.0.1', upstream_port), timeout=5)",
+    "            server.settimeout(None)",
+    "            peers[client] = server",
+    "            peers[server] = client",
+    "        elif sock in peers:",
+    "            try:",
+    "                data = sock.recv(65536)",
+    "                if data:",
+    "                    peers[sock].sendall(data)",
+    "                    continue",
+    "            except OSError:",
+    "                pass",
+    "            close_pair(sock)",
+  ].join("\n");
+
+  async function startSlowConnectFront(upstream: string) {
+    const front = Bun.spawn(["python3", "-c", SLOW_CONNECT_FRONT, new URL(upstream).port], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    const lines: string[] = [];
+    const waiters: Array<{ prefix: string; found: (line: string) => void }> = [];
+    void (async () => {
+      const decoder = new TextDecoder();
+      let text = "";
+      for await (const chunk of front.stdout) {
+        text += decoder.decode(chunk, { stream: true });
+        for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n")) {
+          const line = text.slice(0, end);
+          text = text.slice(end + 1);
+          lines.push(line);
+          for (const waiter of waiters.splice(0)) {
+            if (line.startsWith(waiter.prefix)) waiter.found(line);
+            else waiters.push(waiter);
+          }
+        }
+      }
+    })();
+    const lineFrom = (prefix: string) =>
+      new Promise<string>((found) => {
+        const line = lines.find((item) => item.startsWith(prefix));
+        if (line === undefined) waiters.push({ prefix, found });
+        else found(line);
+      });
+    const port = (await lineFrom("port ")).slice("port ".length);
+    return {
+      url: `http://127.0.0.1:${port}`,
+      async hold(): Promise<void> {
+        front.stdin.write("hold\n");
+        front.stdin.flush();
+        await lineFrom("holding");
+      },
+      released: () => lineFrom("released"),
+      stop: () => front.kill(),
+    };
+  }
+
+  test.skipIf(process.platform !== "linux" || !Bun.which("python3"))("a SIGTERM whose kill 15 connects slowly and whose kills get no answer still stops within the default grace: exit 143, kills 15 then 9 (V10, V11)", async () => {
+    // The default grace gives each kill a quarter of 1,200 ms, its connect included. Kill 15's connect takes
+    // about 1 s of it, and no kill is answered, so each call ends only at its own limit.
+    runner.api.faults.slowKillMs = 30_000;
+    const front = await startSlowConnectFront(runner.api.url);
+    try {
+      const graceMs = 5_000;
+      const before = runner.api.log.length;
+      const run = spawnRemote(makeRepo("stop-slow-kill-connect"), "trap '' TERM; printf a; exec sleep 30", [], [], [], "remote", graceMs, [], front.url);
+      await new Promise<void>((ready) => run.child.stdout?.on("data", () => ready()));
+      await front.hold();
+      const stoppedAt = Date.now();
+      run.child.kill("SIGTERM");
+      const result = await run.result;
+      const elapsed = Date.now() - stoppedAt;
+      await front.released();
+      const later = runner.api.log.slice(before);
+      const kills = later.filter((entry) => entry.route === "kill");
+      // The slow connect is the case under test: kill 15 reached the fake only after about 1 s.
+      expect(runner.api.startedAt + kills[0]!.at - stoppedAt).toBeGreaterThanOrEqual(800);
+      expect(killSignals(later)).toEqual([15, 9]);
+      expect(elapsed).toBeLessThan(graceMs);
+      expect(result.code).toBe(143);
+      expect(result.stdout).toBe("a");
+      expect(result.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+    } finally {
+      front.stop();
+      runner.api.faults.slowKillMs = undefined;
+    }
   }, TIMEOUT * 2);
 
   test("a session with 25 minutes left is extended before the exec (V12, AC-28)", async () => {
@@ -3226,7 +3548,13 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const thisRun = spawnRemote(repo, "while [ ! -e .git/stop ]; do sleep 0.05; done", [], ["zig-out/bin"]);
     await waitFor(() => execsSince(before) >= 1);
     const overlap = spawnRemote(repo, "mkdir -p zig-out/bin && echo O > zig-out/bin/fx && sleep 30", [], ["zig-out/bin"]);
-    await waitFor(() => execsSince(before) >= 2 && existsSync(join(sandboxRoot, "zig-out", "bin", "fx")));
+    await waitFor(() => execsSince(before) >= 2);
+    // The shell's > creates the file before echo writes in it, so the stop
+    // waits for the text, not only for the file.
+    await waitForFileState(join(sandboxRoot, "zig-out", "bin", "fx"), (state) => state === "O\n", {
+      timeoutMs: TIMEOUT,
+      describe: "the overlapping run's line O",
+    });
     overlap.child.kill("SIGTERM");
     expect((await overlap.result).code).toBe(143);
     writeFileSync(join(sandboxRoot, ".git", "stop"), "");
@@ -3623,7 +3951,12 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     try {
       expect((await runRemote(repo, "true")).code).toBe(0);
       const stopping = spawnRemote(repo, "echo made > made.txt; sleep 30");
-      await waitFor(() => existsSync(join(runner.api.remotePath(repo), "made.txt")));
+      // The shell's > creates the file before echo writes in it, so the stop
+      // waits for the text, not only for the file.
+      await waitForFileState(join(runner.api.remotePath(repo), "made.txt"), (state) => state === "made\n", {
+        timeoutMs: TIMEOUT,
+        describe: "the stopped run's line made",
+      });
       stopping.child.kill("SIGTERM");
       expect((await stopping.result).code).toBe(143);
       for (let index = 0; index < 2100; index++) writeFileSync(join(repo, `pushed-${index}.txt`), `${index}\n`);
@@ -3868,13 +4201,15 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
 
   test("a pending name whose folder became a link in the sandbox brings back nothing from outside the repository (V9)", async () => {
     const repo = makeRepo("pending-link");
+    const linkTarget = join(runRoot, "pending-link-target");
+    const quotedTarget = shellQuote(linkTarget);
     try {
       expect((await runRemote(repo, "mkdir -p d && for i in $(seq 1 2100); do : > d/f$i; done")).code).toBe(0);
       const manifest = JSON.parse(readFileSync(join(stateOf(repo), "manifest.json"), "utf8")) as { pending_back: string[] };
       expect(manifest.pending_back.length).toBeGreaterThan(0);
       const second = await runRemote(
         repo,
-        "rm -rf d && mkdir -p /tmp/fx-link-target && for i in $(seq 1 2100); do echo leak > /tmp/fx-link-target/f$i; done && ln -s /tmp/fx-link-target d",
+        `rm -rf d && mkdir -p ${quotedTarget} && for i in $(seq 1 2100); do echo leak > ${quotedTarget}/f$i; done && ln -s ${quotedTarget} d`,
       );
       expect(second.code).toBe(0);
       // The link `d` is itself a walked entry that is not a regular file, so it counts once more.
@@ -3887,7 +4222,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       }
     } finally {
       discardRepo(repo);
-      rmSync("/tmp/fx-link-target", { recursive: true, force: true });
+      rmSync(linkTarget, { recursive: true, force: true });
     }
   }, TIMEOUT * 4);
 
@@ -3899,6 +4234,63 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.stderr).toBe("fx: did not run: profile media has an unknown argument --bogus\n");
     expect(runner.api.log.slice(before).some((entry) => entry.route === "createSandbox")).toBe(false);
   }, TIMEOUT);
+
+  // --- The stop signals a terminal sends, and the ones the runner's parent ignored (V10) ---
+
+  // Resolves once the command's `ready` line reaches the runner's stdout, so the runner knows the command's id.
+  const readyLine = (child: ChildProcess) =>
+    new Promise<void>((ready) => child.stdout?.on("data", (chunk) => {
+      if (String(chunk).includes("ready")) ready();
+    }));
+
+  // The signal of each kill request in `entries`, and what the fake left the exec's command as.
+  const stopSteps = (entries: FakeVercelLogEntry[]) => {
+    const exec = entries.find((entry) => entry.route === "cmd" && entry.kind === "exec");
+    return {
+      kills: entries.filter((entry) => entry.route === "kill").map((entry) => (entry.body as { signal?: number } | undefined)?.signal),
+      command: runner.api.commands().find((view) => view.id === exec?.commandId)?.status,
+    };
+  };
+
+  test("a SIGHUP stops a running command as SIGTERM does: exit 129, N5, and the command is killed (V10)", async () => {
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("stop-sighup"), "echo ready; exec sleep 30");
+    await readyLine(run.child);
+    run.child.kill("SIGHUP");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [15], command: "killed" });
+    expect(result.code).toBe(129);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+  }, TIMEOUT * 2);
+
+  test("a SIGINT that the runner's parent ignored does not stop the run: the command ends on its own with its own exit code (V10)", async () => {
+    const repo = makeRepo("ignored-sigint");
+    const before = runner.api.log.length;
+    // The command waits for a file that the test makes in the sandbox only after the SIGINT.
+    const run = spawnRemote(repo, "echo ready; while [ ! -e go ]; do sleep 0.05; done; echo done", [], [], [], "remote", 30_000, ["INT"]);
+    await readyLine(run.child);
+    run.child.kill("SIGINT");
+    writeFileSync(join(runner.api.remotePath(repo), "go"), "");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [], command: "exited" });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("ready\ndone\n");
+    expect(result.stderr).toBe(ranLine(1));
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM still stops a run whose parent ignored SIGINT, after a SIGINT: exit 143, N5, and the command is killed (V10)", async () => {
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("ignored-sigint-then-sigterm"), "echo ready; exec sleep 30", [], [], [], "remote", 30_000, ["INT"]);
+    await readyLine(run.child);
+    run.child.kill("SIGINT");
+    run.child.kill("SIGTERM");
+    const result = await run.result;
+    expect(stopSteps(runner.api.log.slice(before))).toEqual({ kills: [15], command: "killed" });
+    expect(result.code).toBe(143);
+    expect(result.stdout).toBe("ready\n");
+    expect(result.stderr).toBe("fx: stopped; the remote command was killed\n");
+  }, TIMEOUT * 2);
 });
 
 // The host's text for a placed run (spec L6, N7): the runner's `fx:` lines and the exit
@@ -3959,7 +4351,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a placed background run that times out gives N7 once, in the notice of the call that reports its end", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
         (body: string) =>
@@ -3981,7 +4373,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a force stop of a placed background run gives N6 once, and a second force stop gives none", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         (body: string) =>
@@ -3998,10 +4390,10 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a local background run gets neither N7 nor N6: its own timeout and force stop print no host line", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
-        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-4", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         fakeGatewayFinalText("done\n"),

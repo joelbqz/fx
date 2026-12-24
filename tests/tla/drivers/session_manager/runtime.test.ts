@@ -135,12 +135,19 @@ test("TLC accepts actual committed/resumed logs and rejects corrupted or incompl
   }
 }, Math.max(120_000, repetitions * 120_000));
 
-test("TLC accepts real owned-process crash followed by interrupted recovery and commit", async () => {
+for (const scenario of ["normal", "lost index", "finished search"]) test(`TLC accepts real owned-process crash followed by interrupted recovery and commit: ${scenario}`, async () => {
+  const lostIndex = scenario === "lost index";
+  const search = scenario === "finished search";
+  const stream = search ? [
+    { type: "tool-call", toolName: "exa_search", toolCallId: "s1", providerExecuted: true, input: { query: "one" } },
+    { type: "tool-result", toolCallId: "s1", result: { results: [{ url: "https://example.org/TLC_RESULT" }] } },
+    { type: "tool-call", toolName: "exa_search", toolCallId: "s2", providerExecuted: true, input: { query: "two" } },
+  ].map(event => `data: ${JSON.stringify(event)}\n\n`).join("") : ": held response\n\n";
   for (let iteration = 0; iteration < repetitions; iteration++) {
     const run = fixture("crash-resume");
     const gateway = startDynamicFakeGateway((body: string) => body.includes("TLC_RECOVERY_PROMPT")
       ? fakeGatewayFinalText("TLC_RECOVERED_ANSWER")
-      : new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(': held response\n\n')); } }), { headers: { "content-type": "text/event-stream" } }));
+      : new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(stream)); } }), { headers: { "content-type": "text/event-stream" } }));
     try {
       const pending = run.start(gateway, ["TLC_CRASH_PROMPT"]);
       let id = "";
@@ -148,7 +155,7 @@ test("TLC accepts real owned-process crash followed by interrupted recovery and 
         if (!existsSync(run.sessionsRoot) || !gateway.requests.length) return false;
         for (const name of readdirSync(run.sessionsRoot)) {
           const path = join(run.sessionsRoot, name, "log.jsonl");
-          if (existsSync(path) && readFileSync(path, "utf8").includes("TLC_CRASH_PROMPT")) { id = name; return true; }
+          if (existsSync(path) && readFileSync(path, "utf8").includes(search ? "TLC_RESULT" : "TLC_CRASH_PROMPT")) { id = name; return true; }
         }
         return false;
       }, "durable prompt and an outstanding local Gateway request");
@@ -158,9 +165,17 @@ test("TLC accepts real owned-process crash followed by interrupted recovery and 
       writeFileSync(join(run.root, "fault-boundary.json"), JSON.stringify({ pid: pending.child.pid, id, lines: before, gatewayRequests: gateway.requests.length }, null, 2));
       assert(pending.child.kill("SIGKILL"), "owned process was not killed");
       const killed = await pending.finished; expect(killed.signal).toBe("SIGKILL"); expect(killed.exitCode).toBe(null);
-      const resumed = await run.ask(gateway, ["--resume", id, "TLC_RECOVERY_PROMPT"]);
+      // Drop the unsynced index, not the published log. Resolve without knowing the id.
+      if (lostIndex) writeFileSync(join(run.sessionsRoot, "index.jsonl"), "");
+      const resumed = await run.ask(gateway, ["--resume", lostIndex ? "last" : id, "TLC_RECOVERY_PROMPT"]);
       expect(resumed.json.output).toBe("TLC_RECOVERED_ANSWER"); expect(resumed.json.session_id).toBe(id);
       expect(gateway.requests.at(-1).body).toContain("TLC_CRASH_PROMPT");
+      if (search) {
+        const prompt = JSON.parse(gateway.requests.at(-1).body).prompt;
+        const parts = prompt.flatMap((m: any) => m.content).filter((p: any) => p.toolCallId);
+        expect(parts.map((p: any) => [p.type, p.toolCallId])).toEqual([["tool-call", "s1"], ["tool-result", "s1"]]);
+        expect(JSON.stringify(parts[1].output)).toContain("TLC_RESULT");
+      }
       expect(run.endedLines(id).some(line => line.kind === "turn_interrupted" && line.reason === "crash")).toBe(true);
       requireAccepted(await inspectRuntime(run.evidence([id], ["turns", "wiring"]), join(run.root, "proof")));
     } finally { await run.finish(gateway); }
@@ -170,18 +185,24 @@ test("TLC accepts real owned-process crash followed by interrupted recovery and 
 test("TLC accepts actual parent/child work and retains every expected child log", async () => {
   for (let iteration = 0; iteration < repetitions; iteration++) {
     const run = fixture("child-work");
+    const parentReplies: string[] = [];
+    const parentFinal = (text: string) => {
+      parentReplies.push(text);
+      return fakeGatewayFinalText(text);
+    };
     const gateway = startDynamicFakeGateway((body: string) => {
       // The child's own turn, the parent's turn its report starts, the
       // parent after the child's receipt, and the parent's first turn.
       if (body.includes("Report the child marker.") && !body.includes('"toolCallId":"tlc-delegate"')) return fakeGatewayFinalText("TLC_CHILD_ANSWER");
-      if (body.includes("TLC_CHILD_ANSWER")) return fakeGatewayFinalText("TLC_PARENT_DONE");
-      if (body.includes('"toolCallId":"tlc-delegate"')) return fakeGatewayFinalText("TLC_PARENT_WAITING");
+      if (body.includes("TLC_CHILD_ANSWER")) return parentFinal("TLC_PARENT_DONE");
+      if (body.includes('"toolCallId":"tlc-delegate"')) return parentFinal("TLC_PARENT_WAITING");
       return fakeGatewayToolCall("tlc-delegate", "subagent", { request: { action: "message", agent: "marker", message: "Report the child marker." } });
     }, { classifierDecision: "clear" });
     try {
       const result = await run.ask(gateway, ["Delegate the TLC marker report."]);
       // The child's report starts the parent's last turn.
-      expect(result.json.final_output).toBe("TLC_PARENT_DONE");
+      expect(parentReplies.at(-1)).toBe("TLC_PARENT_DONE");
+      expect(result.json.final_output).toBe(parentReplies.join("\n\n"));
       const parent = result.json.session_id;
       const childEvents = run.endedLines(parent).filter(line => line.kind === "child_spawned" || line.kind === "child_finished");
       expect(childEvents.map(line => [line.kind, line.outcome ?? null])).toEqual([["child_spawned", null], ["child_finished", "ok"]]);

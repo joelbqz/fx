@@ -7,10 +7,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
+import { NONBLOCKING_TTY, owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
-import { readTapeFrames } from "./render-lab/tape";
+import { readTapeFrames, type TapeFrame } from "./render-lab/tape";
 import {
   FAKE_GATEWAY_MODEL,
   TmuxSession,
@@ -39,12 +39,102 @@ const HISTORY_ROW = /^ {2}history line (\d{5})(?: |$)/;
 const REPLY_ROW = /^\s*reply row (\d{5})(?: |$)/;
 const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
+/// The kind of an `FX_RECORD` tape record that holds terminal input fx read.
+const STDIN_RECORD = 2;
 /// The kind of an `FX_RECORD` tape record that holds a resize.
 const RESIZE_RECORD = 3;
+/// The rows of the terminal the session runs in.
+const SCREEN_ROWS = 40;
 
 /// How a cut frame's cleanup starts: CAN, then the hyperlink and style reset.
 const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
+/// How an OSC 9;4 progress report starts.
+const PROGRESS_REPORT = "\x1b]9;4;";
 export const TRANSCRIPT_VIEW_HINT = "esc close · pgup/pgdn scroll";
+
+/// The marks of fx's output that the harness reads.
+const MARKS = { sync_start: SYNC_START, sync_end: SYNC_END, recovery_start: RECOVERY_START, progress: PROGRESS_REPORT } as const;
+export type MarkName = keyof typeof MARKS;
+const MARK_ENTRIES = Object.entries(MARKS) as [MarkName, string][];
+
+/// One fact of fx's output, at its offset in the one byte stream of all its
+/// writes. A busy terminal can take a mark's first bytes in one write and the
+/// rest in a later one, with a resize between them, so a mark happens where
+/// its first byte is in that stream, not in a write; `record` is the tape
+/// record of the write that finished it. A resize is at the offset where the
+/// terminal took it, after the bytes written before it, and a write spans its
+/// own bytes.
+export type OutputEvent =
+  | { type: "mark"; mark: MarkName; at: number; record: number }
+  | { type: "resize"; at: number; record: number }
+  | { type: "write"; at: number; end: number; record: number };
+
+/// At one offset, a resize comes before the write that starts there, and a
+/// write before the marks in it.
+const EVENT_RANK = { resize: 0, write: 1, mark: 2 } as const;
+
+/// The longest part of a mark that the writes before the one finishing it
+/// can hold.
+const CARRY_BYTES = Math.max(...MARK_ENTRIES.map(([, bytes]) => bytes.length)) - 1;
+
+/// Every write, resize, and mark of a tape's records, ordered by stream offset.
+export function outputEvents(records: readonly TapeFrame[]): OutputEvent[] {
+  const events: OutputEvent[] = [];
+  let at = 0;
+  let carry = "";
+  for (const record of records) {
+    if (record.kind === RESIZE_RECORD) {
+      events.push({ type: "resize", at, record: record.index });
+      continue;
+    }
+    if (record.kind !== 1) continue;
+    const payload = record.payload.toString("latin1");
+    events.push({ type: "write", at, end: at + payload.length, record: record.index });
+    const text = carry + payload;
+    const textAt = at - carry.length;
+    for (const [mark, bytes] of MARK_ENTRIES) {
+      // Only the marks this write finishes: each ends in its own bytes.
+      for (let i = text.indexOf(bytes, Math.max(0, carry.length - bytes.length + 1)); i !== -1; i = text.indexOf(bytes, i + bytes.length)) {
+        events.push({ type: "mark", mark, at: textAt + i, record: record.index });
+      }
+    }
+    at += payload.length;
+    carry = text.slice(Math.max(0, text.length - CARRY_BYTES));
+  }
+  return events.sort((x, y) => x.at - y.at || EVENT_RANK[x.type] - EVENT_RANK[y.type]);
+}
+
+/// A frame fx's output ended: `record` is the write that finished its
+/// SYNC_END. It straddled a resize when the resize came after its SYNC_START's
+/// first byte and before its SYNC_END's last, while its owed tail was still
+/// going out. It is a cut frame's cleanup (`terminal_diff`
+/// recoveryBytes) when a RECOVERY_START begins after its start, or after the
+/// frame before it when it has no SYNC_START.
+export type EndedFrame = { record: number; straddled: boolean; cleanup: boolean };
+
+export function endedFrames(events: readonly OutputEvent[]): EndedFrame[] {
+  const resizes = events.filter((event) => event.type === "resize").map((event) => event.at);
+  const frames: EndedFrame[] = [];
+  let start: number | undefined;
+  let recovery = false;
+  for (const event of events) {
+    if (event.type !== "mark") continue;
+    if (event.mark === "sync_start" && start === undefined) {
+      start = event.at;
+      recovery = false;
+    } else if (event.mark === "recovery_start") {
+      recovery = true;
+    } else if (event.mark === "sync_end") {
+      const end = event.at + SYNC_END.length;
+      const from = start;
+      const straddled = from !== undefined && resizes.some((resize) => from < resize && resize < end);
+      frames.push({ record: event.record, straddled, cleanup: recovery });
+      start = undefined;
+      recovery = false;
+    }
+  }
+  return frames;
+}
 
 export type Scenario = {
   lines: number;
@@ -76,6 +166,13 @@ export type Scenario = {
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
   /// for tests that assert mid-fill state before sending a prompt.
   sliceBytes?: number;
+  /// Holds resumed-history catch-up slices via `FX_TEST_HISTORY_FILL_RELEASE`
+  /// until the prompt is submitted (default for `send !== "launch"`) or
+  /// `steps.releaseFill()` is called.
+  holdFill?: boolean;
+  /// The key `duringFill` types. The run reports what the frames after fx
+  /// read it wrote (`key_frame`).
+  typedKey?: string;
   /// The fx build to run; the tape is read with this checkout's build.
   bin?: string;
   /// Starts fx on a terminal whose writes do not wait (`O_NONBLOCK`), as a
@@ -224,7 +321,9 @@ while True:
         try: out = os.read(master, 65536)
         except OSError: out = b""
         if not out: break
-        os.write(1, out)
+        view = memoryview(out)
+        while view:
+            view = view[os.write(1, view):]
 status = fx.wait()
 exit_file = os.path.join(folder, "exit")
 with open(exit_file + ".tmp", "w") as f: f.write(str(status))
@@ -253,14 +352,49 @@ function cpuSeconds(pid: number): number {
   }
 }
 
-/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx.
-const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
-
 /// Frames a busy terminal could not take in one write, from fx's trace.
+/// Every refused whole frame (`accepted_bytes=0 ... err=WouldBlock`) must enter
+/// `state=recovering` instead of committing `state=stable` (`dropped_refused_whole_frames === 0`)
+/// and must later reach a `state=stable` commit once POLLOUT clears `would_block`
+/// (`retried_refused_whole_frames === refused_whole_frames`).
 export function partialFrames(trace: string) {
+  let refusedWholeFrames = 0;
+  let droppedRefusedWholeFrames = 0;
+  let retriedRefusedWholeFrames = 0;
+  let awaitingRecoverCommit = false;
+  let recoveringRefusals = 0;
+  for (const line of trace.split("\n")) {
+    if (/wire_frame bytes=\d+ accepted_bytes=0 .*err=WouldBlock/.test(line)) {
+      if (awaitingRecoverCommit) droppedRefusedWholeFrames++;
+      refusedWholeFrames++;
+      awaitingRecoverCommit = true;
+    } else if (line.includes("wire_frame bytes=")) {
+      if (awaitingRecoverCommit) {
+        droppedRefusedWholeFrames++;
+        awaitingRecoverCommit = false;
+      }
+    } else if (line.includes("transcript_transition_commit state=recovering")) {
+      if (awaitingRecoverCommit) {
+        awaitingRecoverCommit = false;
+        recoveringRefusals++;
+      }
+    } else if (line.includes("transcript_transition_commit state=")) {
+      if (awaitingRecoverCommit) {
+        droppedRefusedWholeFrames++;
+        awaitingRecoverCommit = false;
+      } else if (recoveringRefusals > 0) {
+        retriedRefusedWholeFrames += recoveringRefusals;
+        recoveringRefusals = 0;
+      }
+    }
+  }
+  if (awaitingRecoverCommit) droppedRefusedWholeFrames++;
   return {
     would_block: (trace.match(/wire_frame bytes=\d+ accepted_bytes=\d+ .*err=WouldBlock/g) ?? []).length,
     owed_frames: trace.split("[terminal] frame owed bytes=").length - 1,
+    refused_whole_frames: refusedWholeFrames,
+    dropped_refused_whole_frames: droppedRefusedWholeFrames,
+    retried_refused_whole_frames: retriedRefusedWholeFrames,
     owed_bytes_sent: trace.split("[terminal] owed bytes sent ").length - 1,
     owed_drained: trace.split("[terminal] owed bytes drained").length - 1,
     recovering_commits: trace.split("transcript_transition_commit state=recovering").length - 1,
@@ -301,6 +435,9 @@ export type FillSteps = {
   /// reports it: tmux answers fx's background query from the pane's style,
   /// after the theme notification.
   switchTheme: () => void;
+  /// Releases `FX_TEST_HISTORY_FILL_RELEASE` so owed history slices begin
+  /// draining immediately.
+  releaseFill: () => void;
 };
 
 let socketCounter = 0;
@@ -347,18 +484,56 @@ export function paintedRead(read: string, before: string, after: string, shows: 
   return !owesTerminal(before) && !owedAnywhere(after.slice(before.length)) && shows(read);
 }
 
+/// Whether a scrollback capture from tmux is settled: fx had written every
+/// history row (`historyWritten(before)`), owed nothing and committed no new
+/// frame while tmux answered, and tmux showed the cursor (`cursorVisible`):
+/// synchronized frames begin with `\x1b[?2026h\x1b[?25l` and inline-composer
+/// frames restore the cursor with `\x1b[?25h` at the end, so `#{cursor_flag}`
+/// is `0` while tmux is mid-frame inside a catch-up scroll that temporarily
+/// erases top viewport rows before repainting them. Views that intentionally
+/// hide the cursor (such as the transcript viewer or a modal) keep
+/// `#{cursor_flag}` at `0` even between frames, so this check applies only to
+/// scenarios that end at the inline composer.
+export function settledScrollbackRead(before: string, after: string, cursorVisible: boolean): boolean {
+  const delta = after.slice(before.length);
+  return cursorVisible &&
+    historyWritten(before) &&
+    !owedAnywhere(delta) &&
+    !delta.includes("transcript_transition_commit state=");
+}
+
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
-/// is `paintedRead`.
-async function readPainted(trace: () => string, what: string, read: () => Promise<string>, shows?: (read: string) => boolean, timeout = TIMEOUT * 2): Promise<string> {
+/// is `paintedRead` and `settled` returns null, returning both the read and
+/// the settled trace snapshot.
+async function readPainted(
+  trace: () => string,
+  what: string,
+  read: () => Promise<string>,
+  shows?: (read: string) => boolean,
+  timeout = TIMEOUT * 2,
+  settled?: (before: string, after: string) => string | null,
+): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
+  let lastReason = "fx still owed the terminal bytes";
   for (;;) {
     const before = trace();
-    if (!owesTerminal(before)) {
+    if (owesTerminal(before)) {
+      lastReason = "fx still owed the terminal bytes";
+    } else {
       const value = await read();
-      if (paintedRead(value, before, trace(), shows)) return value;
+      const after = trace();
+      if (!paintedRead(value, before, after, shows)) {
+        lastReason = owedAnywhere(after.slice(before.length))
+          ? "fx owed the terminal bytes while tmux answered"
+          : "tmux did not show the expected content";
+      } else {
+        const unsettled = settled?.(before, after) ?? null;
+        if (unsettled === null) return { value, trace: after };
+        lastReason = unsettled;
+      }
     }
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what} (${lastReason}).`);
     await Bun.sleep(25);
   }
 }
@@ -429,26 +604,14 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   let blankBottom = 0;
   let firstBlankBottom = "";
   let largest = 0;
-  let open = false;
-  let resizedInside = false;
-  let straddled = 0;
   let screenBefore = "";
+  const frames = endedFrames(outputEvents(records));
+  const straddled = frames.filter((frame) => frame.straddled).length;
+  // The screen after a write shows the last frame that the write ended.
+  const lastFrameOf = new Map(frames.map((frame) => [frame.record, frame]));
   for (const write of records) {
-    // A resize the terminal took while a frame's owed tail was still going
-    // out: the rest of that frame was planned for the old size, so its end
-    // is not checked; the resize's replay, a later reset frame, must show the
-    // live view (FXC-3561).
-    if (write.kind === RESIZE_RECORD) {
-      if (open) resizedInside = true;
-      continue;
-    }
     if (write.kind !== 1) continue;
     largest = Math.max(largest, write.payload.length);
-    const payload = write.payload.toString("latin1");
-    const lastStart = payload.lastIndexOf(SYNC_START);
-    const lastEnd = payload.lastIndexOf(SYNC_END);
-    const closes = lastEnd !== -1;
-    if (lastStart !== -1 || closes) open = lastStart > lastEnd;
     const grid = grids.get(write.index) ?? [];
     const screen = `${replayedCursor(framesRoot, write.index)}\n${grid.join("\n")}`;
     // A write that changes no cell and leaves the cursor where it found it,
@@ -456,19 +619,16 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     // so it ends no frame.
     const paintsNothing = screen === screenBefore;
     screenBefore = screen;
-    if (!closes) continue;
-    if (resizedInside) {
-      resizedInside = false;
-      straddled++;
-      // A whole later frame in the same write, after the straddled frame's
-      // end, is checked as any frame is.
-      const laterFrameEnds = lastStart > payload.indexOf(SYNC_END) && lastEnd > lastStart;
-      if (!laterFrameEnds) continue;
-    }
+    const frame = lastFrameOf.get(write.index);
+    if (!frame) continue;
+    // The rest of a frame that straddled a resize was planned for the old
+    // size, so its end is not checked; the resize's replay, a later reset
+    // frame, must show the live view.
+    if (frame.straddled) continue;
     if (paintsNothing) continue;
-    // A cut frame's cleanup (`terminal_diff` recoveryBytes) ends no frame:
-    // the frame after it is the one that must show the live view.
-    if (payload.includes(RECOVERY_START)) continue;
+    // A cut frame's cleanup ends no frame: the frame after it is the one
+    // that must show the live view.
+    if (frame.cleanup) continue;
     if (grid.some((row) => row.includes(DONE))) ended = true;
     // Ctrl+O's transcript view covers the live view on purpose.
     if (grid.some((row) => row.includes(TRANSCRIPT_VIEW_HINT))) continue;
@@ -488,6 +648,39 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   return { shown, hidden, first_hidden: firstHidden, blank_bottom: blankBottom, first_blank_bottom: firstBlankBottom, largest_write: largest, straddled };
 }
 
+/// Escape sequences, which paint no character: CSI, OSC, and two-byte ones.
+const ESCAPE_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -~]/g;
+
+/// What fx wrote after it read `key`, from its tape: the catch-up rows of
+/// the first frame after the read that paints a character, the frame that
+/// shows the key, and of the frames after it. A cursor probe paints
+/// nothing, so it is no such frame. A catch-up row is a history row older
+/// than any a screen of `screenRows` rows can show, which only the fill
+/// writes, into scrollback (`tests/tla/flow_ledger/FlowLedger.tla`
+/// KeyBeforeSlices).
+export function keyFrameFacts(tapePath: string, key: string, lines: number, screenRows: number) {
+  const records = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
+  const read = records.findIndex((record) => record.kind === STDIN_RECORD && record.payload.includes(key));
+  const written = read === -1 ? "" : records.slice(read + 1).filter((record) => record.kind === 1).map((record) => record.payload.toString("latin1")).join("");
+  const oldestOnScreen = lines - screenRows + 1;
+  const catchUpRows = (bytes: string) =>
+    [...bytes.matchAll(/history line (\d{5})/g)].filter((match) => Number(match[1]) < oldestOnScreen).length;
+  for (let start = written.indexOf(SYNC_START); start !== -1; start = written.indexOf(SYNC_START, start + 1)) {
+    const end = written.indexOf(SYNC_END, start);
+    if (end === -1) break;
+    const frame = written.slice(start, end + SYNC_END.length);
+    const painted = frame.replace(ESCAPE_SEQUENCE, "");
+    if (painted.trim() === "") continue;
+    return {
+      key_read: true,
+      key_frame_shows_key: painted.includes(key),
+      key_frame_catch_up_rows: catchUpRows(frame),
+      catch_up_rows_after: catchUpRows(written.slice(end + SYNC_END.length)),
+    };
+  }
+  return { key_read: read !== -1, key_frame_shows_key: false, key_frame_catch_up_rows: 0, catch_up_rows_after: 0 };
+}
+
 /// Where `fx replay --frames-dir` left the cursor after tape record `index`.
 function replayedCursor(framesRoot: string, index: number): string {
   const facts = JSON.parse(readFileSync(join(framesRoot, "frames", `${String(index).padStart(4, "0")}.json`), "utf8"));
@@ -497,16 +690,22 @@ function replayedCursor(framesRoot: string, index: number): string {
 /// OSC 9;4 progress reports fx wrote between `from` and `to` (ms since the
 /// epoch), from its tape: the header holds the start time, and each frame the
 /// time since the one before it.
-function progressSent(tapePath: string, from: number, to: number): number {
+export function progressSent(tapePath: string, from: number, to: number): number {
   const start = Number(readFileSync(tapePath).readBigInt64LE(9));
+  const records = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
+  const timeOf = new Map<number, number>();
   let at = start;
-  let reports = 0;
-  for (const frame of readTapeFrames(tapePath, { ignoreTruncatedTail: true })) {
-    at += frame.deltaMs;
-    if (frame.kind !== 1 || at < from || at > to) continue;
-    reports += frame.payload.toString("latin1").split("\x1b]9;4;").length - 1;
+  for (const record of records) {
+    at += record.deltaMs;
+    timeOf.set(record.index, at);
   }
-  return reports;
+  // A report counts at the time of the write that finished it, when the
+  // terminal had all of it.
+  return outputEvents(records).filter((event) => {
+    if (event.type !== "mark" || event.mark !== "progress") return false;
+    const time = timeOf.get(event.record)!;
+    return time >= from && time <= to;
+  }).length;
 }
 
 export async function resumeWithLiveTurn(scenario: Scenario) {
@@ -563,6 +762,19 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
   const tracePath = join(root, "resume.trace");
   const tapePath = join(root, "resume.fxtape");
   const stderrPath = join(root, "resume.stderr");
+  const holdHistoryFill =
+    scenario.holdFill ??
+    (scenario.send !== "launch" ||
+      scenario.duringFill !== undefined ||
+      (scenario.stopReader !== undefined && scenario.replyWhileStopped === undefined) ||
+      scenario.escThenSecond === true ||
+      scenario.escOnly === true);
+  const fillReleasePath = holdHistoryFill ? join(root, "history-fill.release") : undefined;
+  const releaseFill = () => {
+    if (fillReleasePath !== undefined && !existsSync(fillReleasePath)) {
+      writeFileSync(fillReleasePath, "go\n");
+    }
+  };
   writeFileSync(tracePath, "");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -580,7 +792,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
       ...(scenario.progressWhileStopped || scenario.heldRedraw?.progressReports ? { WT_SESSION: "fx-resume-fill" } : {}),
       FX_RECORD: tapePath,
+      ...(scenario.typedKey !== undefined ? { FX_RECORD_INPUT: "1" } : {}),
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
+      ...(fillReleasePath !== undefined ? { FX_TEST_HISTORY_FILL_RELEASE: fillReleasePath } : {}),
     };
     const args = scenario.send === "picker"
       ? " -r"
@@ -604,11 +818,11 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     const rowsPerLine = Math.ceil(history[0]!.length / Math.max(cols - 2 - (longestWord - 1), 1)) + 1;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true, socketName,
-      width: cols, height: 40, startupWaitMs: 0, minimumHistoryLines: scenario.lines * rowsPerLine + 5000, stderrPath,
+      width: cols, height: SCREEN_ROWS, startupWaitMs: 0, minimumHistoryLines: scenario.lines * rowsPerLine + 5000, stderrPath,
     });
     const trace = () => readFileSync(tracePath, "utf8");
     if (scenario.send === "picker") {
-      await terminal.waitForText("enter resume", TIMEOUT);
+      await terminal.waitForText("Seed one turn.", TIMEOUT);
       await terminal.sendKeys("Enter");
       // The picker's own frames commit at offset 0; wait for the session's.
       await waitFor(() => /transcript_transition_commit state=stable start=\d+ visual_offset=[1-9]/.test(trace()), "the opened session's first frame", TIMEOUT);
@@ -618,6 +832,10 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // The prompt must land while the history is still owed.
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
       await terminal.sendText(prompt);
+      await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the typed prompt to land while history is owed", TIMEOUT);
+      if (!scenario.holdFill && scenario.duringFill === undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+        releaseFill();
+      }
     }
     const session = terminal;
     let light = false;
@@ -631,7 +849,11 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         tmux(["load-buffer", "-b", buffer, "-"], Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"));
         tmux(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
       },
+      releaseFill,
     });
+    if (scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+      releaseFill();
+    }
     let heldRedraw: { resets_cut: number; frames_while_owed: number; progress_reports: number; held_seconds: number; cpu_seconds: number } | undefined;
     if (scenario.heldRedraw) {
       requireTerminalScope(traceScopes);
@@ -748,10 +970,15 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const fxPid = Number(tmux(["display-message", "-p", "-t", terminal.name, "#{pane_pid}"]));
       const fxTty = tmux(["display-message", "-p", "-t", terminal.name, "#{pane_tty}"]);
       if (scenario.stopReader === "at_start") {
-        // Wait until fx has started (past tmux's wait-for launcher) before
-        // stopping the tmux server, so the pane wrapper does not stall in
-        // `tmux wait-for` waiting on the stopped server.
-        await waitFor(() => existsSync(tapePath), "fx to start", TIMEOUT);
+        // Wait until fx has started (past tmux's wait-for launcher) and committed
+        // its initial resumed view with owed history before stopping the tmux
+        // server, so the pane wrapper does not stall in `tmux wait-for` and the
+        // held history is ready to drain into the stopped terminal upon release.
+        await waitFor(
+          () => existsSync(tapePath) && /transcript_transition_commit state=stable start=\d+ visual_offset=[1-9]/.test(trace()),
+          "fx to start with owed history",
+          TIMEOUT,
+        );
       } else if (scenario.stopReader === "after_turn_starts") {
         await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the turn to start", TIMEOUT);
       }
@@ -769,6 +996,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         const reply = scenario.replyWhileStopped;
         if (reply !== undefined) hold.send(replyRows(reply, scenario.replyRowText));
         else if (!owedAtStop) throw new Error("The history was written before the reader stopped, so fx had nothing left for the stopped terminal to refuse.");
+        else releaseFill();
         const replyText = scenario.replyRowText ?? REPLY_TEXT;
         // The refused write, and the commit of the frame it cut. Frames fx
         // plans from there on, while nothing reads the terminal, count below.
@@ -843,7 +1071,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await waitFor(() => stops() > stopsBefore, "Esc to stop the turn", TIMEOUT);
       await terminal.waitForComposer(TIMEOUT);
       if (scenario.escThenSecond) await terminal.sendText(SECOND);
+      releaseFill();
     }
+    releaseFill();
     // A turn that Esc stopped with no prompt after it ends on its "Cancelled".
     const turnEnded = (pane: string) => pane.includes(scenario.escOnly ? "Cancelled" : DONE) && turnSettled(pane);
     if (scenario.replyEndsBeforeFill) {
@@ -883,7 +1113,29 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const scrollback = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
+    const cursorVisible = () =>
+      session.run(["display-message", "-p", "-t", session.name, "#{cursor_flag}"], { encoding: "utf8" }).trim() === "1";
+    let cursorVisibleBefore = false;
+    let cursorVisibleAfter = false;
+    const { value: scrollback, trace: settledTrace } = await readPainted(
+      trace,
+      "the scrollback",
+      async () => {
+        cursorVisibleBefore = cursorVisible();
+        const value = await session.captureFullScrollback();
+        cursorVisibleAfter = cursorVisible();
+        return value;
+      },
+      undefined,
+      TIMEOUT * 2,
+      (before, after) => {
+        const visible = cursorVisibleBefore && cursorVisibleAfter;
+        if (settledScrollbackRead(before, after, visible)) return null;
+        if (!historyWritten(before)) return "fx still had history catch-up pending";
+        if (after.slice(before.length).includes("transcript_transition_commit state=")) return "a new frame committed while tmux answered";
+        return `tmux cursor stayed hidden (cursor_flag before=${cursorVisibleBefore ? 1 : 0} after=${cursorVisibleAfter ? 1 : 0})`;
+      },
+    );
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
@@ -905,22 +1157,26 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       prompt_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${prompt}`).length,
       // Each time fx's response-language check dropped the reply and asked
       // again; the gateway answers a second request with its final text only.
-      language_retries: (trace().match(/response_language_mismatch/g) ?? []).length,
+      language_retries: (settledTrace.match(/response_language_mismatch/g) ?? []).length,
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
-      // Each rewrite of an entry that kept the rows the fill still owed, such
-      // as Esc's "Cancelled" replacing "Cancelling…" during the fill.
-      kept_owed_rewrites: trace().split("transcript_anchor_live_rewrite_keeps_owed_rows").length - 1,
+      // Each rewrite of an entry during the fill that kept the anchor and the
+      // rows the fill still owed: a forced rewrite keeps them, and Esc's
+      // "Cancelled", which settles its own pinned line in the live view,
+      // preserves the anchor.
+      anchor_kept_rewrites: (settledTrace.match(/transcript_anchor_(live_rewrite_keeps_owed_rows|structured_rewrite_preserve) /g) ?? []).length,
       frames,
-      partial_frames: partialFrames(trace()),
-      reset_frames: resetFrames(trace()),
-      owed_tails: owedFrameTails(trace()),
+      partial_frames: partialFrames(settledTrace),
+      reset_frames: resetFrames(settledTrace),
+      owed_tails: owedFrameTails(settledTrace),
       key_shown: keyShown,
+      key_frame: scenario.typedKey === undefined ? undefined : keyFrameFacts(tapePath, scenario.typedKey, scenario.lines, SCREEN_ROWS),
       held_redraw: heldRedraw,
       stop,
       native_clear: nativeClear,
       progress,
     };
   } finally {
+    releaseFill();
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
       console.error(`resume fill evidence kept: ${root}; steps=${steps} held=${held}`);

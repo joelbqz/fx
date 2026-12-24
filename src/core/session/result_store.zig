@@ -10,15 +10,33 @@ const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const large_result_threshold_bytes: usize = 16 * 1024;
-pub const preview_bytes: usize = 4 * 1024;
+pub const summary_preview_bytes: usize = 4 * 1024;
 pub const read_default_bytes: usize = 8 * 1024;
-pub const read_max_bytes: usize = 64 * 1024;
+pub const read_max_bytes: usize = tool_result_limits.default_max_tool_result_bytes;
 pub const full_read_chunk_bytes: usize = 64 * 1024;
 pub const stored_text_max_bytes: usize = 8 * 1024 * 1024;
+const max_query_matches: usize = 50;
+const query_header_prefix_head = "<tool_result_query handle=\"";
+const query_header_prefix_tail = "\">\nquery: ";
+const query_closing_tag = "</tool_result_query>";
+const query_count_notice = std.fmt.comptimePrint(
+    "... (stopped at {d} matches; more matches omitted - narrow query or use start_byte/byte_count)\n",
+    .{max_query_matches},
+);
+const query_byte_notice_prefix = "... (stopped at ";
+const query_byte_notice_mid = "-byte limit after ";
+const query_byte_notice_suffix = " matches; more output omitted - narrow query or use start_byte/byte_count)\n";
+const query_byte_notice_fmt = query_byte_notice_prefix ++ "{d}" ++ query_byte_notice_mid ++ "{d}" ++ query_byte_notice_suffix;
+const range_prefix_head = "<tool_result handle=\"";
+const range_prefix_start = "\" start_byte=\"";
+const range_prefix_end = "\" end_byte=\"";
+const range_prefix_total = "\" total_bytes=\"";
+const range_prefix_tail = "\">\n";
+const range_footer = "\n</tool_result>";
 
 pub const PreparedResult = struct {
     model_output: []const u8,
@@ -89,8 +107,10 @@ pub fn prepareManaged(
     return prepareAt(alloc, .{ .managed = capability }, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
 }
 
-/// A large result is stored and the model gets its preview and handle; a small one is kept inline, with the same
-/// handle beside it.
+/// Stores the full copy behind a handle in every case. Results at or under
+/// `inline_cap` stay inline whole; results over `inline_cap` give the model a
+/// head+tail preview fitting within `inline_cap` alongside the handle, while
+/// keeping `memory.preview` within `summary_preview_bytes` (4 KiB) for v0.0.19.
 fn prepareAt(
     alloc: Allocator,
     target: StorageTarget,
@@ -100,8 +120,8 @@ fn prepareAt(
     durable_output: []const u8,
     inline_cap: usize,
 ) !PreparedResult {
-    if (output_bytes > large_result_threshold_bytes or durable_output.len > inline_cap) {
-        return prepareStoredResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output);
+    if (durable_output.len > inline_cap) {
+        return prepareStoredResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
     }
     return prepareExternallyBackedInlineResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output);
 }
@@ -118,7 +138,7 @@ fn prepareExternallyBackedInlineResult(
     errdefer alloc.free(handle);
     const model_output = try alloc.dupe(u8, durable_output);
     errdefer alloc.free(model_output);
-    const preview = try previewText(alloc, durable_output, preview_bytes);
+    const preview = try previewText(alloc, durable_output, summary_preview_bytes);
     errdefer alloc.free(preview);
     switch (target) {
         .legacy_dir => |dir| try storeLargeResultAtHandle(
@@ -153,15 +173,22 @@ fn prepareStoredResult(
     tool_name: []const u8,
     output_bytes: usize,
     durable_output: []const u8,
+    inline_cap: usize,
 ) !PreparedResult {
     const handle = try targetHandle(alloc, target, tool_call_id, tool_name, durable_output);
     errdefer alloc.free(handle);
-    const preview = try previewText(alloc, durable_output, preview_bytes);
-    errdefer alloc.free(preview);
+    const preview_budget = storedPreviewBudget(handle, durable_output.len, inline_cap);
+    const model_preview = try previewHeadTailText(alloc, durable_output, preview_budget);
+    defer alloc.free(model_preview);
+    const saved_preview = if (model_preview.len <= summary_preview_bytes)
+        try alloc.dupe(u8, model_preview)
+    else
+        try previewHeadTailText(alloc, durable_output, summary_preview_bytes);
+    errdefer alloc.free(saved_preview);
     const model_output = try formatStoredResultOutput(
         alloc,
         handle,
-        preview,
+        model_preview,
         durable_output.len,
     );
     errdefer alloc.free(model_output);
@@ -183,10 +210,11 @@ fn prepareStoredResult(
         .model_output = model_output,
         .memory = .{
             .output_handle = handle,
-            .preview = preview,
+            .preview = saved_preview,
             .output_bytes = output_bytes,
             .stored_output_bytes = durable_output.len,
             .truncated = true,
+            .view_cap_bytes = if (model_preview.len > summary_preview_bytes) inline_cap else null,
         },
     };
 }
@@ -242,23 +270,31 @@ pub fn isImageHandle(handle: []const u8) bool {
     return std.mem.startsWith(u8, handle, "image-result-");
 }
 
+const load_scratch_allocator: Allocator = if (@import("builtin").is_test)
+    std.testing.allocator
+else
+    std.heap.c_allocator;
+
 pub fn loadToolImages(alloc: Allocator, capability: *session_child_store.SessionChildCapability, handle: []const u8) ![]types.ToolImage {
     if (!isImageHandle(handle)) return error.InvalidResultHandle;
-    var reader = try openReaderManaged(alloc, capability, handle);
+    // Keep artifact reads and JSON parsing off `alloc`, which is often a
+    // request or turn arena that cannot reclaim temporary buffers early.
+    const scratch = load_scratch_allocator;
+    var reader = try openReaderManaged(scratch, capability, handle);
     defer reader.deinit();
     if (reader.size > image_data.max_result_frame_bytes) return error.ResultTooLarge;
-    const bytes = try reader.readPage(alloc, 0, image_data.max_result_frame_bytes);
-    defer alloc.free(bytes);
+    const bytes = try reader.readPage(scratch, 0, image_data.max_result_frame_bytes);
+    defer scratch.free(bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     if (!handleMatchesContentDigest(handle, digest)) return error.ImageArtifactChanged;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, scratch, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidImageArtifact;
-    const images = try session_codec.parsePersistedToolImages(alloc, parsed.value.array.items);
-    errdefer types.freeToolImages(alloc, images);
-    if (images.len != parsed.value.array.items.len) return error.InvalidImageArtifact;
-    return images;
+    const parsed_images = try session_codec.parsePersistedToolImages(scratch, parsed.value.array.items);
+    defer types.freeToolImages(scratch, parsed_images);
+    if (parsed_images.len != parsed.value.array.items.len) return error.InvalidImageArtifact;
+    return try types.dupeToolImages(alloc, parsed_images);
 }
 
 pub fn storeLargeResultManaged(
@@ -281,7 +317,7 @@ const diff_content_max_bytes: usize = 2 * stored_text_max_bytes;
 
 /// Restored previous/after contents of a committed file presentation.
 /// The caller owns both slices; release with deinit.
-pub const DiffContentPack = struct {
+const DiffContentPack = struct {
     previous_content: ?[]u8 = null,
     after_content: ?[]u8 = null,
 
@@ -416,34 +452,116 @@ fn storeLargeResultAtHandleManaged(
     entry.deinit(alloc);
 }
 
+const preview_prefix_head = "<tool_result_preview handle=\"";
+const preview_prefix_mid = "\" stored_bytes=\"";
+const preview_prefix_tail = "\">\n";
 /// What follows the preview in `formatStoredResultOutput`'s block. The handle and the notice after it are
 /// fx's own words, so the last occurrence of this is the one that ends the preview, whatever the preview holds.
 const preview_end = "\n</tool_result_preview>\n<tool_result_handle>";
+const preview_footer = "</tool_result_handle>\n" ++
+    "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.";
+
+/// Exact byte length of a v2 content-addressed blob handle (`result-<64hex>.txt`).
+const managed_handle_bytes: usize = "result-".len + artifact_digest.blob_hex_bytes + ".txt".len;
+const unsaved_preview_prefix = "<tool_result_preview stored_bytes=\"";
+const unsaved_preview_footer = "\n</tool_result_preview>\n" ++
+    "Full result was not saved (--no-save); no handle is available.";
+
+fn storedResultWrapperBytesForHandleLen(handle_len: usize, stored_bytes: usize) usize {
+    return preview_prefix_head.len + handle_len + preview_prefix_mid.len +
+        tool_result_limits.decimalDigitCount(stored_bytes) + preview_prefix_tail.len +
+        preview_end.len + handle_len + preview_footer.len;
+}
+
+fn previewBudgetForStoredHandleLen(handle_len: usize, stored_bytes: usize, inline_cap: usize) usize {
+    const wrapper_bytes = storedResultWrapperBytesForHandleLen(handle_len, stored_bytes);
+    return @min(inline_cap -| wrapper_bytes, stored_text_max_bytes);
+}
+
+pub fn storedPreviewBudget(handle: []const u8, stored_bytes: usize, inline_cap: usize) usize {
+    return previewBudgetForStoredHandleLen(handle.len, stored_bytes, inline_cap);
+}
+
+/// Formats an unsaved (`--no-save`) result with the exact same preview budget
+/// and head+tail formatter as a saved v2 session (`prepareStoredResult`),
+/// omitting only the handle attribute and `<tool_result_handle>` footer.
+/// Caller owns `model_output`.
+pub fn prepareUnsavedPreview(
+    alloc: Allocator,
+    output_bytes: usize,
+    durable_output: []const u8,
+    inline_cap: usize,
+) !PreparedResult {
+    if (durable_output.len <= inline_cap) {
+        return .{
+            .model_output = try alloc.dupe(u8, durable_output),
+            .memory = .{
+                .output_bytes = output_bytes,
+                .stored_output_bytes = durable_output.len,
+                .truncated = false,
+            },
+        };
+    }
+    const preview_budget = previewBudgetForStoredHandleLen(managed_handle_bytes, durable_output.len, inline_cap);
+    const model_preview = try previewHeadTailText(alloc, durable_output, preview_budget);
+    defer alloc.free(model_preview);
+    const model_output = try fmt_rt.allocPrint(
+        alloc,
+        unsaved_preview_prefix ++ "{d}" ++ preview_prefix_tail ++ "{s}" ++ unsaved_preview_footer,
+        .{ durable_output.len, model_preview },
+    );
+    return .{
+        .model_output = model_output,
+        .memory = .{
+            .output_bytes = output_bytes,
+            .stored_output_bytes = durable_output.len,
+            .truncated = true,
+        },
+    };
+}
 
 pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize) ![]u8 {
     return fmt_rt.allocPrint(
         alloc,
-        "<tool_result_preview handle=\"{s}\" stored_bytes=\"{d}\">\n{s}" ++ preview_end ++ "{s}</tool_result_handle>\n" ++
-            "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.",
+        preview_prefix_head ++ "{s}" ++ preview_prefix_mid ++ "{d}" ++ preview_prefix_tail ++
+            "{s}" ++ preview_end ++ "{s}" ++ preview_footer,
         .{ handle, stored_bytes, preview, handle },
     );
 }
 
-/// The preview that `formatStoredResultOutput` put in `output`: the first `preview_bytes` of the stored
-/// result. Null when `output` is not that block, such as a result kept in the session.
+/// The preview that `formatStoredResultOutput` put in `output`. Null when
+/// `output` is not that block, such as a result kept inline in the session.
 /// (`tests/e2e/mcp-stdio.test.ts` "a project that sets max_tool_result_bytes below a refused call's error
 /// text still sees the cause")
 pub fn storedPreview(output: []const u8) ?[]const u8 {
-    const start_tag = "<tool_result_preview handle=\"";
-    if (!std.mem.startsWith(u8, output, start_tag)) return null;
-    const tag_end = std.mem.find(u8, output, "\">\n") orelse return null;
-    const start = tag_end + "\">\n".len;
+    if (!std.mem.startsWith(u8, output, preview_prefix_head)) return null;
+    const tag_end = std.mem.find(u8, output, preview_prefix_tail) orelse return null;
+    const start = tag_end + preview_prefix_tail.len;
     const end = std.mem.findLast(u8, output, preview_end) orelse return null;
     if (end < start) return null;
     return output[start..end];
 }
 
+fn rangeWrapperBytes(handle_len: usize, start_1based: usize, end_byte: usize, total_bytes: usize) usize {
+    return range_prefix_head.len + handle_len +
+        range_prefix_start.len + tool_result_limits.decimalDigitCount(start_1based) +
+        range_prefix_end.len + tool_result_limits.decimalDigitCount(end_byte) +
+        range_prefix_total.len + tool_result_limits.decimalDigitCount(total_bytes) +
+        range_prefix_tail.len + range_footer.len;
+}
+
 pub fn readByRange(alloc: Allocator, result_dir: []const u8, handle: []const u8, start_byte: usize, byte_count: usize) ![]u8 {
+    return readByRangeWithCap(alloc, result_dir, handle, start_byte, byte_count, read_max_bytes);
+}
+
+pub fn readByRangeWithCap(
+    alloc: Allocator,
+    result_dir: []const u8,
+    handle: []const u8,
+    start_byte: usize,
+    byte_count: usize,
+    max_response_bytes: usize,
+) ![]u8 {
     var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
         alloc,
         result_dir,
@@ -451,12 +569,13 @@ pub fn readByRange(alloc: Allocator, result_dir: []const u8, handle: []const u8,
         .read_only,
     );
     defer capability.deinit();
-    return readByRangeManaged(
+    return readByRangeManagedWithCap(
         alloc,
         &capability,
         handle,
         start_byte,
         byte_count,
+        max_response_bytes,
     );
 }
 
@@ -467,17 +586,37 @@ pub fn readByRangeManaged(
     start_byte: usize,
     byte_count: usize,
 ) ![]u8 {
+    return readByRangeManagedWithCap(alloc, capability, handle, start_byte, byte_count, read_max_bytes);
+}
+
+pub fn readByRangeManagedWithCap(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+    handle: []const u8,
+    start_byte: usize,
+    byte_count: usize,
+    max_response_bytes: usize,
+) ![]u8 {
     try validateHandle(handle);
     const text = try readStoredTextManaged(alloc, capability, handle);
     defer alloc.free(text);
     const start = if (start_byte == 0) 0 else @min(start_byte - 1, text.len);
+    const response_cap = @min(max_response_bytes, read_max_bytes);
     const requested = @min(if (byte_count == 0) read_default_bytes else byte_count, read_max_bytes);
-    const end = @min(text.len, start + requested);
-    const safe_start = text_utils.utf8ForwardBoundary(text, start);
-    const safe_end = text_utils.utf8BackwardBoundary(text, end);
+    const end = @min(text.len, start +| requested);
+    const safe_start = tool_result_limits.utf8ValidForwardBoundary(text, start);
+    var safe_end = @max(safe_start, tool_result_limits.utf8ValidBackwardBoundary(text, end));
+    while (safe_end > safe_start) {
+        const wrapper_bytes = rangeWrapperBytes(handle.len, safe_start + 1, safe_end, text.len);
+        const payload_budget = response_cap -| wrapper_bytes;
+        if (safe_end - safe_start <= payload_budget) break;
+        const trimmed = tool_result_limits.utf8ValidBackwardBoundary(text, safe_start + payload_budget);
+        safe_end = if (trimmed < safe_end) @max(safe_start, trimmed) else safe_start;
+    }
     return fmt_rt.allocPrint(
         alloc,
-        "<tool_result handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}\n</tool_result>",
+        range_prefix_head ++ "{s}" ++ range_prefix_start ++ "{d}" ++ range_prefix_end ++ "{d}" ++
+            range_prefix_total ++ "{d}" ++ range_prefix_tail ++ "{s}" ++ range_footer,
         .{ handle, safe_start + 1, safe_end, text.len, text[safe_start..safe_end] },
     );
 }
@@ -535,7 +674,17 @@ pub fn readForReplayManaged(
     return text;
 }
 
-pub fn searchByQuery(alloc: Allocator, result_dir: []const u8, handle: []const u8, query: []const u8) ![]u8 {
+fn searchByQuery(alloc: Allocator, result_dir: []const u8, handle: []const u8, query: []const u8) ![]u8 {
+    return searchByQueryWithCap(alloc, result_dir, handle, query, read_max_bytes);
+}
+
+pub fn searchByQueryWithCap(
+    alloc: Allocator,
+    result_dir: []const u8,
+    handle: []const u8,
+    query: []const u8,
+    max_response_bytes: usize,
+) ![]u8 {
     var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
         alloc,
         result_dir,
@@ -543,14 +692,24 @@ pub fn searchByQuery(alloc: Allocator, result_dir: []const u8, handle: []const u
         .read_only,
     );
     defer capability.deinit();
-    return searchByQueryManaged(alloc, &capability, handle, query);
+    return searchByQueryManagedWithCap(alloc, &capability, handle, query, max_response_bytes);
 }
 
-pub fn searchByQueryManaged(
+fn searchByQueryManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
     handle: []const u8,
     query: []const u8,
+) ![]u8 {
+    return searchByQueryManagedWithCap(alloc, capability, handle, query, read_max_bytes);
+}
+
+pub fn searchByQueryManagedWithCap(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+    handle: []const u8,
+    query: []const u8,
+    max_response_bytes: usize,
 ) ![]u8 {
     try validateHandle(handle);
     const trimmed_query = std.mem.trim(u8, query, " \t\r\n");
@@ -558,24 +717,70 @@ pub fn searchByQueryManaged(
     const text = try readStoredTextManaged(alloc, capability, handle);
     defer alloc.free(text);
 
+    const response_cap = @min(max_response_bytes, read_max_bytes);
+    const max_byte_notice_bytes = query_byte_notice_prefix.len +
+        tool_result_limits.decimalDigitCount(response_cap) +
+        query_byte_notice_mid.len +
+        tool_result_limits.decimalDigitCount(max_query_matches) +
+        query_byte_notice_suffix.len;
+    const reserved_tail_bytes = @max(query_count_notice.len, max_byte_notice_bytes) + query_closing_tag.len;
+    const header_prefix_len = query_header_prefix_head.len + handle.len + query_header_prefix_tail.len;
+
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try fmt_rt.print(&out.writer, "<tool_result_query handle=\"{s}\">\nquery: ", .{handle});
-    try text_utils.writeJsonCompact(trimmed_query, &out.writer);
+    try fmt_rt.print(&out.writer, query_header_prefix_head ++ "{s}" ++ query_header_prefix_tail, .{handle});
+    if (response_cap >= header_prefix_len + 1 + reserved_tail_bytes + 2) {
+        try tool_result_limits.writeBoundedQueryJson(&out.writer, trimmed_query, response_cap - header_prefix_len - 1 - reserved_tail_bytes);
+    } else {
+        try text_utils.writeJsonCompact(trimmed_query, &out.writer);
+    }
     try out.writer.writeAll("\n");
 
+    const match_limit = response_cap -| reserved_tail_bytes;
     var matches: usize = 0;
+    var truncated_by_count = false;
+    var truncated_by_bytes = false;
     var line_number: usize = 1;
     var line_iter = std.mem.splitScalar(u8, text, '\n');
     while (line_iter.next()) |line| : (line_number += 1) {
-        if (std.mem.find(u8, line, trimmed_query) == null) continue;
-        try fmt_rt.print(&out.writer, "{d}|{s}\n", .{ line_number, line });
+        const match_idx = std.mem.find(u8, line, trimmed_query) orelse continue;
+        if (matches >= max_query_matches) {
+            truncated_by_count = true;
+            break;
+        }
+        const framing_len = tool_result_limits.decimalDigitCount(line_number) + 2; // "|" and "\n"
+        if (out.written().len +| framing_len >= match_limit) {
+            truncated_by_bytes = true;
+            break;
+        }
+        const remaining = match_limit - out.written().len - framing_len;
+        const line_cap = tool_result_limits.default_max_query_line_bytes;
+        const clipped = tool_result_limits.clipLineAroundMatch(line, match_idx, trimmed_query.len, @min(remaining, line_cap));
+        if (clipped.end == clipped.start and line.len > 0) {
+            truncated_by_bytes = true;
+            break;
+        }
+        try fmt_rt.print(&out.writer, "{d}|{s}{s}{s}\n", .{
+            line_number,
+            if (clipped.clipped_head) tool_result_limits.line_clip_ellipsis else "",
+            clipped.slice(line),
+            if (clipped.clipped_tail) tool_result_limits.line_clip_ellipsis else "",
+        });
         matches += 1;
-        if (matches >= 50 or out.written().len >= read_max_bytes) break;
+        if (remaining < line.len and remaining < line_cap) {
+            truncated_by_bytes = true;
+            break;
+        }
     }
 
-    if (matches == 0) try out.writer.writeAll("(no matches)\n");
-    try out.writer.writeAll("</tool_result_query>");
+    if (matches == 0 and !truncated_by_bytes) {
+        try out.writer.writeAll("(no matches)\n");
+    } else if (truncated_by_count) {
+        try out.writer.writeAll(query_count_notice);
+    } else if (truncated_by_bytes) {
+        try fmt_rt.print(&out.writer, query_byte_notice_fmt, .{ response_cap, matches });
+    }
+    try out.writer.writeAll(query_closing_tag);
     return try out.toOwnedSlice();
 }
 
@@ -637,6 +842,10 @@ pub fn previewText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
     return try alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
 }
 
+pub fn previewHeadTailText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
+    return tool_result_limits.formatHeadTailOmission(alloc, text, max_bytes);
+}
+
 /// The handle `storeLargeResultManaged` gives `text`: the name holds the call
 /// and a hash of the content, so the same bytes always get the same name.
 pub fn makeHandle(alloc: Allocator, tool_call_id: []const u8, tool_name: []const u8, text: []const u8) ![]u8 {
@@ -665,7 +874,7 @@ pub fn blobHandle(alloc: Allocator, text: []const u8) ![]u8 {
 
 /// The handle a store through `capability` gives `text`: its blob's for a
 /// v2 session (`blobHandle`), otherwise `makeHandle`'s.
-pub fn handleFor(
+fn handleFor(
     alloc: Allocator,
     capability: *const session_child_store.SessionChildCapability,
     tool_call_id: []const u8,
@@ -855,14 +1064,15 @@ test "large result storage creates stable handle and bounded preview" {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [tool_result_limits.default_max_tool_result_bytes + 128]u8 = @splat('x');
     const prepared = try prepare(alloc, dir, "call/1", "run_command", bytes.len, bytes[0..], 64 * 1024);
     defer alloc.free(prepared.model_output);
     defer alloc.free(@constCast(prepared.memory.output_handle.?));
     defer alloc.free(@constCast(prepared.memory.preview.?));
 
     try std.testing.expect(prepared.memory.truncated);
-    try std.testing.expect(prepared.memory.preview.?.len <= preview_bytes);
+    try std.testing.expect(prepared.model_output.len <= 64 * 1024);
+    try std.testing.expect(prepared.memory.preview.?.len <= summary_preview_bytes);
     try std.testing.expect(std.mem.find(u8, prepared.model_output, prepared.memory.output_handle.?) != null);
 
     const again = try prepare(alloc, dir, "call/1", "run_command", bytes.len, bytes[0..], 64 * 1024);
@@ -879,7 +1089,7 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
     defer capability.deinit();
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [tool_result_limits.default_max_tool_result_bytes + 128]u8 = @splat('x');
     bytes[3] = '\n';
     const prepared = try prepareManaged(alloc, &capability, "call/1", "run_command", bytes.len, bytes[0..], 64 * 1024);
     defer alloc.free(prepared.model_output);
@@ -1054,13 +1264,14 @@ test "a stored preview keeps complete codepoints" {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
     const stored_text = "x" ++ text_utils.repeat("\xc3\xa9", 8200);
-    const stored = try prepare(alloc, dir, "call/3", "run_command", stored_text.len, stored_text, 64 * 1024);
+    const stored = try prepare(alloc, dir, "call/3", "run_command", stored_text.len, stored_text, 4 * 1024);
     defer alloc.free(stored.model_output);
     defer alloc.free(@constCast(stored.memory.output_handle.?));
     defer alloc.free(@constCast(stored.memory.preview.?));
-    try std.testing.expectEqual(@as(usize, preview_bytes - 1), stored.memory.preview.?.len);
+    try std.testing.expect(stored.memory.preview.?.len <= summary_preview_bytes);
     try std.testing.expect(std.mem.endsWith(u8, stored.memory.preview.?, "\xc3\xa9"));
     try std.testing.expect(std.unicode.utf8ValidateSlice(stored.memory.preview.?));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(stored.model_output));
 }
 
 test "large result handles never expose token-shaped call ids" {
@@ -1070,7 +1281,7 @@ test "large result handles never expose token-shaped call ids" {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
-    var bytes: [large_result_threshold_bytes + 1]u8 = @splat('x');
+    var bytes: [tool_result_limits.default_max_tool_result_bytes + 1]u8 = @splat('x');
     const secret_id = "sk-abcdefghijklmnop";
     const prepared = try prepare(
         alloc,
@@ -1079,7 +1290,7 @@ test "large result handles never expose token-shaped call ids" {
         "read_file",
         bytes.len,
         bytes[0..],
-        bytes.len,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(prepared.model_output);
     defer alloc.free(@constCast(prepared.memory.output_handle.?));
@@ -1113,7 +1324,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
     );
     defer capability.deinit();
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [2 * 1024]u8 = @splat('x');
     var reached_success = false;
     var fail_index: usize = 0;
     while (fail_index < 128) : (fail_index += 1) {
@@ -1130,7 +1341,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
                 "read_file",
                 bytes.len,
                 bytes[0..],
-                bytes.len,
+                1024,
             ),
             .managed => prepareManaged(
                 alloc,
@@ -1139,7 +1350,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
                 "read_file",
                 bytes.len,
                 bytes[0..],
-                bytes.len,
+                1024,
             ),
         };
         if (prepared_result) |prepared| {
@@ -1189,7 +1400,7 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
     );
     defer capability.deinit();
 
-    var bytes: [large_result_threshold_bytes + 128]u8 = @splat('x');
+    var bytes: [2 * 1024]u8 = @splat('x');
     const seeded_handle = try storeLargeResultManaged(
         base,
         &capability,
@@ -1667,4 +1878,382 @@ test "stored tool images round trip and reject changed artifacts" {
     entry.deinit(alloc);
     try std.testing.expectError(error.ImageArtifactChanged, loadToolImages(alloc, &capability, handle));
     try std.testing.expectError(error.InvalidHandle, loadToolImages(alloc, &capability, "image-result-../../elsewhere"));
+}
+
+test "loadToolImages keeps read and parse scratch off the caller allocator" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "images");
+    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "images");
+    defer alloc.free(path);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, path, .tool_results, .writable);
+    defer capability.deinit();
+
+    const raw = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(raw);
+    @memset(raw, 0x5a);
+    @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, raw);
+
+    const handle = try storeToolImages(alloc, &capability, "frame", "read_file", &.{.{
+        .data = encoded,
+        .mime_type = @constCast("image/png"),
+    }});
+    defer alloc.free(handle);
+
+    var counting: testing_allocator.Counting = .{};
+    const loaded = try loadToolImages(counting.allocator(), &capability, handle);
+    defer types.freeToolImages(counting.allocator(), loaded);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.len);
+    try std.testing.expectEqualStrings(encoded, loaded[0].data);
+    try std.testing.expectEqualStrings("image/png", loaded[0].mime_type);
+    // Only the returned ToolImage slice and its fields should allocate on the caller's allocator.
+    try std.testing.expect(counting.requested_bytes < encoded.len + 4096);
+}
+
+test "a result under the inline cap stays inline with full copy behind handle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    for ([_]usize{ 24 * 1024, 64 * 1024 }) |size| {
+        const body = try alloc.alloc(u8, size);
+        defer alloc.free(body);
+        @memset(body, 'a');
+        @memcpy(body[0..9], "HEAD_KEEP");
+        @memcpy(body[size - 9 ..], "TAIL_KEEP");
+
+        const prepared = try prepare(alloc, dir, "call-inline", "read_file", body.len, body, 64 * 1024);
+        defer alloc.free(prepared.model_output);
+        defer alloc.free(@constCast(prepared.memory.output_handle.?));
+        defer alloc.free(@constCast(prepared.memory.preview.?));
+
+        try std.testing.expect(!prepared.memory.truncated);
+        try std.testing.expectEqualStrings(body, prepared.model_output);
+        try std.testing.expect(prepared.memory.preview.?.len <= 4 * 1024);
+        const stored = try readWhole(alloc, dir, prepared.memory.output_handle.?);
+        defer alloc.free(stored);
+        try std.testing.expectEqualStrings(body, stored);
+    }
+}
+
+test "a result over the inline cap shows head and tail with handle and no 64 KiB ceiling" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    // 64 KiB + 1 at 64 KiB cap, and 210 KiB at 128 KiB cap (no artificial 64 KiB ceiling).
+    const cases = [_]struct { size: usize, cap: usize, min_out: usize }{
+        .{ .size = 64 * 1024 + 1, .cap = 64 * 1024, .min_out = 60 * 1024 },
+        .{ .size = 210 * 1024, .cap = 128 * 1024, .min_out = 120 * 1024 },
+    };
+    for (cases) |c| {
+        const body = try alloc.alloc(u8, c.size);
+        defer alloc.free(body);
+        @memset(body, 'b');
+        @memcpy(body[0..9], "HEAD_OVER");
+        @memcpy(body[c.size / 2 .. c.size / 2 + 10], "MID_NEEDLE");
+        @memcpy(body[c.size - 9 ..], "TAIL_OVER");
+
+        const prepared = try prepare(alloc, dir, "call-over", "read_file", body.len, body, c.cap);
+        defer alloc.free(prepared.model_output);
+        defer alloc.free(@constCast(prepared.memory.output_handle.?));
+        defer alloc.free(@constCast(prepared.memory.preview.?));
+
+        try std.testing.expect(prepared.memory.truncated);
+        try std.testing.expect(prepared.model_output.len >= c.min_out);
+        try std.testing.expect(prepared.model_output.len <= c.cap);
+        try std.testing.expect(prepared.memory.preview.?.len <= 4 * 1024);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "HEAD_OVER") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "TAIL_OVER") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "omitted ") != null);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, prepared.memory.output_handle.?) != null);
+        const stored_mid = try readByRange(alloc, dir, prepared.memory.output_handle.?, c.size / 2 + 1, 10);
+        defer alloc.free(stored_mid);
+        try std.testing.expect(std.mem.find(u8, stored_mid, "MID_NEEDLE") != null);
+    }
+}
+
+test "a head and tail cut preserves 2-, 3-, and 4-byte UTF-8 boundaries" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    const utf8_bodies = [_][]const u8{
+        "H\xc3\xa9" ++ text_utils.repeat("\xc3\xa9", 2500) ++ "\xc3\xa9T",
+        "H\xe4\xb8\xad" ++ text_utils.repeat("\xe4\xb8\xad", 1800) ++ "\xe4\xb8\xadT",
+        "H\xf0\x9f\x9a\x80" ++ text_utils.repeat("\xf0\x9f\x9a\x80", 1400) ++ "\xf0\x9f\x9a\x80T",
+    };
+    for (utf8_bodies) |utf8_body| {
+        var cap: usize = 2000;
+        while (cap <= 2012) : (cap += 1) {
+            const prepared = try prepare(alloc, dir, "call-utf8", "read_file", utf8_body.len, utf8_body, cap);
+            defer alloc.free(prepared.model_output);
+            defer alloc.free(@constCast(prepared.memory.output_handle.?));
+            defer alloc.free(@constCast(prepared.memory.preview.?));
+            try std.testing.expect(prepared.model_output.len <= cap);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(prepared.model_output));
+            try std.testing.expect(std.unicode.utf8ValidateSlice(prepared.memory.preview.?));
+            try std.testing.expect(std.mem.find(u8, prepared.model_output, "T\n</tool_result_preview>") != null);
+        }
+    }
+}
+
+test "stored result query discloses match-count and byte-limit caps" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    // (1) Exactly 50 matching lines: no truncation notice.
+    {
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..51) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        const handle = try storeLargeResult(alloc, dir, "call-50", "grep_files", buf.written());
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "hit-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.mem.find(u8, queried, "1|hit-1\n") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "50|hit-50\n") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "stopped at") == null);
+    }
+
+    // (2) 51 matching lines: 50 emitted plus explicit match-count notice.
+    {
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..52) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        const handle = try storeLargeResult(alloc, dir, "call-51", "grep_files", buf.written());
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "hit-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.mem.find(u8, queried, "50|hit-50\n") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "51|hit-51\n") == null);
+        try std.testing.expect(queried.len <= read_max_bytes);
+        try std.testing.expect(std.mem.find(u8, queried, "stopped at 50 matches; more matches omitted - narrow query or use start_byte/byte_count)") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "\xe2\x80\x94") == null);
+    }
+
+    // (3) 40 matching ~1.8 KiB lines exceeding read_max_bytes: explicit byte-limit notice.
+    {
+        const pad = text_utils.repeat("x", 1800);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..41) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        const handle = try storeLargeResult(alloc, dir, "call-wide", "grep_files", buf.written());
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "wide-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+        try std.testing.expect(queried.len <= read_max_bytes);
+        try std.testing.expect(std.mem.find(u8, queried, "1|wide-1-") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "stopped at 65536-byte limit after ") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, queried, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, queried, "</tool_result_query>"));
+
+        const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
+            alloc,
+            "read_tool_result",
+            queried,
+            read_max_bytes,
+        );
+        defer alloc.free(prepared.model_output);
+        try std.testing.expect(!prepared.truncated);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "... (stopped at 65536-byte limit") != null);
+        try std.testing.expect(std.mem.endsWith(u8, prepared.model_output, "</tool_result_query>"));
+    }
+
+    // (4) Multiple ~1.8 KiB matching lines exceeding read_max_bytes snap mid-rune across
+    // 0..3 prefix padding offsets on the clipped final line, fit within read_max_bytes
+    // end-to-end, and zero remaining room before the first match reports byte-limit
+    // rather than "(no matches)".
+    {
+        const rune = "\xf0\x9f\x98\x80";
+        const runes = text_utils.repeat(rune, 450);
+        const filler = "needle-" ++ text_utils.repeat("f", 1850) ++ "\n";
+        var min_len: usize = std.math.maxInt(usize);
+        var max_len: usize = 0;
+        for (0..4) |pad_len| {
+            var line_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer line_buf.deinit();
+            for (0..35) |_| try line_buf.writer.writeAll(filler);
+            try line_buf.writer.writeAll("needle-");
+            try line_buf.writer.splatByteAll('p', pad_len);
+            try line_buf.writer.writeAll(runes);
+            try line_buf.writer.writeByte('\n');
+            const handle = try storeLargeResult(alloc, dir, "call-single-wide", "grep_files", line_buf.written());
+            defer alloc.free(handle);
+
+            const queried = try searchByQuery(alloc, dir, handle, "needle-");
+            defer alloc.free(queried);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+            try std.testing.expect(queried.len <= read_max_bytes);
+            const notice_idx = std.mem.find(u8, queried, "... (stopped at 65536-byte limit after 36 matches; more output omitted - narrow query or use start_byte/byte_count)\n").?;
+            try std.testing.expect(std.mem.endsWith(u8, queried[0..notice_idx], rune ++ "...\n"));
+            try std.testing.expect(std.mem.endsWith(u8, queried, "</tool_result_query>"));
+            try std.testing.expect(std.mem.find(u8, queried, "(no matches)") == null);
+            try std.testing.expect(std.mem.find(u8, queried, "\xe2\x80\x94") == null);
+
+            const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
+                alloc,
+                "read_tool_result",
+                queried,
+                read_max_bytes,
+            );
+            defer alloc.free(prepared.model_output);
+            try std.testing.expect(!prepared.truncated);
+            try std.testing.expect(std.mem.find(u8, prepared.model_output, "... (stopped at 65536-byte limit") != null);
+            try std.testing.expect(std.mem.endsWith(u8, prepared.model_output, "</tool_result_query>"));
+
+            min_len = @min(min_len, queried.len);
+            max_len = @max(max_len, queried.len);
+        }
+        try std.testing.expectEqual(@as(usize, 3), max_len - min_len);
+
+        const huge_query = try alloc.alloc(u8, read_max_bytes);
+        defer alloc.free(huge_query);
+        @memset(huge_query, 'q');
+        const huge_handle = try storeLargeResult(alloc, dir, "call-huge-query", "grep_files", huge_query);
+        defer alloc.free(huge_handle);
+        const zero_room = try searchByQuery(alloc, dir, huge_handle, huge_query);
+        defer alloc.free(zero_room);
+        try std.testing.expect(zero_room.len <= read_max_bytes);
+        try std.testing.expect(std.mem.find(u8, zero_room, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, zero_room, "stopped at 65536-byte limit after 0 matches; more output omitted") != null);
+    }
+}
+
+test "readByRangeManaged returns empty valid UTF-8 range inside a multibyte codepoint" {
+    const alloc = std.testing.allocator;
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+
+    const handle = try storeLargeResultManaged(alloc, &capability, "call/utf8", "read_file", "a\xf0\x9f\x98\x80b");
+    defer alloc.free(handle);
+
+    const expected_empty_mid = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"6\" end_byte=\"5\" total_bytes=\"6\">\n\n</tool_result>",
+        .{handle},
+    );
+    defer alloc.free(expected_empty_mid);
+    const expected_empty_lead = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"2\" end_byte=\"1\" total_bytes=\"6\">\n\n</tool_result>",
+        .{handle},
+    );
+    defer alloc.free(expected_empty_lead);
+
+    const cases = [_]struct { start: usize, count: usize, expected: []const u8 }{
+        .{ .start = 3, .count = 1, .expected = expected_empty_mid },
+        .{ .start = 2, .count = 2, .expected = expected_empty_lead },
+        .{ .start = 3, .count = 2, .expected = expected_empty_mid },
+    };
+    for (cases) |c| {
+        const page = try readByRangeManaged(alloc, &capability, handle, c.start, c.count);
+        defer alloc.free(page);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(page));
+        try std.testing.expectEqualStrings(c.expected, page);
+    }
+
+    const next_page = try readByRangeManaged(alloc, &capability, handle, 6, 1);
+    defer alloc.free(next_page);
+    const expected_next = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"6\" end_byte=\"6\" total_bytes=\"6\">\nb\n</tool_result>",
+        .{handle},
+    );
+    defer alloc.free(expected_next);
+    try std.testing.expectEqualStrings(expected_next, next_page);
+
+    const cont_handle = try storeLargeResultManaged(alloc, &capability, "call/cont", "read_file", "\x80\x80\x80");
+    defer alloc.free(cont_handle);
+    const cont_page = try readByRangeManaged(alloc, &capability, cont_handle, 1, 1);
+    defer alloc.free(cont_page);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cont_page));
+    const expected_cont = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"4\" end_byte=\"3\" total_bytes=\"3\">\n\n</tool_result>",
+        .{cont_handle},
+    );
+    defer alloc.free(expected_cont);
+    try std.testing.expectEqualStrings(expected_cont, cont_page);
+}
+
+test "w11 result_store range read clamps payload to fit wrapper within read_max_bytes" {
+    const alloc = std.testing.allocator;
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+
+    const body = try alloc.alloc(u8, read_max_bytes + 4096);
+    defer alloc.free(body);
+    @memset(body, 'a');
+    const handle = try storeLargeResultManaged(alloc, &capability, "call-wrap", "read_file", body);
+    defer alloc.free(handle);
+
+    const page = try readByRangeManaged(alloc, &capability, handle, 1, read_max_bytes);
+    defer alloc.free(page);
+    try std.testing.expect(page.len <= read_max_bytes);
+    try std.testing.expect(page.len > read_max_bytes - 512);
+    try std.testing.expect(std.mem.endsWith(u8, page, "\n</tool_result>"));
+    const header_end = std.mem.find(u8, page, ">\n").? + 2;
+    const footer_start = std.mem.findLast(u8, page, "\n</tool_result>").?;
+    const expected_end = try fmt_rt.allocPrint(alloc, "end_byte=\"{d}\"", .{footer_start - header_end});
+    defer alloc.free(expected_end);
+    try std.testing.expect(std.mem.find(u8, page[0..header_end], expected_end) != null);
+}
+
+test "w11 result_store query caps single long line around match and bounds huge query echo" {
+    const alloc = std.testing.allocator;
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+
+    const needle = "DEEP_NEEDLE_MARKER";
+    const prefix = text_utils.repeat("p", 30_000);
+    const suffix = text_utils.repeat("q", 30_000);
+    const line = prefix ++ needle ++ suffix ++ "\n";
+    const handle = try storeLargeResultManaged(alloc, &capability, "call-long", "read_file", line);
+    defer alloc.free(handle);
+
+    const queried = try searchByQueryManaged(alloc, &capability, handle, needle);
+    defer alloc.free(queried);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+    try std.testing.expect(queried.len <= 2500);
+    try std.testing.expect(std.mem.find(u8, queried, "1|...") != null);
+    try std.testing.expect(std.mem.find(u8, queried, "...\n") != null);
+    try std.testing.expect(std.mem.find(u8, queried, text_utils.repeat("p", 100) ++ needle ++ text_utils.repeat("q", 100)) != null);
+    try std.testing.expect(std.mem.find(u8, queried, "stopped at") == null);
+
+    const huge_query = try alloc.alloc(u8, read_max_bytes);
+    defer alloc.free(huge_query);
+    @memset(huge_query, 'z');
+    const huge_handle = try storeLargeResultManaged(alloc, &capability, "call-huge-q", "read_file", huge_query);
+    defer alloc.free(huge_handle);
+    const huge_out = try searchByQueryManaged(alloc, &capability, huge_handle, huge_query);
+    defer alloc.free(huge_out);
+    try std.testing.expect(huge_out.len <= read_max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(huge_out));
+    try std.testing.expect(std.mem.endsWith(u8, huge_out, "</tool_result_query>"));
 }

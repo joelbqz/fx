@@ -2,12 +2,13 @@
 //! read loop, a deadline, and a kill that reaches everything it started.
 
 const std = @import("std");
-const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const experiments = @import("../config/experiments.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const live_groups = @import("live_groups.zig");
 const process_group = @import("../shared/process_group.zig");
 const close_latch = @import("../shared/close_latch.zig");
@@ -31,6 +32,25 @@ const read_room_bytes = 256;
 /// Runs one hook process to its end: writes `request.stdin`, reads stdout and
 /// stderr up to their limits, and stops the whole process group on timeout,
 /// cancel, or too much output. Buffers in the result are allocated with `alloc`.
+const Clock = if (builtin.is_test) struct {
+    ctx: *anyopaque,
+    now_ms: *const fn (*anyopaque) i64,
+
+    fn read(self: @This()) i64 {
+        return self.now_ms(self.ctx);
+    }
+} else void;
+
+const OptionalClock = if (builtin.is_test) ?Clock else void;
+const default_clock: OptionalClock = if (builtin.is_test) null else {};
+
+inline fn awakeMs(io: std.Io, clock: OptionalClock) i64 {
+    if (comptime builtin.is_test) {
+        if (clock) |override| return override.read();
+    }
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
 /// `base_env` is the environment the hook starts from; null means fx's own. `owner` is the runtime that starts
 /// the hook, so its group is stopped with that runtime and no other.
 pub fn run(
@@ -40,12 +60,24 @@ pub fn run(
     owner: live_groups.Owner,
     request: hooks.host.ProcessRequest,
 ) std.mem.Allocator.Error!hooks.host.ProcessResult {
+    return runWithClock(alloc, io, base_env, owner, request, default_clock);
+}
+
+fn runWithClock(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    base_env: ?*const std.process.Environ.Map,
+    owner: live_groups.Owner,
+    request: hooks.host.ProcessRequest,
+    clock: OptionalClock,
+) std.mem.Allocator.Error!hooks.host.ProcessResult {
     if (builtin.target.os.tag == .wasi or builtin.single_threaded) {
         return .{ .spawn_failed = try alloc.dupe(u8, "this fx build cannot run hook processes") };
     }
     if (request.cancel) |flag| {
         if (flag.load(.acquire)) return .cancelled;
     }
+    const deadline = awakeMs(io, clock) + @as(i64, request.timeout_ms);
 
     // A hook that would be past the list's size does not start. The check is only a hint: the door decides below.
     if (!process_group.hasRoom()) return refuseFull(alloc, request.argv);
@@ -65,8 +97,9 @@ pub fn run(
         .agent = request.agent,
         .parent_session_id = session_layout.outerChat(base_env),
         .executable = self_exe.programPath(),
-    });
+    }, .{ .identity = experiments.on(.child_cooperation) });
     for (request.env) |entry| try env.put(entry.name, entry.value);
+    if (awakeMs(io, clock) >= deadline) return .timed_out;
 
     // The door lists the group at once, so a signal handler or a close can
     // stop it, and from a close's save on no hook starts: not even the next
@@ -83,7 +116,7 @@ pub fn run(
         .pgid = 0,
     }, .{ .owner = owner }) catch |err| switch (err) {
         error.TooManyChildren => return refuseFull(alloc, request.argv),
-        else => return .{ .spawn_failed = try fmt_rt.allocPrint(alloc, "{s}: {s}", .{ request.argv[0], @errorName(err) }) },
+        else => return .{ .spawn_failed = try alloc.print("{s}: {f}", .{ request.argv[0], error_words.of(err) }) },
     };
     var child = spawned.child;
     const slot = spawned.slot;
@@ -112,7 +145,6 @@ pub fn run(
     const stdout_reader = multi_reader.reader(0);
     const stderr_reader = multi_reader.reader(1);
 
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, request.timeout_ms);
     var stop: Stop = .none;
     while (true) {
         if (request.cancel) |flag| {
@@ -599,6 +631,33 @@ test "a hook sees the chat and the subagent its event names, never ones fx inher
     }
 }
 
+test "while child_cooperation is off, a hook learns no chat, agent, outer chat, or fx path, not even inherited ones" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    try env.put("FX_SESSION_ID", "outer-session");
+    try env.put("FX_AGENT", "outer-agent");
+    try env.put("FX_PARENT_SESSION_ID", "outer-parent");
+    try env.put("FX_BIN", "/outer/fx");
+    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}/${FX_PARENT_SESSION_ID-unset}/${FX_BIN-unset}\"" },
+        .stdin = "",
+        .cwd = "/tmp",
+        .session_id = "chat-1",
+        .agent = "reviewer",
+        .env = &.{},
+        .timeout_ms = 5000,
+        .stdout_limit = 1024 * 1024,
+        .stderr_limit = 64 * 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, result);
+    try std.testing.expectEqualStrings("unset/unset/unset/unset", result.exited.stdout);
+}
+
 test "a hook starts in the directory it is given" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -648,6 +707,65 @@ test "a hook that runs too long is stopped" {
 
     try std.testing.expect(result == .timed_out);
     try std.testing.expect(elapsed < 3000);
+}
+
+test "a hook whose timeout elapses before spawn returns timed_out without spawning" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(alloc);
+    defer env.deinit();
+
+    // With timeout_ms == 0, the deadline anchored at run() entry is already
+    // reached at the post-env/pre-spawn check; a nonexistent executable proves
+    // spawn was never attempted (otherwise run returns .spawn_failed).
+    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{"/nonexistent/fx-hook-zero-timeout"},
+        .stdin = "",
+        .cwd = "/tmp",
+        .env = &.{},
+        .timeout_ms = 0,
+        .stdout_limit = 1024,
+        .stderr_limit = 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, result);
+
+    try std.testing.expect(result == .timed_out);
+}
+
+test "a positive timeout spent during environment setup returns timed_out without spawning" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(alloc);
+    defer env.deinit();
+
+    const SteppingClock = struct {
+        reads: usize = 0,
+
+        fn nowMs(ctx: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const index = self.reads;
+            self.reads += 1;
+            // First read anchors deadline = 1000 + 50 = 1050; second read after
+            // env cloning and child_env.apply crosses the deadline before spawn.
+            return if (index == 0) 1000 else 1050;
+        }
+    };
+    var stepping: SteppingClock = .{};
+    const result = try runWithClock(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{"/nonexistent/fx-hook-post-env-timeout"},
+        .stdin = "",
+        .cwd = "/tmp",
+        .env = &.{},
+        .timeout_ms = 50,
+        .stdout_limit = 1024,
+        .stderr_limit = 1024,
+        .cancel = null,
+    }, .{ .ctx = &stepping, .now_ms = SteppingClock.nowMs });
+    defer freeResult(alloc, result);
+
+    try std.testing.expect(result == .timed_out);
+    try std.testing.expectEqual(@as(usize, 2), stepping.reads);
 }
 
 test "an already cancelled hook never starts" {
@@ -950,7 +1068,8 @@ test "a hook that cannot start says why" {
     });
     defer freeResult(alloc, result);
 
-    try std.testing.expect(std.mem.find(u8, result.spawn_failed, "/nonexistent/fx-hook") != null);
+    // The program and why it did not start, in words (`error_words`).
+    try std.testing.expectEqualStrings("/nonexistent/fx-hook: the file was not found", result.spawn_failed);
 }
 
 test "a hook that ignores a large input does not deadlock" {

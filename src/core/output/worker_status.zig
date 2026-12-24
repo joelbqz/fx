@@ -101,10 +101,33 @@ pub const State = union(enum) {
     }
 
     /// Whether the status shown is a request waiting for the user, which one
-    /// Esc ends and Enter on an empty composer continues.
+    /// Esc ends. Enter on an empty composer continues it only when it takes a
+    /// resend (`takesContinue`).
     pub fn waitsForUser(self: *const State) bool {
         return switch (self.*) {
             .route_recovery => |*status| status.status.kind == .need_user,
+            .none, .api => false,
+        };
+    }
+
+    /// Whether the status shown is a timed retry countdown after a failed model
+    /// request, which one Esc cancels (`stopsFailedRequest`). Safety review
+    /// waits stay active work.
+    pub fn waitsForRetry(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.kind == .waiting and !status.status.safety_review,
+            .none, .api => false,
+        };
+    }
+
+    /// Whether Enter on an empty composer answers the wait shown, which
+    /// resends the request. A daily limit or monthly allowance takes no
+    /// resend: only its own picker, a switch, or Esc ends it
+    /// (`recovery.Status.Need.takesContinue`).
+    pub fn takesContinue(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.kind == .need_user and
+                if (status.status.need) |need| need.takesContinue() else true,
             .none, .api => false,
         };
     }
@@ -131,6 +154,13 @@ pub const State = union(enum) {
                 if (status.status.need) |need| need == .sign_in else false,
             .none, .api => false,
         };
+    }
+
+    /// Whether the status shown is a request waiting for the user to answer
+    /// a failure other than an expired sign-in, such as a refusal or running
+    /// out of credits.
+    pub fn waitsForAnswer(self: *const State) bool {
+        return self.waitsForUser() and !self.waitsForSignIn();
     }
 
     pub fn clear_route_recovery(self: *State) bool {
@@ -238,4 +268,37 @@ test "worker status API state is sticky until explicitly cleared" {
     try expectLabel(&state, "⚠ API access denied · HTTP 403 · Provider: wafer", null, .danger);
     try std.testing.expect(state.clear());
     try std.testing.expect(state.projection() == null);
+}
+
+test "Enter answers a wait for the user, but not a daily limit, which takes no resend" {
+    const Case = struct { status: ?types.RouteRecoveryStatus, takes: bool };
+    const cases = [_]Case{
+        .{ .status = null, .takes = false },
+        .{ .status = .{ .kind = .retrying, .attempt = 2 }, .takes = false },
+        .{ .status = .{ .kind = .need_user }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .rejected }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .quota }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .sign_in }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .content_filter }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .too_long }, .takes = true },
+        .{ .status = .{ .kind = .need_user, .need = .daily_limit }, .takes = false },
+    };
+    for (cases) |case| {
+        var state: State = .none;
+        if (case.status) |status| state.set_route_recovery(status);
+        try std.testing.expectEqual(case.takes, state.takesContinue());
+        // Esc still ends every wait for the user.
+        try std.testing.expectEqual(case.status != null and case.status.?.kind == .need_user, state.waitsForUser());
+    }
+
+    var retry_state: State = .none;
+    retry_state.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
+    try std.testing.expect(retry_state.waitsForRetry());
+    try std.testing.expect(!retry_state.waitsForUser());
+    retry_state.set_route_recovery(.{ .kind = .waiting, .attempt = 1, .safety_review = true });
+    try std.testing.expect(!retry_state.waitsForRetry());
+    retry_state.set_route_recovery(.{ .kind = .retrying, .attempt = 2, .own_resend = true });
+    try std.testing.expect(!retry_state.waitsForRetry());
+    retry_state.set_route_recovery(.{ .kind = .need_user, .need = .quota });
+    try std.testing.expect(!retry_state.waitsForRetry());
 }

@@ -11,7 +11,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const process_door = @import("process_door.zig");
@@ -20,8 +19,8 @@ const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_opener = @import("../hosts/url_opener.zig");
@@ -44,6 +43,8 @@ const shared_servers = @import("shared_servers.zig");
 const dropped_tools = @import("dropped_tools.zig");
 const owner_core = @import("owner_core.zig");
 const share_key = @import("share_key.zig");
+const saved_tool_names = @import("saved_tool_names.zig");
+const command_check = @import("command_check.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -77,11 +78,17 @@ pub fn signalServersForExit() void {
     mcp.stdio.signalAllForExit(io_mod.getIo());
 }
 
+/// How many of the servers `signalServersForExit` signalled still run.
+pub fn serversLeftForExit() usize {
+    if (comptime host_target.is_wasm) return 0;
+    return mcp.stdio.runningForExit(io_mod.getIo());
+}
+
 /// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone and the host that holds them is freed: still in use by
-/// calls that began on them, or stopping on a thread of their own (`Host.stop`).
-/// Until then, no other runtime takes a request that could start a server, so one
-/// never runs twice.
+/// their servers are gone and the host that holds them is freed: still in use
+/// by calls that began on them, or stopping on a thread of their own
+/// (`Host.stop`). Until then, no other runtime takes a request that could start
+/// a server, so one never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
 /// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
@@ -90,7 +97,7 @@ fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
 }
 
-/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
+/// A retired runtime's servers are gone and its host is freed.
 pub fn retireEnded() void {
     _ = retiring.fetchSub(1, .acq_rel);
 }
@@ -100,6 +107,7 @@ const retire_poll_ms: u32 = 5;
 
 /// Waits until every retired runtime's servers are gone and its host is freed.
 pub fn waitRetired() void {
+    if (retiring.load(.acquire) != 0) input_loop_guard.noteBlockingWork(.mcp_retired_wait);
     while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
@@ -113,6 +121,64 @@ pub fn retiredGoneWithin(limit_ms: u32) bool {
         io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
     }
     return true;
+}
+
+/// Test only: how many cancels a `teardown` caught while it waited for a caller to leave the runtime.
+var teardown_cancels: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteTeardownCancel() void {
+    _ = teardown_cancels.fetchAdd(1, .acq_rel);
+    io_mod.getIo().futexWake(u32, &teardown_cancels.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cancels a `teardown` caught while it waited for a caller, for `teardownCanceledSince`.
+pub fn teardownCancels() u32 {
+    if (!builtin.is_test) @compileError("teardownCancels is for tests");
+    return teardown_cancels.load(.acquire);
+}
+
+/// Test only: waits until a `teardown` caught a cancel while it waited for a caller after `teardownCancels` was
+/// `count`, at most `limit_ms`; whether one did.
+pub fn teardownCanceledSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("teardownCanceledSince is for tests");
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = teardown_cancels.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io_mod.getIo().futexWaitTimeout(u32, &teardown_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
+}
+
+/// Test only: how many cancels a `submit` caught while it waited for the owner to end a request.
+var submit_cancels: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+fn noteSubmitCancel() void {
+    _ = submit_cancels.fetchAdd(1, .acq_rel);
+    io_mod.getIo().futexWake(u32, &submit_cancels.raw, std.math.maxInt(u32));
+}
+
+/// Test only: how many cancels a `submit` caught while it waited for the owner, for `submitCanceledSince`.
+fn submitCancels() u32 {
+    if (!builtin.is_test) @compileError("submitCancels is for tests");
+    return submit_cancels.load(.acquire);
+}
+
+/// Test only: waits until a `submit` caught a cancel while it waited for the owner after `submitCancels` was
+/// `count`, at most `limit_ms`; whether one did.
+fn submitCanceledSince(count: u32, limit_ms: i64) bool {
+    if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
+    const deadline = io_mod.milliTimestamp() + limit_ms;
+    while (true) {
+        const now = submit_cancels.load(.acquire);
+        if (now != count) return true;
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return false;
+        // A timeout or a cancel only goes back to the check.
+        io_mod.getIo().futexWaitTimeout(u32, &submit_cancels.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
 }
 
 pub const State = enum {
@@ -143,8 +209,11 @@ pub const State = enum {
 pub const Status = struct {
     name: []const u8,
     source: mcp_contract.ConfigSource,
-    mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
+    /// What the server connects to or runs: its URL, or its command. `publish` takes it from the same server as the
+    /// rest of the status, so a reader of one snapshot never pairs a status with another server's target, even while
+    /// a reload changes the server list (`menu.rowsOf`).
+    target: ?[]const u8 = null,
     state: State,
     version: ?[]const u8 = null,
     tools: usize = 0,
@@ -184,36 +253,14 @@ pub const Status = struct {
     /// The key the shared owner runs this server under; null for a server
     /// that runs in this session.
     share_key: ?share_key.Key = null,
-    /// fx is making the server's first connect attempt since it loaded the server's config: `state` is
-    /// `connecting`, and no attempt ended before (`FirstConnect`). The status line counts only these
-    /// (`status_words.connecting`).
-    first_connect: bool = false,
     /// An attempt since fx loaded the server's config failed and none made it ready, and fx waits to try again or
     /// tries again now (`noteKeepsFailing`). The status line names it (`status_words.attention`).
     keeps_failing: bool = false,
+    /// An idle stdio server whose command names no program fx can find (`command_check.zig`), so the start it waits
+    /// for would fail. Read from the file system after the first frame (`Runtime.checkCommands`); a start says how
+    /// it went in its own words instead. The status line names it (`status_words.attention`).
+    command_missing: bool = false,
 };
-
-/// Where a server is in its first connect attempt since fx loaded its config.
-const FirstConnect = enum { not_started, under_way, over };
-
-/// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
-/// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
-/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when a sign-in
-/// check made its flags new while it ran or it joined a shared owner that ran it; only idle waits for one.
-/// A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at least a second
-/// (`request.reconnectDelay`).
-fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
-    switch (phase) {
-        .connecting => if (first.* == .not_started) {
-            first.* = .under_way;
-        },
-        .idle => if (first.* == .under_way) {
-            first.* = .over;
-        },
-        .ready, .backoff, .failed => first.* = .over,
-    }
-    return phase == .connecting and first.* == .under_way;
-}
 
 /// What a server's attempts since fx loaded its config did.
 const Attempts = struct { failed: bool = false, ready: bool = false };
@@ -221,7 +268,8 @@ const Attempts = struct { failed: bool = false, ready: bool = false };
 /// Notes the server's engine phase at a publish, and says whether the server keeps failing: an attempt failed,
 /// none made it ready, and fx waits to try again or tries again now, so the status line stays steady from one
 /// attempt to the next. A server that was ready and went down reconnects without the note, and an engine that
-/// gave up says `failed`. A publish sees every phase, as for `noteFirstConnect`.
+/// gave up says `failed`. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at
+/// least a second (`request.reconnectDelay`).
 fn noteKeepsFailing(attempts: *Attempts, phase: engine.Phase) bool {
     switch (phase) {
         .ready => attempts.ready = true,
@@ -258,6 +306,18 @@ pub const Logout = struct {
         /// request couldn't be sent: the tokens may still work there.
         unconfirmed,
     };
+};
+
+/// What fx already holds of a server's tool list (`Runtime.knownTools`).
+const KnownTools = union(enum) {
+    /// fx holds no list for the server.
+    none,
+    /// The server needs a login, so the list fx holds may be one a login it
+    /// no longer has could see.
+    needs_login,
+    /// The names in the list fx holds, but none fx leaves out of the catalog
+    /// (`dropped_tools.read`).
+    names: []const []const u8,
 };
 
 pub const ToolsResult = union(enum) {
@@ -323,19 +383,19 @@ pub const Notice = union(enum) {
     login_dropped: struct { server: []const u8, reason: login_words.Reason },
     /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
+    /// A listed tool got no name, because the name fx would give it is another
+    /// tool's or a built-in's (`tool_names.Registry.name`), so the model can't
+    /// use it. Sent once per tool, on the thread that loaded the list.
+    tool_left_out: struct { server: []const u8, tool: []const u8 },
 };
 
-/// Called on the owner thread; the slices in a notice are valid for the call.
+/// Called on the owner thread, but `tool_left_out` on the thread that loaded
+/// the list, so a sink locks what it keeps; the slices in a notice are valid
+/// for the call.
 pub const Notify = struct {
     context: *anyopaque,
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
-
-// libfx has no mods. Every `struct {}` is its own type, so the stub is named
-// once and every signature that passes a mod pin set or the mods root uses it.
-const LibfxNone = struct {};
-pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
-pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
 
 pub const Options = struct {
     client_version: []const u8,
@@ -361,9 +421,10 @@ pub const Options = struct {
     /// Sharing MCP servers with other fx sessions through one owner process.
     /// Null runs every server here, as before.
     share: ?Share = null,
-    /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
-    mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-    mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+    /// The absolute folder that keeps each server's tool names from the last list fx got
+    /// (`saved_tool_names.zig`), so the next launch's toolbox menu names them before the server runs.
+    /// Null keeps none.
+    tool_names_dir: ?[]const u8 = null,
 };
 
 /// Where this session's shared servers come from.
@@ -474,6 +535,15 @@ const Request = struct {
         /// Starts a server's tool list without anyone waiting for it. The
         /// name is one of `servers()`, which outlive the runtime.
         need: []const u8,
+        /// Starts the tool list of every server whose tool names fx holds
+        /// none of (`prepareUnlisted`), without anyone waiting for it.
+        need_unlisted,
+        /// Reads whether each stdio server's command names a program
+        /// (`checkCommands`). It starts no process.
+        check_commands,
+        /// The tools of a server's list fx already holds. It never starts the
+        /// server or asks it for its list.
+        known_tools: []const u8,
         call: struct { server: []const u8, tool: []const u8, arguments: ?[]const u8 },
         cancel: *Request,
         login: struct { server: []const u8, open_browser: bool },
@@ -485,18 +555,13 @@ const Request = struct {
         /// the terminal hung up at this question, so the answer is the null one.
         answer: struct { pending: Pending, json: ?[]u8, hung_up: bool = false },
         /// The config changed: see `reload`.
-        reload: struct {
-            configs: []const mcp_contract.McpServerConfig,
-            inherited: *const std.process.Environ.Map,
-            mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-            mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
-        },
+        reload: struct { configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map },
 
         /// Whether handling it could start a server.
         fn mayStart(k: Kind) bool {
             return switch (k) {
-                .tools, .need, .call, .login, .finish_login, .pick_up => true,
-                .cancel, .logout, .answer, .reload => false,
+                .tools, .need, .need_unlisted, .call, .login, .finish_login, .pick_up => true,
+                .known_tools, .check_commands, .cancel, .logout, .answer, .reload => false,
             };
         }
 
@@ -508,7 +573,7 @@ const Request = struct {
                 .call => |c| c.server,
                 .login => |l| l.server,
                 .finish_login => |f| f.server,
-                .pick_up, .cancel, .logout, .answer, .reload => null,
+                .known_tools, .need_unlisted, .check_commands, .pick_up, .cancel, .logout, .answer, .reload => null,
             };
         }
     };
@@ -518,6 +583,7 @@ const Request = struct {
         ok,
         failed: Error,
         tools: ToolsResult,
+        known: KnownTools,
         call: CallResult,
         reloaded: Reloaded,
     };
@@ -616,8 +682,11 @@ pub const Runtime = struct {
     /// Lives until `deinit`: every server list a reload makes stays, since
     /// other threads may still read the one they had. Only the list and its
     /// changed strings are kept; the rest of a config goes once the engine
-    /// copied it.
+    /// copied it. Over `arena_wiping`: the engine configs kept here hold a
+    /// server's headers and client secret.
     arena: std.heap.ArenaAllocator,
+    /// `gpa`, wiping each block of `arena` before it goes back (`RULES.md` R4.8).
+    arena_wiping: secret.Wiping,
     /// Replaced by `reload` on the owner thread under `mutex`; other threads
     /// read it under `mutex` (`servers`).
     resolved: config.Resolved,
@@ -641,6 +710,9 @@ pub const Runtime = struct {
     /// comes back to a value the catalog already saw. Replaced with
     /// `resolved`.
     tools_epochs: []std.atomic.Value(u64),
+    /// Owner thread only: `checkCommands` ran, so a reload checks the
+    /// commands of the config it takes too.
+    commands_checked: bool = false,
     /// Owner thread only: the last `drain` held a request, for a retired runtime's servers or for a server a
     /// reload dropped, so the owner looks again soon.
     holding: bool = false,
@@ -684,225 +756,22 @@ pub const Runtime = struct {
     /// Finished requests, woken only once the snapshot that follows them is
     /// published, so a caller never reads a status older than its result.
     finished: std.ArrayList(*Request) = .empty,
-    /// Owner thread only: pins held per mod version while in the loaded list or
-    /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
-    pin_tracker: PinTracker = .{},
-
-    const PinTracker = if (build_options.libfx) struct {
-        fn deinit(_: *@This(), _: Allocator) void {}
-        fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
-        fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
-        fn prepare(_: *@This(), _: Allocator, _: std.Io, _: ModPinsArg, _: ModsRootArg, _: []mcp.engine.Config, _: []const usize, _: []const config.Server, _: ?*const mcp.engine.Engine) !void {}
-        fn rollback(_: *@This(), _: Allocator) void {}
-        fn commit(_: *@This(), _: Allocator, _: ModPinsArg) void {}
-    } else struct {
-        io: std.Io = undefined,
-        mods_root: ?[]u8 = null,
-        held_versions: std.ArrayList(HeldVersion) = .empty,
-        slot_tags: std.ArrayList(SlotTag) = .empty,
-        next_tag: u64 = 1,
-        staged_tags_start: usize = 0,
-        staged_root: ?[]u8 = null,
-
-        const HeldVersion = struct {
-            pin: mods.Pin,
-            in_list: bool = false,
-            slots: usize = 0,
-        };
-
-        const SlotTag = struct {
-            tag: u64,
-            mod_name: []u8,
-            token: [mods.pins.token_hex_bytes]u8,
-        };
-
-        fn deinit(pt: *@This(), gpa: Allocator) void {
-            pt.rollback(gpa);
-            for (pt.slot_tags.items) |st| gpa.free(st.mod_name);
-            pt.slot_tags.deinit(gpa);
-            for (pt.held_versions.items) |*hv| hv.pin.release(gpa, pt.io);
-            pt.held_versions.deinit(gpa);
-            if (pt.mods_root) |root| gpa.free(root);
-            pt.* = .{};
-        }
-
-        fn releaseAll(pt: *@This(), gpa: Allocator, collect: bool) void {
-            for (pt.held_versions.items) |*hv| hv.in_list = false;
-            pt.sweepUnused(gpa, collect);
-        }
-
-        fn prepare(
-            pt: *@This(),
-            gpa: Allocator,
-            io: std.Io,
-            next_pins_opt: ?*mods.ModPins,
-            next_mods_root: ?[]const u8,
-            local_configs: []mcp.engine.Config,
-            local_servers: []const usize,
-            resolved_servers: []const config.Server,
-            existing_engine: ?*const mcp.engine.Engine,
-        ) Allocator.Error!void {
-            pt.io = io;
-            pt.staged_tags_start = pt.slot_tags.items.len;
-            errdefer pt.rollback(gpa);
-
-            if (next_mods_root) |root| {
-                if (pt.mods_root == null or !std.mem.eql(u8, pt.mods_root.?, root)) {
-                    pt.staged_root = try gpa.dupe(u8, root);
-                }
-            }
-
-            if (next_pins_opt) |np| {
-                try pt.held_versions.ensureUnusedCapacity(gpa, np.pins.len);
-                for (local_configs, local_servers) |*c, j| {
-                    if (resolved_servers[j].source != .mod or c.transport != .stdio) continue;
-                    if (existing_engine) |eng| if (eng.keeps(c.*)) continue;
-                    const mod_name = resolved_servers[j].mod_name orelse continue;
-                    const pin_entry = for (np.pins) |p| {
-                        if (std.mem.eql(u8, p.name, mod_name)) break p;
-                    } else continue;
-                    const tag = pt.next_tag;
-                    const owned_name = try gpa.dupe(u8, mod_name);
-                    errdefer gpa.free(owned_name);
-                    try pt.slot_tags.append(gpa, .{
-                        .tag = tag,
-                        .mod_name = owned_name,
-                        .token = pin_entry.token,
-                    });
-                    c.host_tag = tag;
-                    pt.next_tag += 1;
-                }
-            }
-        }
-
-        fn rollback(pt: *@This(), gpa: Allocator) void {
-            if (pt.staged_root) |root| {
-                gpa.free(root);
-                pt.staged_root = null;
-            }
-            while (pt.slot_tags.items.len > pt.staged_tags_start) {
-                const st = pt.slot_tags.pop().?;
-                gpa.free(st.mod_name);
-            }
-        }
-
-        fn commit(pt: *@This(), gpa: Allocator, next_pins_opt: ?*mods.ModPins) void {
-            if (pt.staged_root) |root| {
-                if (pt.mods_root) |old| gpa.free(old);
-                pt.mods_root = root;
-                pt.staged_root = null;
-            }
-            for (pt.held_versions.items) |*hv| hv.in_list = false;
-            if (next_pins_opt) |np| {
-                for (np.pins) |*p| {
-                    if (pt.findHeld(p.name, &p.token)) |hv| {
-                        hv.in_list = true;
-                        p.release(gpa, np.io);
-                    } else {
-                        pt.held_versions.appendAssumeCapacity(.{
-                            .pin = p.*,
-                            .in_list = true,
-                            .slots = 0,
-                        });
-                    }
-                }
-                if (np.pins.len > 0) gpa.free(np.pins);
-                for (np.problems) |msg| gpa.free(msg);
-                if (np.problems.len > 0) gpa.free(np.problems);
-                if (np.resolved_root) |rr| gpa.free(rr);
-                np.* = .{};
-            }
-            for (pt.slot_tags.items[pt.staged_tags_start..]) |st| {
-                if (pt.findHeld(st.mod_name, &st.token)) |hv| hv.slots += 1;
-            }
-            pt.staged_tags_start = pt.slot_tags.items.len;
-            pt.sweepUnused(gpa, true);
-        }
-
-        /// Releases a version's pin only when its last slot is destroyed and the
-        /// active list no longer pins it (`tests/tla/mods/ModServe.tla` ServersPinned).
-        fn onSlotDestroyed(pt: *@This(), gpa: Allocator, tag: u64) void {
-            if (tag == 0) return;
-            const idx = for (pt.slot_tags.items, 0..) |st, i| {
-                if (st.tag == tag) break i;
-            } else return;
-            const st = pt.slot_tags.swapRemove(idx);
-            defer gpa.free(st.mod_name);
-            if (pt.findHeld(st.mod_name, &st.token)) |hv| {
-                if (hv.slots > 0) hv.slots -= 1;
-            }
-            pt.sweepUnused(gpa, true);
-        }
-
-        fn findHeld(pt: *@This(), mod_name: []const u8, token: *const [mods.pins.token_hex_bytes]u8) ?*HeldVersion {
-            for (pt.held_versions.items) |*hv| {
-                if (std.mem.eql(u8, hv.pin.name, mod_name) and std.mem.eql(u8, &hv.pin.token, token)) return hv;
-            }
-            return null;
-        }
-
-        fn sweepUnused(pt: *@This(), gpa: Allocator, collect: bool) void {
-            const bg_alloc = std.heap.c_allocator;
-            var names: std.ArrayList([]u8) = .empty;
-            var cleanup_ok = collect and pt.mods_root != null;
-
-            var i: usize = 0;
-            while (i < pt.held_versions.items.len) {
-                const hv = &pt.held_versions.items[i];
-                if (hv.in_list or hv.slots > 0) {
-                    i += 1;
-                    continue;
-                }
-                var removed = pt.held_versions.swapRemove(i);
-                if (cleanup_ok) {
-                    const seen = for (names.items) |existing| {
-                        if (std.mem.eql(u8, existing, removed.pin.name)) break true;
-                    } else false;
-                    if (!seen) {
-                        if (bg_alloc.dupe(u8, removed.pin.name)) |name_copy| {
-                            names.append(bg_alloc, name_copy) catch {
-                                bg_alloc.free(name_copy);
-                                cleanup_ok = false;
-                            };
-                        } else |_| {
-                            cleanup_ok = false;
-                        }
-                    }
-                }
-                removed.pin.release(gpa, pt.io);
-            }
-
-            if (!cleanup_ok or names.items.len == 0) {
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
-                if (collect and pt.mods_root != null and !cleanup_ok) {
-                    debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
-                }
-                return;
-            }
-            const root_copy = bg_alloc.dupe(u8, pt.mods_root.?) catch {
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
-                debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
-                return;
-            };
-            const owned_names = names.toOwnedSlice(bg_alloc) catch {
-                bg_alloc.free(root_copy);
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
-                debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
-                return;
-            };
-            mods.mod_pins.collectDetached(bg_alloc, root_copy, owned_names, mods.realModPinsOps());
-        }
-    };
 
     const Flags = struct {
         needs_login: bool = false,
+        /// The command check found no program for the server's command, and no start was seen since
+        /// (`Status.command_missing`).
+        command_missing: bool = false,
         signed_in: bool = false,
         /// The last saved credential this server had or tried, so a stale
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
+        /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
+        /// server had or tried before it, or the one an earlier such sign-in replaced. The store
+        /// may still hold it, and a refresh takes it as no newer login; once it is gone, another
+        /// fx logged out of it, and the refresh signs out (`tests/tla/mcp_host/SharedLogins.tla`
+        /// `seen`, LogoutStays).
+        replaced: ?[32]u8 = null,
         /// A save failed, and the user heard so.
         not_saved: bool = false,
         /// Its tools were asked for again with a login read after a 401, so
@@ -927,11 +796,12 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
-        /// A reload keeps it only for a server whose config did not change, so an added or changed server
-        /// makes a first connect attempt again.
-        first_connect: FirstConnect = .not_started,
-        /// What the attempts since fx loaded the server's config did. A reload keeps it as `first_connect` is
-        /// kept.
+        /// The `fingerprint` of the list whose tool names need no write (`keepToolNames`): the list fx last kept
+        /// on disk, or the one the server held when its login ended, whose names went with that login
+        /// (`forgetToolNames`). A login changes no list, so `setLoginFlags` keeps it.
+        names_settled: ?u64 = null,
+        /// What the attempts since fx loaded the server's config did. A reload keeps it only for a server whose
+        /// config did not change, so an added or changed server starts over.
         attempts: Attempts = .{},
     };
 
@@ -977,7 +847,8 @@ pub const Runtime = struct {
             .gpa = gpa,
             .io = io,
             .options = options,
-            .arena = .init(gpa),
+            .arena = undefined,
+            .arena_wiping = .init(gpa),
             .resolved = undefined,
             .engine = undefined,
             .flags = &.{},
@@ -985,6 +856,7 @@ pub const Runtime = struct {
             .tools_epochs = &.{},
             .snapshot_arena = .init(gpa),
         };
+        r.arena = .init(r.arena_wiping.allocator());
         errdefer r.arena.deinit();
         errdefer r.snapshot_arena.deinit();
         const arena = r.arena.allocator();
@@ -996,7 +868,10 @@ pub const Runtime = struct {
                 .backend = store.backend,
             } },
         };
-        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const resolved = try config.resolve(scratch.allocator(), configs, inherited, r.options.workspace_root, io_mod.homeDir());
         const n = resolved.servers.len;
@@ -1017,6 +892,7 @@ pub const Runtime = struct {
         for (r.tools_epochs) |*e| e.* = .init(0);
         // A shared server registers its config with the owner, which runs it.
         // No owner at all leaves every server running here, as before.
+        if (options.tool_names_dir) |dir| r.options.tool_names_dir = try arena.dupe(u8, dir);
         if (r.options.share) |share| {
             // The runtime keeps its copy of the folder: the caller's string
             // is only read while this returns.
@@ -1060,16 +936,13 @@ pub const Runtime = struct {
             try local_engine.appendSlice(scratch.allocator(), resolved.engine);
             r.resolved.engine_server = try arena.dupe(usize, resolved.engine_server);
         }
-        try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
-        errdefer r.pin_tracker.deinit(gpa);
         const proxies = net_proxy.proxies();
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
         }, local_engine.items);
         errdefer r.engine.deinit();
-        r.pin_tracker.commit(gpa, options.mod_pins);
         try r.publish();
         if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
@@ -1103,8 +976,18 @@ pub const Runtime = struct {
         // The no-thread path is for tests only: one started with `startOwner(…, false)` ends its owner's steps here.
         // It is compiled only into tests, so other builds, such as the terminal wasm, never reach the owner's loop.
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
-        // The owner ended every request; let their callers leave first.
-        while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
+        // The owner ended every request; let their callers leave first. A cancel does not end this short wait, and
+        // stays requested for the caller.
+        var canceled = false;
+        while (r.active.load(.acquire) != 0) {
+            std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteTeardownCancel();
+                },
+            };
+        }
+        if (canceled) r.io.recancel();
         r.queue.deinit(r.gpa);
         r.calls.deinit(r.gpa);
         r.tool_waiters.deinit(r.gpa);
@@ -1123,7 +1006,6 @@ pub const Runtime = struct {
         r.gpa.free(r.tools_epochs);
         r.snapshot_arena.deinit();
         r.arena.deinit();
-        r.pin_tracker.deinit(r.gpa);
         const was_retired = r.retired.load(.acquire);
         r.* = undefined;
         return was_retired;
@@ -1140,6 +1022,7 @@ pub const Runtime = struct {
     pub fn statuses(r: *Runtime, alloc: Allocator) Allocator.Error![]Status {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
+        if (!r.credentials_restored.isSet()) input_loop_guard.noteBlockingWork(.mcp_credentials_restored);
         r.credentials_restored.waitUncancelable(r.io);
         return r.statusesNow(alloc);
     }
@@ -1156,7 +1039,7 @@ pub const Runtime = struct {
         for (r.snapshot, out) |s, *o| {
             o.* = s;
             o.name = try alloc.dupe(u8, s.name);
-            if (s.mod_name) |m| o.mod_name = try alloc.dupe(u8, m);
+            if (s.target) |t| o.target = try alloc.dupe(u8, t);
             if (s.version) |v| o.version = try alloc.dupe(u8, v);
             if (s.last_error) |e| o.last_error = try alloc.dupe(u8, e);
             if (s.tools_error) |t| o.tools_error = try alloc.dupe(u8, t);
@@ -1226,12 +1109,150 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of every server in `names`, queued concurrently before
+    /// waiting on any so a fast server's listing resolves its waiter without
+    /// being re-listed while a slower sibling finishes. Pass an arena as
+    /// `alloc` (the same contract as `tools`); the caller must not use `alloc`
+    /// while this call waits. Results are parallel to `names` and owned by
+    /// `alloc`.
+    pub fn toolsBatch(
+        r: *Runtime,
+        alloc: Allocator,
+        names: []const []const u8,
+        cancel: ?*const std.atomic.Value(bool),
+    ) Error![]ToolsResult {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        if (names.len == 0) return &.{};
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
+        // Pin `r.active` before allocating from `r.gpa` so LIFO defers free the
+        // scratch slices before `r.active` can drop to 0 for `teardown()`.
+        _ = r.active.fetchAdd(1, .acq_rel);
+        defer _ = r.active.fetchSub(1, .acq_rel);
+        const results = try alloc.alloc(ToolsResult, names.len);
+        errdefer alloc.free(results);
+        const reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(reqs);
+        const cancel_reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(cancel_reqs);
+        const cancel_tried = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_tried);
+        const cancel_sent = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_sent);
+        for (names, reqs, cancel_reqs, cancel_tried, cancel_sent) |server, *req, *creq, *tried, *sent| {
+            req.* = .{ .kind = .{ .tools = server }, .alloc = alloc };
+            creq.* = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
+            tried.* = false;
+            sent.* = false;
+        }
+        const io = r.io;
+        var posted: usize = 0;
+        var post_err: ?Error = null;
+        for (reqs) |*req| {
+            r.post(req) catch |err| {
+                post_err = err;
+                break;
+            };
+            posted += 1;
+        }
+        // Only the owner ends a posted request, so a caller cancel or a
+        // mid-batch `post` failure must still await every posted request and
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        var canceled = false;
+        const cancel_poll_ms: u32 = 100;
+        while (true) {
+            const want_cancel = post_err != null or if (cancel) |flag| flag.load(.acquire) else false;
+            if (want_cancel) {
+                for (0..posted) |k| {
+                    if (reqs[k].done.isSet() or cancel_tried[k]) continue;
+                    cancel_tried[k] = true;
+                    // When stopping, the owner ends the request itself.
+                    cancel_sent[k] = if (r.post(&cancel_reqs[k])) |_| true else |err| blk: {
+                        if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ reqs[k].kind.starts() orelse "none", dropReason(err) });
+                        break :blk false;
+                    };
+                }
+            }
+            const next_pending: ?usize = for (0..posted) |k| {
+                if (!reqs[k].done.isSet()) break k;
+            } else null;
+            const idx = next_pending orelse break;
+            reqs[idx].done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(cancel_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
+        }
+        if (canceled) io.recancel();
+        for (0..posted) |k| {
+            if (cancel_sent[k]) cancel_reqs[k].done.waitUncancelable(io);
+        }
+        var first_err: ?Error = post_err;
+        for (0..posted) |k| {
+            switch (reqs[k].result) {
+                .tools => |t| results[k] = t,
+                .failed => |err| if (first_err == null or (post_err == null and err == error.Cancelled)) {
+                    first_err = err;
+                },
+                else => unreachable,
+            }
+        }
+        if (first_err) |err| return err;
+        return results;
+    }
+
+    /// Reads, on the owner thread and without waiting, whether each stdio
+    /// server's command names a program fx can find, so the status line
+    /// names one that would fail before anything starts it
+    /// (`Status.command_missing`). It reads only the file system and starts
+    /// no process; a reload reads the new config the same way once this
+    /// ran. The terminal asks for it after its first frame, so the check
+    /// never delays the first screen or the input.
+    pub fn checkCommands(r: *Runtime) Error!void {
+        const req = try r.gpa.create(Request);
+        req.* = .{ .kind = .check_commands, .alloc = r.gpa, .owned = true };
+        r.post(req) catch |err| {
+            r.gpa.destroy(req);
+            return err;
+        };
+    }
+
+    /// The names in server `name`'s tool list that fx already holds, owned by
+    /// `alloc`. It never starts the server or asks it for its list, so the
+    /// toolbox menu can name a ready server's tools without waiting on it.
+    pub fn knownTools(r: *Runtime, alloc: Allocator, name: []const u8) Error!KnownTools {
+        var req: Request = .{ .kind = .{ .known_tools = name }, .alloc = alloc };
+        try r.submit(&req, null);
+        return switch (req.result) {
+            .known => |known| known,
+            .failed => |err| err,
+            else => unreachable,
+        };
+    }
+
     /// Starts getting server `name`'s tool list without waiting, so several
     /// servers start at once; `tools` then waits less. `name` is one of
     /// `servers()`' names, which outlive the runtime.
     pub fn prepare(r: *Runtime, name: []const u8) Error!void {
         const req = try r.gpa.create(Request);
         req.* = .{ .kind = .{ .need = name }, .alloc = r.gpa, .owned = true };
+        r.post(req) catch |err| {
+            r.gpa.destroy(req);
+            return err;
+        };
+    }
+
+    /// Starts getting the tool list of every server whose tool names fx holds
+    /// none of, in memory or kept from a last list (`saved_tool_names.zig`),
+    /// without waiting, so the model gets their names for the next prompt. The
+    /// first prompt asks for it; every other server waits until something
+    /// needs it, so a launch runs no MCP process
+    /// (`tests/tla/mcp_host/HostLifecycle.tla` `QuietLaunch`,
+    /// `UnlistedStartedAfterPrompt`).
+    pub fn prepareUnlisted(r: *Runtime) Error!void {
+        const req = try r.gpa.create(Request);
+        req.* = .{ .kind = .need_unlisted, .alloc = r.gpa, .owned = true };
         r.post(req) catch |err| {
             r.gpa.destroy(req);
             return err;
@@ -1245,17 +1266,7 @@ pub const Runtime = struct {
     /// `configs` and `inherited` are read only during the call. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
-        return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
-    }
-
-    pub fn reloadWithPins(
-        r: *Runtime,
-        configs: []const mcp_contract.McpServerConfig,
-        inherited: *const std.process.Environ.Map,
-        mod_pins: ModPinsArg,
-        mods_root: ModsRootArg,
-    ) Error!Reloaded {
-        var req: Request = .{ .kind = .{ .reload = .{ .configs = configs, .inherited = inherited, .mod_pins = mod_pins, .mods_root = mods_root } }, .alloc = r.gpa };
+        var req: Request = .{ .kind = .{ .reload = .{ .configs = configs, .inherited = inherited } }, .alloc = r.gpa };
         try r.submit(&req, null);
         return switch (req.result) {
             .reloaded => |done| done,
@@ -1290,10 +1301,17 @@ pub const Runtime = struct {
     }
 
     /// Starts signing in to an HTTP server: a `.authorize` notice carries the
-    /// URL, and `.signed_in` or `.sign_in_failed` ends it.
-    pub fn login(r: *Runtime, server: []const u8, open_browser: bool) Error!void {
+    /// URL, and `.signed_in` or `.sign_in_failed` ends it. Once `cancel` is
+    /// set, a login still queued ends with `error.Cancelled` without starting;
+    /// one the owner already runs ends with its step.
+    pub fn login(r: *Runtime, server: []const u8, open_browser: bool, cancel: ?*const std.atomic.Value(bool)) Error!void {
         var req: Request = .{ .kind = .{ .login = .{ .server = server, .open_browser = open_browser } }, .alloc = r.gpa };
-        try r.submitOk(&req);
+        try r.submit(&req, cancel);
+        switch (req.result) {
+            .ok => {},
+            .failed => |err| return err,
+            else => unreachable,
+        }
     }
 
     /// Finishes a login with the address the browser came back to, when it
@@ -1346,6 +1364,25 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
+        // A call, a tools wait, or a login cancelled before it is queued is
+        // never queued: the owner would send the call, start the server for
+        // its list, or open the login's listener and browser, before it reads
+        // the cancel. Each ends as one that a cancel takes from the queue
+        // does. A logout keeps its cancel's own meaning: it still signs out
+        // and stops waiting for its revocation. A tools wait cancelled once
+        // queued still starts the list; only its wait ends.
+        if (cancel) |flag| if (flag.load(.acquire)) switch (req.kind) {
+            .call => {
+                req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
+                return;
+            },
+            .tools, .login => {
+                req.result = .{ .failed = error.Cancelled };
+                return;
+            },
+            else => {},
+        };
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         const io = r.io;
@@ -1354,8 +1391,17 @@ pub const Runtime = struct {
         var cancel_tried = false;
         var cancel_sent = false;
         var hung_up = false;
+        // Only the owner ends the request, so a cancel of the caller's task does not end this wait; it stays
+        // requested for the caller once the request ended. A timeout only goes back to the check.
+        var canceled = false;
         while (!req.done.isSet()) {
-            req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+            req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
             if (req.asker) |asker| {
                 r.askWaiting(req, if (hung_up) null else asker) catch {
                     hung_up = true;
@@ -1372,6 +1418,7 @@ pub const Runtime = struct {
                 };
             }
         }
+        if (canceled) io.recancel();
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
         if (req.progress) |sink| r.reportProgress(req, sink);
@@ -1501,11 +1548,123 @@ pub const Runtime = struct {
         r.shutdown();
     }
 
-    /// Publishes the snapshot, then wakes the requests finished before it.
+    /// Publishes the snapshot, keeps the tool names of new lists, then wakes the requests finished before it.
     fn flush(r: *Runtime) void {
         r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+        // Before the wake: a program that exits once it has a list, as `fx mcp show` does, would end the write.
+        r.keepToolNames();
         for (r.finished.items) |req| req.done.set(r.io);
         r.finished.clearRetainingCapacity();
+    }
+
+    /// Keeps the names of each ready server's tools on disk when its list changed since fx last kept them, so the
+    /// next launch's toolbox menu names them before the server runs (`saved_tool_names.zig`). Owner thread only, and
+    /// after `publish`, so no reader of the statuses waits on the write. A write that fails is not tried again until
+    /// the list changes, and a list held when its login ended is not written at all.
+    fn keepToolNames(r: *Runtime) void {
+        if (comptime host_target.is_wasm) return;
+        const dir = r.options.tool_names_dir orelse return;
+        for (r.resolved.servers, r.flags, 0..) |s, *flags, i| {
+            const key = s.list_key orelse continue;
+            if (s.held != null) continue;
+            const st = r.statusOf(i) orelse continue;
+            if (st.phase != .ready or !st.tools_known or st.tools_pending) continue;
+            const list = r.toolListOf(s.name) catch continue;
+            const fingerprint = list.fingerprint();
+            if (flags.names_settled == fingerprint) continue;
+            flags.names_settled = fingerprint;
+            r.writeToolNames(dir, key, list) catch |err| {
+                debug_trace.logf("mcp", "MCP tool names not kept server={s} err={s}", .{ s.name, @errorName(err) });
+            };
+        }
+    }
+
+    /// Notes, for each stdio server that runs from config, whether its
+    /// command names a program fx can find, as the spawn would look for it:
+    /// in fx's own `PATH`, from the folder the server starts in. Owner
+    /// thread only.
+    fn checkCommandsNow(r: *Runtime) void {
+        if (comptime host_target.is_wasm) return;
+        const path_env = io_mod.getenv("PATH") orelse command_check.default_path;
+        for (r.resolved.servers, r.flags, 0..) |s, *flag, i| {
+            if (s.held != null or s.transport != .stdio) continue;
+            const launch = r.stdioLaunchOf(i) orelse continue;
+            if (launch.argv.len == 0) continue;
+            flag.command_missing = !command_check.found(r.io, launch.argv[0], path_env, launch.cwd);
+        }
+    }
+
+    /// What server `i` runs, from the config it runs from: this session's
+    /// engine, or the shared owner it registered with. Owner thread only.
+    fn stdioLaunchOf(r: *Runtime, i: usize) ?StdioLaunch {
+        const name = r.resolved.servers[i].name;
+        if (r.shared) |*sh| if (sh.configOf(name)) |c| return switch (c.transport) {
+            .stdio => |p| .{ .argv = p.argv, .cwd = p.cwd },
+            else => null,
+        };
+        const k = std.mem.findScalar(usize, r.resolved.engine_server, i) orelse return null;
+        return switch (r.engine.configOf(k).transport) {
+            .stdio => |p| .{ .argv = p.argv, .cwd = p.cwd },
+            else => null,
+        };
+    }
+
+    const StdioLaunch = struct { argv: []const []const u8, cwd: ?[]const u8 };
+
+    /// Whether fx holds names of server `i`'s tools: a list it accepted, or
+    /// names it kept from a last list that it can read. Owner thread only.
+    fn namesHeld(r: *Runtime, i: usize) bool {
+        if (r.statusOf(i)) |st| if (st.tools_known) return true;
+        if (comptime host_target.is_wasm) return false;
+        const dir = r.options.tool_names_dir orelse return false;
+        const key = r.resolved.servers[i].list_key orelse return false;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        const names = saved_tool_names.read(scratch.allocator(), dir, key) catch |err| {
+            debug_trace.logf("mcp", "MCP saved tool names not read server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+            return false;
+        };
+        return names != null;
+    }
+
+    /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
+    /// account, shows none of them before its own list comes. The list
+    /// the engine still holds came for the login that ended, so only another list is kept again.
+    fn forgetToolNames(r: *Runtime, i: usize) void {
+        r.flags[i].names_settled = r.heldListFingerprint(i);
+        if (comptime host_target.is_wasm) return;
+        const dir = r.options.tool_names_dir orelse return;
+        const key = r.resolved.servers[i].list_key orelse return;
+        saved_tool_names.remove(dir, key) catch |err| {
+            debug_trace.logf("mcp", "MCP saved tool names not removed server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+        };
+    }
+
+    /// The `fingerprint` of the list server `i` holds, or null when it holds none.
+    fn heldListFingerprint(r: *Runtime, i: usize) ?u64 {
+        const st = r.statusOf(i) orelse return null;
+        if (!st.tools_known) return null;
+        const list = r.toolListOf(r.resolved.servers[i].name) catch return null;
+        return list.fingerprint();
+    }
+
+    /// Writes the names of the tools of `list` that the host's reading keeps, as `copyTools` lists them.
+    fn writeToolNames(r: *Runtime, dir: []const u8, key: saved_tool_names.Key, list: *const mcp.tools.List) !void {
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        var reading: std.heap.ArenaAllocator = .init(r.gpa);
+        defer reading.deinit();
+        for (0..list.len()) |k| {
+            const tool = list.get(k);
+            _ = reading.reset(.retain_capacity);
+            switch (try dropped_tools.read(reading.allocator(), tool.raw)) {
+                .tool => try names.append(a, tool.name),
+                .left_out => {},
+            }
+        }
+        try saved_tool_names.write(r.gpa, dir, key, names.items);
     }
 
     /// Takes the queued requests and handles them; true once stopping.
@@ -1567,6 +1726,10 @@ pub const Runtime = struct {
                     r.finish(req, .{ .failed = error.Stopped });
                     continue;
                 }
+                // Drain already-buffered engine events around each request so
+                // large batches (such as `toolsBatch` with 57+ idle-kept servers)
+                // cannot overflow the fixed-size `Engine.events` buffer.
+                r.drainEngineEvents();
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
                     r.finish(req, .{ .failed = switch (err) {
@@ -1575,8 +1738,17 @@ pub const Runtime = struct {
                         else => error.Failed,
                     } });
                 };
+                r.drainEngineEvents();
             }
             if (stopping or !after_reload) return stopping;
+        }
+    }
+
+    fn drainEngineEvents(r: *Runtime) void {
+        while (r.engine.pending()) |event| {
+            r.onEvent(event) catch |err| {
+                debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ event.server, @errorName(err) });
+            };
         }
     }
 
@@ -1612,13 +1784,50 @@ pub const Runtime = struct {
                 };
                 r.finish(req, .ok);
             },
+            .known_tools => |name| {
+                const i = r.serverIndex(name) orelse return r.finish(req, .{ .known = .none });
+                if (r.resolved.servers[i].held != null) return r.finish(req, .{ .known = .none });
+                // A sign-out or a lost login keeps the list it read, as the
+                // status keeps its count but says `needs login` instead.
+                if (r.flags[i].needs_login) return r.finish(req, .{ .known = .needs_login });
+                const status = r.statusOf(i) orelse return r.finish(req, .{ .known = .none });
+                if (!status.tools_known) return r.finish(req, .{ .known = .none });
+                r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
+            },
             .need => |name| {
-                if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
-                    debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
-                };
+                if (r.engineServer(name)) |i| {
+                    // Speculative prefetch with no waiter: leave servers needing login or with a sign-in
+                    // in flight idle so `.tools` and `.call` perform the single credential pickup without
+                    // sending unauthenticated probes (`tests/tla/mcp_host/HostLifecycle.tla` Need).
+                    if (r.loginFor(i) != null or r.flags[i].needs_login) return r.finish(req, .ok);
+                    r.needToolsOf(name) catch |err| {
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
+                    };
+                }
                 r.finish(req, .ok);
             },
-            .reload => |c| r.finish(req, .{ .reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root) }),
+            .need_unlisted => {
+                // Each start goes through the queue as its own `.need`, so it waits, as one does, while the process a
+                // reload dropped under the server's name still stops, and a server never runs twice
+                // (`tests/tla/mcp_host/HostLifecycle.tla` `OneProcessPerServer`).
+                for (r.resolved.servers, 0..) |s, i| {
+                    if (s.held != null or r.namesHeld(i)) continue;
+                    r.prepare(s.name) catch |err| {
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ s.name, @errorName(err) });
+                    };
+                }
+                r.finish(req, .ok);
+            },
+            .check_commands => {
+                r.commands_checked = true;
+                r.checkCommandsNow();
+                r.finish(req, .ok);
+            },
+            .reload => |c| {
+                const reloaded = try r.applyReload(c.configs, c.inherited);
+                if (r.commands_checked) r.checkCommandsNow();
+                r.finish(req, .{ .reloaded = reloaded });
+            },
             .call => |c| {
                 const i = r.serverIndex(c.server) orelse return r.finish(req, .{ .call = .unknown_server });
                 if (r.resolved.servers[i].held != null) return r.finish(req, .{ .failed = error.Held });
@@ -1780,6 +1989,8 @@ pub const Runtime = struct {
                         req.logout_kept = err;
                     },
                 }
+                // After the store's checks, as the login: a logout that can't read it keeps both.
+                r.forgetToolNames(i);
                 try r.engine.signOut(s.name);
                 // The engine waits for its latest revocation only.
                 var last = &held_token;
@@ -1911,8 +2122,7 @@ pub const Runtime = struct {
         switch (how) {
             .accepted, .unchecked => {
                 if (how == .unchecked) debug_trace.logf("mcp", "MCP login kept server={s} reason=the check request didn't show whether the server takes the token", .{name});
-                try r.saveCredential(i);
-                r.setLoginFlags(i, .{ .signed_in = true });
+                try r.saveSignedIn(i);
                 r.endLogin(i);
                 r.signInEnded(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name }, .none);
             },
@@ -2250,6 +2460,8 @@ pub const Runtime = struct {
                 // Only a step-up keeps the login working for what it had;
                 // otherwise the saved one, if any, doesn't sign anything in.
                 if (!required.step_up) r.flags[i].signed_in = false;
+                // A login that dropped takes the names of its tools with it, as a logout does.
+                if (!required.step_up and seen.kind.dropped()) r.forgetToolNames(i);
                 // A 401 to a request that carried no login says nothing new: the reason this process
                 // saw, or the record of the fx that dropped the login (`sayDropReason`), stays.
                 if (seen.kind != .none or r.flags[i].login.kind == .none) {
@@ -2288,8 +2500,7 @@ pub const Runtime = struct {
                 // The engine holds the new tokens, unsaved. The server hasn't
                 // taken them yet: it is asked, and its answer ends the sign-in.
                 const l = r.loginFor(i) orelse {
-                    try r.saveCredential(i);
-                    r.setLoginFlags(i, .{ .signed_in = true });
+                    try r.saveSignedIn(i);
                     return r.signInEnded(.{ .signed_in = name }, .none);
                 };
                 l.confirming = true;
@@ -2578,11 +2789,10 @@ pub const Runtime = struct {
     fn saveCredential(r: *Runtime, i: usize) !void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential grows as it is written, so each block its growth gives back, and the last, are wiped.
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (try r.engine.saveCredential(s.name, &out.writer)) {
             // A refresh's save is its last step under the refresh lock.
             for (r.refreshes.items) |*f| if (f.server == i) if (f.lock) |*l| l.restamp();
@@ -2595,7 +2805,7 @@ pub const Runtime = struct {
                 debug_trace.logf("mcp", "MCP credential not saved server={s} err={s}", .{ s.name, @errorName(err) });
                 if (r.flags[i].not_saved) return;
                 r.flags[i].not_saved = true;
-                var buf: [320]u8 = undefined;
+                var buf: [credentials.refusal_text_bytes]u8 = undefined;
                 r.signInEnded(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } }, .{ .host = .store_write_failed });
             }
         } else {
@@ -2618,14 +2828,11 @@ pub const Runtime = struct {
 
     /// The owner's side of `reload`. What can fail before a server is touched
     /// comes first; only the engine's own reload can fail after that.
-    fn applyReload(
-        r: *Runtime,
-        configs: []const mcp_contract.McpServerConfig,
-        inherited: *const std.process.Environ.Map,
-        mod_pins: ModPinsArg,
-        mods_root: ModsRootArg,
-    ) !Reloaded {
-        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+    fn applyReload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) !Reloaded {
+        // The resolved configs hold each server's headers, such as a bearer
+        // token from the environment.
+        var scratch_wiping: secret.Wiping = .init(r.gpa);
+        var scratch: std.heap.ArenaAllocator = .init(scratch_wiping.allocator());
         defer scratch.deinit();
         const s = scratch.allocator();
         const next = try config.resolve(s, configs, inherited, r.options.workspace_root, io_mod.homeDir());
@@ -2657,7 +2864,7 @@ pub const Runtime = struct {
                 if (!next.shared[j]) continue;
                 const key = sh.keyOf(server.name) orelse continue;
                 const c = kept_next_engine[std.mem.findScalar(usize, next.engine_server, j) orelse continue];
-                if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name))) kept_shared[j] = true;
+                if (std.mem.eql(u8, &key, &share_key.of(c))) kept_shared[j] = true;
             }
             // Any other slot goes: its key changed, it was removed, or it is
             // no longer shared. Its calls end as cancelled through the
@@ -2720,15 +2927,19 @@ pub const Runtime = struct {
             epoch.* = .init(if (f) |i| r.tools_epochs[i].load(.acquire) else 0);
         }
 
+        // A sign-in the reload ends is said once the statuses no longer hold its server, also when the reload
+        // fails after it: the shell says it, and `/trace` then reads the statuses.
+        var ended: std.ArrayList(EndedSignIn) = .empty;
+        defer {
+            for (ended.items) |*e| r.signInEnded(.{ .sign_in_failed = .{ .server = e.server, .reason = e.reason() } }, .{ .host = .config_changed });
+            ended.deinit(r.gpa);
+        }
         for (r.resolved.engine_server) |i| if (to[i] == null) {
             dropped = true;
-            r.dropServer(i, next.servers);
+            r.dropServer(i, next.servers, &ended);
         };
-        try r.pin_tracker.prepare(r.gpa, r.io, mod_pins, mods_root, local_configs.items, local_servers.items, next.servers, &r.engine);
-        errdefer r.pin_tracker.rollback(r.gpa);
         // The engine copies what it keeps; the rest goes with `scratch`.
         try r.engine.reload(local_configs.items);
-        r.pin_tracker.commit(r.gpa, mod_pins);
         r.moveServers(to);
         r.mutex.lockUncancelable(r.io);
         const old_flags = r.flags;
@@ -2738,6 +2949,7 @@ pub const Runtime = struct {
         r.flags = flags;
         r.ids = ids;
         r.tools_epochs = epochs;
+        r.publishLocked();
         r.mutex.unlock(r.io);
         // Other threads read the epochs only under `mutex`.
         r.gpa.free(old_flags);
@@ -2782,7 +2994,19 @@ pub const Runtime = struct {
     /// replaced. Its calls end, as they may have run; a tool list asked of it
     /// is asked again of whatever has its name now; its sign-in, logout,
     /// refresh, and URL questions end. `next` is the servers after the reload.
-    fn dropServer(r: *Runtime, i: usize, next: []const config.Server) void {
+    /// A sign-in that a reload ended, kept until the reload has replaced the statuses. `server` is the old
+    /// server's name, which `arena` keeps until `deinit`.
+    const EndedSignIn = struct {
+        server: []const u8,
+        words: [320]u8 = undefined,
+        len: usize = 0,
+
+        fn reason(e: *const EndedSignIn) []const u8 {
+            return e.words[0..e.len];
+        }
+    };
+
+    fn dropServer(r: *Runtime, i: usize, next: []const config.Server, ended: *std.ArrayList(EndedSignIn)) void {
         const name = r.resolved.servers[i].name;
         const successor: ?config.Server = for (next) |s| {
             if (std.mem.eql(u8, s.name, name)) break s;
@@ -2800,12 +3024,16 @@ pub const Runtime = struct {
         }
         r.requeueToolWaiters(i);
         if (r.loginFor(i) != null) {
-            var buf: [320]u8 = undefined;
-            const reason = if (successor != null and successor.?.held == null)
-                fmt_rt.bufPrint(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
+            var end: EndedSignIn = .{ .server = name };
+            const again: ?[]const u8 = if (successor != null and successor.?.held == null)
+                fmt_rt.bufPrint(&end.words, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch null
             else
-                "the MCP config changed before the browser came back";
-            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
+                null;
+            const reason = again orelse "the MCP config changed before the browser came back";
+            if (again == null) @memcpy(end.words[0..reason.len], reason);
+            end.len = reason.len;
+            // Out of memory, it is said now, before the statuses change.
+            ended.append(r.gpa, end) catch r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(i);
         }
         var k: usize = 0;
@@ -2946,21 +3174,48 @@ pub const Runtime = struct {
         // Before the engine: the adapter's reader thread wakes it.
         if (r.shared) |*s| s.deinit();
         r.engine.deinit();
-        // A retired host was replaced while fx may stay running (including when
-        // loadHost returns null for zero servers), so collect its dropped mod
-        // versions once its servers stop (`tests/tla/mods/ModServe.tla`
-        // RemovedVersionsGo, `tests/tla/mcp_host/HostSwap.tla` Destroyed).
-        r.pin_tracker.releaseAll(r.gpa, r.retired.load(.acquire));
     }
 
     /// Rebuilds the status snapshot from the engine.
     fn publish(r: *Runtime) Allocator.Error!void {
+        var next = try r.snapshotNow();
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        r.installSnapshot(&next);
+    }
+
+    /// `publish` while the caller holds `mutex`, as a reload does when it replaces the server list: the statuses
+    /// change in the same step, so no reader sees a status of a server the config no longer has, or misses one it
+    /// added. Nothing `snapshotNow` reads takes `mutex`. Out of memory, the snapshot is left empty until the next
+    /// publish, which is never a server that is gone.
+    fn publishLocked(r: *Runtime) void {
+        var next = r.snapshotNow() catch |err| {
+            debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+            r.snapshot_arena.deinit();
+            r.snapshot_arena = .init(r.gpa);
+            r.snapshot = &.{};
+            return;
+        };
+        r.installSnapshot(&next);
+    }
+
+    const Snapshot = struct { arena: std.heap.ArenaAllocator, statuses: []Status };
+
+    /// Puts `next` in place of the snapshot; the caller holds `mutex`.
+    fn installSnapshot(r: *Runtime, next: *Snapshot) void {
+        r.snapshot_arena.deinit();
+        r.snapshot_arena = next.arena;
+        r.snapshot = next.statuses;
+    }
+
+    /// The servers' statuses as the owner sees them now, in an arena of their own. Owner thread only.
+    fn snapshotNow(r: *Runtime) Allocator.Error!Snapshot {
         var next_arena: std.heap.ArenaAllocator = .init(r.gpa);
         errdefer next_arena.deinit();
         const a = next_arena.allocator();
         const out = try a.alloc(Status, r.resolved.servers.len);
         for (r.resolved.servers, out, 0..) |s, *o, i| {
-            o.* = .{ .name = s.name, .source = s.source, .mod_name = s.mod_name, .transport = s.transport, .state = .idle, .missing = s.missing };
+            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing };
             if (s.held) |h| {
                 o.state = switch (h) {
                     .disabled => .disabled,
@@ -2974,7 +3229,9 @@ pub const Runtime = struct {
             }
             const st = r.statusOf(i) orelse continue;
             o.state = State.ofPhase(st.phase);
-            o.first_connect = noteFirstConnect(&r.flags[i].first_connect, st.phase);
+            // Once a start was seen, its own outcome says whether the command runs.
+            if (st.phase != .idle) r.flags[i].command_missing = false;
+            o.command_missing = r.flags[i].command_missing;
             o.keeps_failing = noteKeepsFailing(&r.flags[i].attempts, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
@@ -2992,7 +3249,6 @@ pub const Runtime = struct {
                 o.signing_in = r.loginFor(i) != null;
                 if (try r.unreadText(a, i)) |why| {
                     o.state = .failed;
-                    o.first_connect = false;
                     o.keeps_failing = false;
                     o.needs_login = false;
                     o.last_error = why;
@@ -3023,11 +3279,7 @@ pub const Runtime = struct {
             }
             if (r.instructionsOf(s.name)) |t| o.instructions = try a.dupe(u8, t);
         }
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        r.snapshot_arena.deinit();
-        r.snapshot_arena = next_arena;
-        r.snapshot = out;
+        return .{ .arena = next_arena, .statuses = out };
     }
 
     fn waitMs(r: *const Runtime) u32 {
@@ -3111,6 +3363,11 @@ pub const Runtime = struct {
         if (r.options.notify) |n| n.notice(n.context, notice);
     }
 
+    /// Tells the surface that server `server`'s tool `tool` got no name.
+    pub fn noticeToolLeftOut(r: *Runtime, server: []const u8, tool: []const u8) void {
+        r.notify(.{ .tool_left_out = .{ .server = server, .tool = tool } });
+    }
+
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
@@ -3150,6 +3407,7 @@ pub const Runtime = struct {
     // these and is sent there instead.
 
     fn needToolsOf(r: *Runtime, name: []const u8) (engine.Error || shared_servers.Error)!void {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             s.needTools(name) catch |err| {
                 if (err != error.SharingUnavailable) return err;
@@ -3159,6 +3417,20 @@ pub const Runtime = struct {
             return;
         };
         return r.engine.needTools(name);
+    }
+
+    /// Before server `name` first starts, it takes the newest saved login: the logins fx read when it started may be
+    /// older, since a server now starts when something first needs it, which can be long after the launch, and
+    /// another fx may have signed in meanwhile (`pickUpLogin`). A server that started before has its own login.
+    fn takeLoginBeforeFirstStart(r: *Runtime, name: []const u8) void {
+        const i = r.serverIndex(name) orelse return;
+        const attempts = r.flags[i].attempts;
+        if (attempts.failed or attempts.ready) return;
+        const st = r.statusOf(i) orelse return;
+        if (st.phase != .idle or st.tools_known) return;
+        _ = r.pickUpLogin(i) catch |err| {
+            debug_trace.logf("mcp", "MCP saved login not read before the first start server={s} err={s}", .{ name, @errorName(err) });
+        };
     }
 
     /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
@@ -3184,6 +3456,7 @@ pub const Runtime = struct {
     }
 
     fn callOnServer(r: *Runtime, name: []const u8, tool: []const u8, arguments: ?[]const u8) (engine.Error || shared_servers.Error)!engine.Handle {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             const handle_ = s.call(name, tool, arguments) catch |err| {
                 if (err != error.SharingUnavailable) return err;
@@ -3323,7 +3596,7 @@ pub const Runtime = struct {
             .store => |s| s,
             .detect => return null,
         };
-        var buffer: [256]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         return try alloc.dupe(u8, store.readFailure(&buffer, err));
     }
 
@@ -3358,6 +3631,22 @@ pub const Runtime = struct {
         };
     }
 
+    /// The names of the tools `copyTools` would copy, without their
+    /// definitions, into `alloc`. `copyTools` traces the ones left out.
+    fn copyToolNames(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]const []const u8 {
+        const list = r.toolListOf(name) catch return &.{};
+        var out: std.ArrayList([]const u8) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        for (0..list.len()) |k| {
+            const tool = list.get(k);
+            _ = scratch.reset(.retain_capacity);
+            if (try dropped_tools.read(scratch.allocator(), tool.raw) == .left_out) continue;
+            try out.append(alloc, try alloc.dupe(u8, tool.name));
+        }
+        return out.items;
+    }
+
     /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
     /// leaves out is traced here and is in no list.
     fn copyTools(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]Tool {
@@ -3375,7 +3664,11 @@ pub const Runtime = struct {
                     continue;
                 },
             }
-            try out.append(alloc, .{ .name = try alloc.dupe(u8, tool.name), .raw = try alloc.dupe(u8, tool.raw) });
+            const tool_name = try alloc.dupe(u8, tool.name);
+            errdefer alloc.free(tool_name);
+            const tool_raw = try alloc.dupe(u8, tool.raw);
+            errdefer alloc.free(tool_raw);
+            try out.append(alloc, .{ .name = tool_name, .raw = tool_raw });
         }
         return out.items;
     }
@@ -3454,9 +3747,10 @@ pub const Runtime = struct {
         if (saved) |c| {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
-        } else if (r.flags[f.server].tried != null) {
-            // This fx's saved login is gone. Refreshing would save it back and
-            // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
+        } else if (r.flags[f.server].tried != null or r.flags[f.server].replaced != null) {
+            // This fx's saved login is gone, or the one its sign-in replaced.
+            // Refreshing would save a login back and undo the logout that removed
+            // it (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays, EndedElsewhere).
             if (f.lock) |*l| l.release();
             f.lock = null;
             return r.signOutAfterLoginGone(f.server);
@@ -3477,6 +3771,7 @@ pub const Runtime = struct {
             debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
         } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
         try r.engine.signOut(s.name);
+        r.forgetToolNames(i);
         const was_working = !r.flags[i].login.kind.dropped();
         r.setLoginFlags(i, flagsAfterLoginGone(record));
         if (record) |gone| r.sayDropReason(i, gone.reason());
@@ -3484,19 +3779,33 @@ pub const Runtime = struct {
         if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
     }
 
-    /// The flags of a server whose saved login another fx removed: signed out
-    /// after a logout, and needing a login, for the reason recorded, after a
-    /// drop (`dropped_logins`), as that fx says it.
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
-    /// connect attempts since fx loaded its config did, so `first_connect` and `attempts` stay: a check
-    /// that runs while it connects is no first attempt, and one that keeps failing keeps its note.
+    /// connect attempts since fx loaded its config did, so `attempts` stays: one that keeps failing keeps its
+    /// note. Nor does it change the list the server holds, so `names_settled` stays.
     fn setLoginFlags(r: *Runtime, i: usize, fresh: Flags) void {
         var flags = fresh;
-        flags.first_connect = r.flags[i].first_connect;
         flags.attempts = r.flags[i].attempts;
+        flags.names_settled = r.flags[i].names_settled;
         r.flags[i] = flags;
     }
 
+    /// Server `i` signed in with the tokens the engine holds: its flags say so first, and then the
+    /// login is saved, so the save's own record stays. `tried` names the login this fx saved, which
+    /// a refresh, a logout, and a drop tell from another fx's by it, and `not_saved` says a save
+    /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
+    /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
+    fn saveSignedIn(r: *Runtime, i: usize) !void {
+        // After a sign-in whose save failed, `tried` is empty: a second such sign-in keeps the
+        // login the first replaced (`tests/tla/mcp_host/SharedLogins.tla` `seen`).
+        const before = r.flags[i].tried orelse r.flags[i].replaced;
+        r.setLoginFlags(i, .{ .signed_in = true });
+        try r.saveCredential(i);
+        if (r.flags[i].not_saved) r.flags[i].replaced = before;
+    }
+
+    /// The flags of a server whose saved login another fx removed: signed out
+    /// after a logout, and needing a login, for the reason recorded, after a
+    /// drop (`dropped_logins`), as that fx says it.
     fn flagsAfterLoginGone(record: ?dropped_logins.Record) Flags {
         var flags: Flags = .{};
         const gone = record orelse return flags;
@@ -3516,11 +3825,11 @@ pub const Runtime = struct {
     /// `signOut` revokes. Returns it, owned, or null when nothing was kept.
     fn keepHeldSignOut(r: *Runtime, i: usize) !?KeptSignOut {
         const s = r.resolved.servers[i];
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential holds its tokens and client secret, and the writer
+        // gives back each block it grows out of, so every block is wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (!try r.engine.writeSignOutCredential(s.name, &out.writer)) return null;
         return r.keepSignOut(out.written(), s.url.?);
     }
@@ -3529,7 +3838,9 @@ pub const Runtime = struct {
     /// its revocation is sent. Returns it, owned, or null when it revokes
     /// nothing or wasn't kept; the debug trace says why.
     fn keepSignOut(r: *Runtime, saved: []const u8, url: []const u8) ?KeptSignOut {
-        var arena: std.heap.ArenaAllocator = .init(r.gpa);
+        // The tokens decode into the arena, so its blocks are wiped (R4.8).
+        var wiping: secret.Wiping = .init(r.gpa);
+        var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const found = kept_sign_outs.tokensOf(arena.allocator(), saved, url) catch |err| {
             debug_trace.logf("mcp", "MCP sign-out not kept err={s}", .{@errorName(err)});
@@ -3552,6 +3863,12 @@ pub const Runtime = struct {
     fn holds(r: *const Runtime, i: usize, saved: []const u8) bool {
         const tried = r.flags[i].tried orelse return false;
         return std.mem.eql(u8, &tried, &credentials.digest(saved));
+    }
+
+    /// Whether `saved` is the login server `i`'s sign-in replaced but couldn't save over.
+    fn replacedBy(r: *const Runtime, i: usize, saved: []const u8) bool {
+        const replaced = r.flags[i].replaced orelse return false;
+        return std.mem.eql(u8, &replaced, &credentials.digest(saved));
     }
 
     fn retryRefreshes(r: *Runtime) void {
@@ -3610,7 +3927,7 @@ pub const Runtime = struct {
     /// and another fx then logged out of it or dropped it. It signs out as a
     /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
     fn lostHeldLogin(taken: Taken, flags: Flags) bool {
-        return taken == .none_saved and flags.signed_in and flags.tried != null;
+        return taken == .none_saved and flags.signed_in and (flags.tried != null or flags.replaced != null);
     }
 
     /// Whether server `i` needs a login once `pickUpLogin` has looked at the
@@ -3626,7 +3943,7 @@ pub const Runtime = struct {
     /// `saved` given to server `i`, as `takeSaved` does.
     fn take(r: *Runtime, i: usize, saved: []const u8) !bool {
         const s = r.resolved.servers[i];
-        if (r.holds(i, saved)) return false;
+        if (r.holds(i, saved) or r.replacedBy(i, saved)) return false;
         r.flags[i].tried = credentials.digest(saved);
         // One the server can't use isn't a login: the server still needs one.
         if (!try r.engine.useCredential(s.name, saved)) {
@@ -3705,11 +4022,6 @@ pub const Runtime = struct {
     fn log(_: *anyopaque, server: []const u8, line: []const u8) void {
         debug_trace.logf("mcp", "MCP server stderr server={s} line={s}", .{ server, line[0..@min(line.len, 512)] });
     }
-
-    fn onSlotDestroyed(context: *anyopaque, host_tag: u64) void {
-        const r: *Runtime = @ptrCast(@alignCast(context));
-        r.pin_tracker.onSlotDestroyed(r.gpa, host_tag);
-    }
 };
 
 /// Wakes the runtime's owner thread when the owner client has a frame.
@@ -3747,6 +4059,7 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
         // Its `needs_login` came just before and left the event.
         .login_dropped => null,
         .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
+        .tool_left_out => null,
     };
 }
 
@@ -3780,36 +4093,53 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
     return fmt_rt.bufPrint(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
-test "only a server's first connect attempt since fx loaded its config counts, and an added or changed server's counts again" {
-    var first: FirstConnect = .not_started;
-    // A server fx has not started yet waits idle, which is no attempt.
-    try std.testing.expect(!noteFirstConnect(&first, .idle));
-    try std.testing.expect(noteFirstConnect(&first, .connecting));
-    try std.testing.expect(noteFirstConnect(&first, .connecting));
-    // The attempt failed: neither the backoff nor any attempt after it counts, also one that gets ready.
-    try std.testing.expect(!noteFirstConnect(&first, .backoff));
-    try std.testing.expect(!noteFirstConnect(&first, .connecting));
-    try std.testing.expect(!noteFirstConnect(&first, .ready));
-    try std.testing.expect(!noteFirstConnect(&first, .connecting));
-    // Ready, failed, or stopped idle ends the first attempt as well.
-    for ([_]engine.Phase{ .ready, .failed, .idle }) |end| {
-        var again: FirstConnect = .not_started;
-        try std.testing.expect(noteFirstConnect(&again, .connecting));
-        try std.testing.expect(!noteFirstConnect(&again, end));
-        try std.testing.expect(!noteFirstConnect(&again, .connecting));
+/// Test only: runs the owner's steps until server `i`'s phase is `phase`, then publishes.
+fn ownerStepsUntil(r: *Runtime, i: usize, phase: engine.Phase) !void {
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    while ((r.statusOf(i) orelse return error.TestUnexpectedResult).phase != phase) {
+        if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+        if (try r.engine.next(100)) |e| try r.onEvent(e);
     }
-    // A reload gives an added or changed server new flags, so its first attempt counts.
-    var reloaded = (Runtime.Flags{}).first_connect;
-    try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
+    try r.publish();
 }
 
-test "a server first seen ready, waiting to retry, or failed has no first attempt left to count" {
-    // Its flags were made new while it ran, as a sign-in check does, or it joined a shared owner that ran it.
-    for ([_]engine.Phase{ .ready, .backoff, .failed }) |seen| {
-        var first: FirstConnect = .not_started;
-        try std.testing.expect(!noteFirstConnect(&first, seen));
-        try std.testing.expect(!noteFirstConnect(&first, .connecting));
-    }
+test "a sign-in that ends after its server's connect settled keeps what the attempts did, so the next reconnect does not keep failing" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    try r.engine.needTools("fake");
+    try ownerStepsUntil(&r, 0, .connecting);
+    try ownerStepsUntil(&r, 0, .ready);
+
+    // The server answered the sign-in's check request: the sign-in ends now, after the connect it made settled.
+    const l = try r.gpa.create(Login);
+    const listener = loopback.Listener.open(r.io, null) catch |err| {
+        r.gpa.destroy(l);
+        return err;
+    };
+    l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false, .confirming = true };
+    r.logins.append(r.gpa, l) catch |err| {
+        l.listener.close(r.io);
+        r.gpa.destroy(l);
+        return err;
+    };
+    try r.concludeSignIn(0, .accepted);
+    try testing.expect(r.flags[0].signed_in);
+    // It keeps what the attempts did too: the server was ready, so a failure after it only reconnects, and the
+    // status line never says it keeps failing.
+    try testing.expect(r.flags[0].attempts.ready);
+
+    // Then the server drops, and fx connects it again before the next publish.
+    try r.reconnectOf("fake");
+    try ownerStepsUntil(&r, 0, .connecting);
+    try testing.expect(!r.snapshot[0].keeps_failing);
+    try ownerStepsUntil(&r, 0, .ready);
 }
 
 test "a server first seen failed keeps failing in the try a call starts again" {
@@ -3975,6 +4305,36 @@ test "one server's read of the store that works leaves another server's login un
         try testing.expectEqual(sign_in_events.Kind.signed_in, snap.events[snap.events.len - 1].kind);
         try testing.expectEqualStrings("b", snap.events[snap.events.len - 1].server());
     }
+}
+
+// A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
+// does not overwrite the block (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+test "saving a login gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_save";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try r.saveCredential(0);
+    try scan.expectWiped();
+    try testing.expect(!r.flags[0].not_saved);
 }
 
 test "a server's own refused refresh is its own drop, said once, while another server's saved login went unread" {
@@ -4369,20 +4729,30 @@ fn lostCallLine(buf: []u8, server: []const u8, transport: []const u8, why: []con
 fn copyCall(scratch: Allocator, alloc: Allocator, c: anytype) Allocator.Error!CallResult {
     const answer = c.answer orelse return .{ .ended = .{ .outcome = c.outcome, .maybe_ran = c.maybe_ran, .timed_out = c.timed_out } };
     return switch (answer) {
-        .result => |res| .{ .result = .{
-            .content = try alloc.dupe(u8, res.content),
-            .structured = if (res.structured) |s| try alloc.dupe(u8, s) else null,
-            .is_error = res.is_error,
-        } },
-        .failure => |f| .{
-            .failure = .{
-                .code = f.code,
-                .message = try alloc.dupe(u8, f.message),
-                // A -32042 lists URLs for the user to answer, through the questions the engine hands
-                // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
-                // gets that answer's words as before. A null data says nothing.
-                .data = if (f.code == url_elicitation_required) null else if (f.data) |data| try boundErrorData(scratch, alloc, data) else null,
-            },
+        .result => |res| blk: {
+            const content = try alloc.dupe(u8, res.content);
+            errdefer alloc.free(content);
+            const structured = if (res.structured) |s| try alloc.dupe(u8, s) else null;
+            break :blk .{ .result = .{
+                .content = content,
+                .structured = structured,
+                .is_error = res.is_error,
+            } };
+        },
+        .failure => |f| blk: {
+            const message = try alloc.dupe(u8, f.message);
+            errdefer alloc.free(message);
+            // A -32042 lists URLs for the user to answer, through the questions the engine hands
+            // the host while it holds the call (`tests/tla/mcp_host/UrlRetry.tla`): the model
+            // gets that answer's words as before. A null data says nothing.
+            const data = if (f.code == url_elicitation_required) null else if (f.data) |raw| try boundErrorData(scratch, alloc, raw) else null;
+            break :blk .{
+                .failure = .{
+                    .code = f.code,
+                    .message = message,
+                    .data = data,
+                },
+            };
         },
         // An answer that isn't a result ended the call: say how the engine ended it.
         .input_required, .invalid => .{ .ended = .{
@@ -4429,6 +4799,22 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
     // An owner that ends with an error is what a test's stop asks for; the
     // test fails on the state it checks, not on this thread.
     owner.serve(io, gpa, home, stop, owner.test_client_version) catch {};
+}
+
+/// Whether `event` is set within `ms` on `testing.io` (RULES.md R7.3).
+fn eventSetWithin(event: *std.Io.Event, ms: u32) bool {
+    event.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } }) catch return false;
+    return true;
+}
+
+/// Waits until the fake server process records at least `want` "slow" calls.
+/// Kept sleep: the fake server is a separate `sh` process that appends to a file.
+fn waitForSlowCalls(f: *const Fixture, want: usize) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (f.slowCalls() < want) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.CallNeverReachedServer;
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
 }
 
 /// Waits until an owner answers on `home`'s socket.
@@ -4478,8 +4864,16 @@ test "tools and calls go through the owner thread, from several threads at once"
     };
     var ok: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
-    for (threads) |t| t.join();
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // runtime they call goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
+            started += 1;
+        }
+    }
     try testing.expectEqual(@as(u32, 4), ok.load(.acquire));
 }
 
@@ -4520,8 +4914,9 @@ const always_refusing_server_script =
     \\
 ;
 
-/// Asks for server `fake`'s tools until its status says `want`, for up to thirty seconds: the snapshot follows the engine a moment later,
-/// and a loaded machine can take longer. It stops as soon as the status is right.
+/// Asks for server `fake`'s tools until its status says the tools were refused, when `want_refused`,
+/// or were not, for up to thirty seconds: the snapshot follows the engine a moment later, and a
+/// loaded machine can take longer. It stops as soon as the status is right.
 fn statusAfterListing(r: *Runtime, arena: Allocator, want_refused: bool) !Status {
     var status: Status = undefined;
     for (0..600) |_| {
@@ -4813,33 +5208,226 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const Canceller = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-            flag.store(true, .release);
+        fn run(fixture: *const Fixture, flag: *std.atomic.Value(bool)) void {
+            defer flag.store(true, .release);
+            // Wait until the slow call reaches the fake server before cancelling.
+            waitForSlowCalls(fixture, 1) catch {};
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
-    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{&cancel});
-    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    const canceller = try std.Thread.spawn(.{}, Canceller.run, .{ &f, &cancel });
+    const cancelled = r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null) catch |err| {
+        canceller.join();
+        return err;
+    };
     canceller.join();
     try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
 
     const Waiter = struct {
-        fn run(runtime: *Runtime, got: *?Error) void {
+        fn run(runtime: *Runtime, stop_flag: *std.atomic.Value(bool), got: *?Error) void {
             var a: std.heap.ArenaAllocator = .init(testing.allocator);
             defer a.deinit();
-            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch |err| {
+            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", stop_flag, null) catch |err| {
                 got.* = err;
             };
         }
     };
+    var waiter_cancel: std.atomic.Value(bool) = .init(false);
     var got: ?Error = null;
-    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &got });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &waiter_cancel, &got });
+    {
+        errdefer {
+            waiter_cancel.store(true, .release);
+            waiter.join();
+        }
+        try waitForSlowCalls(&f, 2);
+    }
     r.deinit();
     stopped = true;
     waiter.join();
     try testing.expectEqual(@as(?Error, error.Stopped), got);
+}
+
+test "a call cancelled before it is queued never reaches its server, and ends cancelled with nothing run" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
+    try testing.expect(!cancelled.ended.maybe_ran);
+    // The server reads its lines in turn, so once a later call is answered,
+    // a slow call sent before it would have been counted.
+    const after = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"after\"}", null, null);
+    try testing.expect(std.mem.find(u8, after.result.content, "hi") != null);
+    try testing.expectEqual(@as(usize, 0), f.slowCalls());
+}
+
+// `fx mcp show` and `fx mcp add` ask for a list
+// with the host's closing flag or the terminal's hang-up, past the catalog.
+test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.tools(a, "fake", &cancel));
+    // The owner takes its requests in turn, so once a later one is answered,
+    // a start asked for before it shows in the statuses.
+    _ = try r.tools(a, "other", null);
+    var seen: usize = 0;
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        seen += 1;
+        try testing.expectEqual(State.idle, status.state);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "the command check names each stdio server whose program fx cannot find, and starts none" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+        .{ .name = "bare", .command = "fx-no-such-mcp-program" },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try r.checkCommands();
+    // The owner takes its requests in turn and publishes before it answers one, so once a later one is answered,
+    // the check's result shows in the statuses.
+    _ = try r.knownTools(a, "fake");
+    for (try r.statusesNow(a)) |status| {
+        errdefer std.debug.print("server={s}\n", .{status.name});
+        try testing.expectEqual(State.idle, status.state);
+        try testing.expectEqual(!std.mem.eql(u8, status.name, "fake"), status.command_missing);
+    }
+    // A start that fails says so in its own words, which take the place of the check's.
+    switch (try r.tools(a, "gone", null)) {
+        .failed => {},
+        else => return error.TestUnexpectedResult,
+    }
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "gone")) continue;
+        try testing.expect(status.state != .idle);
+        try testing.expect(!status.command_missing);
+    }
+}
+
+/// Whether the status of server `name` in `statuses` says its command is missing.
+fn commandMissingOf(statuses: []const Status, name: []const u8) !bool {
+    for (statuses) |status| if (std.mem.eql(u8, status.name, name)) return status.command_missing;
+    return error.TestUnexpectedResult;
+}
+
+test "a reload checks the commands of the config it takes once the command check ran, and not before" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const after = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // Before the first frame asked for the check, a reload reads no command.
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+        defer r.deinit();
+        _ = try r.reload(&after, &f.inherited);
+        try testing.expect(!try commandMissingOf(try r.statusesNow(a), "gone"));
+    }
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+    defer r.deinit();
+    try r.checkCommands();
+    _ = try r.reload(&after, &f.inherited);
+    const statuses = try r.statusesNow(a);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+    for (statuses) |status| try testing.expectEqual(State.idle, status.state);
+}
+
+test "the command check reads a shared server's command from the config it registered with the owner" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try sharedHome("cmdchk");
+    defer freeSharedHome(home);
+    var stop = std.atomic.Value(bool).init(false);
+    const served = try std.Thread.spawn(.{}, serveOwner, .{ testing.io, testing.allocator, home, &stop });
+    defer {
+        stop.store(true, .release);
+        served.join();
+    }
+    try waitForOwner(home);
+
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var options = f.options();
+    options.share = .{ .fx_home = home, .spawn_owner = false };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(r.shared != null);
+    try r.checkCommands();
+    // The owner publishes before it answers a later request.
+    _ = try r.knownTools(a, "fake");
+    const statuses = try r.statusesNow(a);
+    for (statuses) |status| try testing.expect(status.share_key != null);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+}
+
+// The sign-in job passes its cancel so a login
+// cancelled at exit never opens a listener or a browser.
+test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The owner's first step for a login refuses a stdio server with
+    // `error.NotHttp`, so `error.Cancelled` shows the owner never took it.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.login("fake", false, &cancel));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
 }
 
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
@@ -4883,39 +5471,57 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
             const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch return;
             if (result == .ended) out.* = result.ended.outcome;
         }
-        fn list(runtime: *Runtime, done: *std.atomic.Value(bool)) void {
+        fn list(runtime: *Runtime, done: *std.Io.Event) void {
             var la: std.heap.ArenaAllocator = .init(testing.allocator);
             defer la.deinit();
             const listed = runtime.tools(la.allocator(), "late", null) catch return;
-            if (listed == .tools and listed.tools.len == 1) done.store(true, .release);
+            if (listed == .tools and listed.tools.len == 1) done.set(testing.io);
         }
     };
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome });
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
+    {
+        errdefer {
+            cancel.store(true, .release);
+            caller.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     retireStarted();
     var holding = true;
     defer if (holding) retireEnded();
-    var listed: std.atomic.Value(bool) = .init(false);
+    var listed: std.Io.Event = .unset;
     const lister = try std.Thread.spawn(.{}, Caller.list, .{ &r, &listed });
     // A cancel can't start a server, so it isn't held.
     cancel.store(true, .release);
     caller.join();
+    var lister_joined = false;
+    defer if (!lister_joined) {
+        if (holding) {
+            retireEnded();
+            holding = false;
+        }
+        lister.join();
+    };
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-    try testing.expect(!listed.load(.acquire));
+    try testing.expect(!eventSetWithin(&listed, 300));
     try testing.expectEqual(State.idle, (try r.statuses(a))[1].state);
 
     retireEnded();
     holding = false;
     const ended_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    while ((try r.statuses(a))[1].state == .idle) std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    while ((try r.statuses(a))[1].state == .idle) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms > 10_000) return error.ServerNeverStarted;
+        // Kept sleep: polls `r.statuses` for the `late` server to leave `.idle`.
+        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
     // Looked at again within 50 ms, not at the next idle wake a second later.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - ended_ms < 500);
     lister.join();
-    try testing.expect(listed.load(.acquire));
+    lister_joined = true;
+    try testing.expect(listed.isSet());
 }
 
 /// A runtime without an owner thread and a request on its queue that waits for a retired runtime and starts no server.
@@ -4983,8 +5589,8 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     defer arena.deinit();
 
     const Caller = struct {
-        fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome, done: *std.atomic.Value(bool)) void {
-            defer done.store(true, .release);
+        fn call(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome, done: *std.Io.Event) void {
+            defer done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"late\"}", cancel, null) catch return;
@@ -4996,24 +5602,20 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     defer if (holding) retireEnded();
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: std.Io.Event = .unset;
     const caller = try std.Thread.spawn(.{}, Caller.call, .{ &r, &cancel, &outcome, &done });
     // Nothing may start a server yet, so the call waits in the queue.
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-    const waited = !done.load(.acquire);
+    const waited = !eventSetWithin(&done, 200);
     cancel.store(true, .release);
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 2_000;
-    while (!done.load(.acquire) and std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
-        std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
-    }
     // Ended by the cancel, while the retired host's servers still stop.
-    const ended_while_held = done.load(.acquire);
+    const ended_while_held = eventSetWithin(&done, 2_000);
     retireEnded();
     holding = false;
     caller.join();
     try testing.expect(waited);
     try testing.expect(ended_while_held);
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
+    // Kept sleep: confirms the cancelled server stays idle (no event announces no-start).
     std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
     try testing.expectEqual(State.idle, (try r.statuses(arena.allocator()))[0].state);
 }
@@ -5040,23 +5642,31 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
     try testing.expectEqual(@as(usize, 1), (try old.tools(a, "fake", null)).tools.len);
 
     const Lister = struct {
-        fn run(runtime: *Runtime, done: *std.atomic.Value(bool)) void {
+        fn run(runtime: *Runtime, done: *std.Io.Event) void {
             var la: std.heap.ArenaAllocator = .init(testing.allocator);
             defer la.deinit();
             const listed = runtime.tools(la.allocator(), "fake", null) catch return;
-            if (listed == .tools and listed.tools.len == 1) done.store(true, .release);
+            if (listed == .tools and listed.tools.len == 1) done.set(testing.io);
         }
     };
-    var done: std.atomic.Value(bool) = .init(false);
+    var done: std.Io.Event = .unset;
     const lister = try std.Thread.spawn(.{}, Lister.run, .{ &next, &done });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-    try testing.expect(!done.load(.acquire));
+    var lister_joined = false;
+    defer if (!lister_joined) {
+        if (old_up) {
+            old.deinit();
+            old_up = false;
+        }
+        lister.join();
+    };
+    try testing.expect(!eventSetWithin(&done, 300));
     try testing.expectEqual(State.idle, (try next.statuses(a))[0].state);
 
     old.deinit();
     old_up = false;
     lister.join();
-    try testing.expect(done.load(.acquire));
+    lister_joined = true;
+    try testing.expect(done.isSet());
 }
 
 /// Server `name`'s process id, as the fake server says it.
@@ -5083,6 +5693,50 @@ test "running refuses a pid that names no one process before it probes" {
     try testing.expectError(error.NotOneProcess, running(1));
     try testing.expectError(error.NotOneProcess, running(0));
     try testing.expectError(error.NotOneProcess, running(-1));
+}
+
+test "knownTools names only a list fx already holds, and never starts the server" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(try r.knownTools(a, "fake") == .none);
+    try testing.expect(try r.knownTools(a, "nobody") == .none);
+    // Asking for the known list started nothing.
+    try testing.expect((try r.statuses(a))[0].state != .ready);
+
+    const listed = (try r.tools(a, "fake", null)).tools;
+    const known = (try r.knownTools(a, "fake")).names;
+    try testing.expectEqual(listed.len, known.len);
+    try testing.expectEqualStrings(listed[0].name, known[0]);
+}
+
+test "knownTools names no tools of a server that needs a login, whatever list an earlier login left" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = (try r.tools(a, "fake", null)).tools;
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    // A sign-out or a lost login sets the flag and keeps the list it read before
+    // (`Runtime.signOutAfterLoginGone`); the owner reads it at the next request.
+    r.flags[0].needs_login = true;
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    try testing.expect(try r.knownTools(a, "fake") == .needs_login);
 }
 
 test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
@@ -5154,6 +5808,12 @@ test "a call in flight keeps an idle server up" {
     var cancel: std.atomic.Value(bool) = .init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &outcome });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
     // Well past the idle limit, with the call in flight the whole time. A
     // fixed window is the point: the test proves the server did NOT stop in
     // it, which no event announces.
@@ -5163,6 +5823,7 @@ test "a call in flight keeps an idle server up" {
 
     cancel.store(true, .release);
     caller.join();
+    caller_joined = true;
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
 }
 
@@ -5208,6 +5869,131 @@ test "a call past the most calls its server's engine takes fails at once as Serv
     // A fixed window is the point: no event announces a refusal that never comes.
     try testing.io.sleep(.fromMilliseconds(200), .awake);
     try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
+}
+
+test "the /mcp menu's rows pair each status with its own server's target, and a reload's new server list comes with its statuses" {
+    const menu = @import("menu.zig");
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a_url = "https://a.example.invalid/mcp";
+    const b_url = "https://b.example.invalid/mcp";
+    const both = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = a_url },
+        .{ .name = "b", .transport = .http, .url = b_url },
+    };
+    const only_b = [_]mcp_contract.McpServerConfig{.{ .name = "b", .transport = .http, .url = b_url }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &both, &f.inherited, f.options(), false);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try menu.rowsOf(a, try r.statusesNow(a));
+    try testing.expectEqual(@as(usize, 2), before.len);
+    for (before, [_][]const u8{ "a", "b" }, [_][]const u8{ a_url, b_url }) |row, name, url| {
+        try testing.expectEqualStrings(name, row.status.name);
+        try testing.expectEqualStrings(url, row.target orelse return error.TestExpectedTarget);
+    }
+
+    // The owner takes a reload that drops `a`, and publishes nothing else: the menu, which a background reload
+    // lets read at any time, already has only `b`.
+    _ = try r.applyReload(&only_b, &f.inherited);
+    try testing.expectEqual(@as(usize, 1), r.servers().len);
+    const after = try menu.rowsOf(a, try r.statusesNow(a));
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqualStrings("b", after[0].status.name);
+    try testing.expectEqualStrings(b_url, after[0].target orelse return error.TestExpectedTarget);
+}
+
+test "a token from the environment that a server's header carries is wiped from every block the runtime gives back" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The token reaches the runtime only through the map the test hands in,
+    // never through fx's own environment.
+    try f.inherited.put("WIPE_CHECK_MCP_TOKEN", "SECRET_MARK-env-token");
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "web",
+        .transport = .http,
+        .url = "https://web.example.invalid/mcp",
+        .bearer_token_env = @constCast("WIPE_CHECK_MCP_TOKEN"),
+    }};
+    var options = f.options();
+    // With sharing on, the runtime keeps a copy of the engine configs too.
+    options.share = .{ .fx_home = f.home, .spawn_owner = false };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var r: Runtime = undefined;
+        try r.startOwner(scan.allocator(), testing.io, &configs, &f.inherited, options, false);
+        defer r.deinit();
+        // A reload resolves the configs again.
+        _ = try r.applyReload(&configs, &f.inherited);
+    }
+    try scan.expectWiped();
+}
+
+test "a reload that removes a server takes it out of the statuses in the same step, before it says the sign-in it ended" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const both = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" },
+        .{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" },
+    };
+    const only_b = [_]mcp_contract.McpServerConfig{.{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" }};
+    // What the statuses held when the sign-in's end was said: the shell says it, and `/trace` then reads them.
+    const Said = struct {
+        runtime: ?*Runtime = null,
+        ended: usize = 0,
+        a_listed: bool = false,
+
+        fn notice(context: *anyopaque, n: Notice) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (n != .sign_in_failed) return;
+            self.ended += 1;
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const statuses = self.runtime.?.statusesNow(scratch.allocator()) catch return;
+            for (statuses) |s| if (std.mem.eql(u8, s.name, "a")) {
+                self.a_listed = true;
+            };
+        }
+    };
+    var said: Said = .{};
+    var options = f.options();
+    options.notify = .{ .context = &said, .notice = Said.notice };
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &both, &f.inherited, options, false);
+    defer r.deinit();
+    said.runtime = &r;
+    // `a` waits for its browser.
+    var listener = try loopback.Listener.open(r.io, null);
+    const l = r.gpa.create(Login) catch |err| {
+        listener.close(r.io);
+        return err;
+    };
+    l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false };
+    r.logins.append(r.gpa, l) catch |err| {
+        l.listener.close(r.io);
+        r.gpa.destroy(l);
+        return err;
+    };
+
+    // The owner takes a reload that removes `a`, and no other publish follows.
+    _ = try r.applyReload(&only_b, &f.inherited);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const statuses = try r.statusesNow(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), statuses.len);
+    try testing.expectEqualStrings("b", statuses[0].name);
+    // Its sign-in ended once, and by the time that was said, no status of `a` was left to read.
+    try testing.expectEqual(@as(usize, 1), said.ended);
+    try testing.expect(!said.a_listed);
 }
 
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {
@@ -5286,13 +6072,13 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     const Caller = struct {
         server: []const u8,
         cancel: std.atomic.Value(bool) = .init(false),
-        done: std.atomic.Value(bool) = .init(false),
+        done: std.Io.Event = .unset,
         ended: ?@FieldType(CallResult, "ended") = null,
         why: [128]u8 = undefined,
         why_len: usize = 0,
 
         fn run(c: *@This(), runtime: *Runtime) void {
-            defer c.done.store(true, .release);
+            defer c.done.set(testing.io);
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             const result = runtime.call(ca.allocator(), c.server, "echo", "{\"text\":\"slow\"}", &c.cancel, null) catch return;
@@ -5307,21 +6093,32 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     var kept: Caller = .{ .server = "kept" };
     var gone: Caller = .{ .server = "gone" };
     const kept_thread = try std.Thread.spawn(.{}, Caller.run, .{ &kept, &r });
+    var kept_joined = false;
+    defer if (!kept_joined) {
+        kept.cancel.store(true, .release);
+        kept_thread.join();
+    };
     const gone_thread = try std.Thread.spawn(.{}, Caller.run, .{ &gone, &r });
-    std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+    var gone_joined = false;
+    defer if (!gone_joined) {
+        gone.cancel.store(true, .release);
+        gone_thread.join();
+    };
+    try waitForSlowCalls(&f, 2);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server }};
     _ = try r.reload(&after, &f.inherited);
     gone_thread.join();
+    gone_joined = true;
     try testing.expectEqual(engine.Outcome.cancelled, gone.ended.?.outcome);
     // It reached the server, so it may have run there.
     try testing.expect(gone.ended.?.maybe_ran);
     try testing.expectEqualStrings("the MCP config changed, and fx stopped the server", gone.why[0..gone.why_len]);
     // The kept server's call is still out; only its cancel ends it.
-    std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-    try testing.expect(!kept.done.load(.acquire));
+    try testing.expect(!eventSetWithin(&kept.done, 200));
     kept.cancel.store(true, .release);
     kept_thread.join();
+    kept_joined = true;
     try testing.expectEqual(engine.Outcome.cancelled, kept.ended.?.outcome);
     try testing.expectEqual(@as(usize, 0), kept.why_len);
 }
@@ -5660,18 +6457,6 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    var listener = try loopback.Listener.open(testing.io, null);
-    defer listener.close(testing.io);
-    listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
-    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
-    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
-    const stream = try address.connect(testing.io, .{ .mode = .stream });
-    defer stream.close(testing.io);
-    var out: [256]u8 = undefined;
-    var writer = stream.writer(testing.io, &out);
-    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
-    try writer.interface.flush();
-
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -5680,11 +6465,23 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     r.stopping = stopping;
     r.queue = .empty;
     defer r.queue.deinit(r.gpa);
-    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = listener, .deadline_ms = 0, .open_browser = false };
+    // The login owns the listener, which `awaitBrowser` closes once it takes the return.
+    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = try loopback.Listener.open(testing.io, null), .deadline_ms = 0, .open_browser = false };
+    defer login.listener.close(testing.io);
+    login.listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
+    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", login.listener.port);
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var out: [256]u8 = undefined;
+    var writer = stream.writer(testing.io, &out);
+    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
+    try writer.interface.flush();
+
     try Runtime.awaitBrowser(&login);
     try testing.expectEqual(@as(usize, 0), r.queue.items.len);
 
-    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ listener.port, callback_code });
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ login.listener.port, callback_code });
     defer testing.allocator.free(url);
     const trace = try readTrace(trace_path);
     errdefer testing.allocator.free(trace);
@@ -5740,11 +6537,16 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
     };
     try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
     defer r.engine.deinit();
-    // No owner runs here, so the progress callback ends the wait once the cancel has been tried.
+    // No owner runs here, so the progress callback, which comes after the call
+    // is queued and before its cancel is read, cancels it and ends the wait,
+    // and the cancel is tried once. A call cancelled before it is queued is
+    // never queued, so its cancel is never sent.
     const Finish = struct {
         req: *Request,
+        cancel: *std.atomic.Value(bool),
         fn note(context: *anyopaque, _: mcp_contract.Progress) void {
             const self: *@This() = @ptrCast(@alignCast(context));
+            self.cancel.store(true, .release);
             self.req.done.set(testing.io);
         }
     };
@@ -5755,8 +6557,8 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
         .progress = .{ .context = &finish, .callback = Finish.note },
         .note = .{ .progress = 0 },
     };
-    finish = .{ .req = &req };
-    var cancel: std.atomic.Value(bool) = .init(true);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    finish = .{ .req = &req, .cancel = &cancel };
     try r.submit(&req, &cancel);
     try testing.expectEqual(@as(usize, 1), r.queue.items.len);
 
@@ -5981,6 +6783,129 @@ test "a tool list after another fx logged out of a stepped-up login goes by the 
     r.endToolWaiters(0, .failed);
 }
 
+test "prepare leaves a server that needs a login or is signing in idle and starts normal ones" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    const alloc = testing.allocator;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const saved_login = "{\"access\":\"b1\",\"refresh\":\"rb1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://web.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://web.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+
+    // 1. needs_login (ordinary and step-up): prepare and prepareUnlisted keep the server idle.
+    for ([_]bool{ false, true }) |signed_in| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0] = .{ .needs_login = true, .signed_in = signed_in };
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+
+        try r.prepareUnlisted();
+        try testing.expect(!r.drain());
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var tools_req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+        try r.handle(&tools_req);
+        r.flush();
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        const refused = switch (tools_req.result) {
+            .tools => |t| t == .needs_login,
+            else => false,
+        };
+        try testing.expect(refused);
+    }
+
+    // 2. needs_login with a new login saved by another fx: prepare stays idle without reading
+    //    the store, and the following .tools call picks up the saved login and starts fetching.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const store: credentials.Store = .{ .home = f.home, .backend = .file };
+        try store.put(alloc, key, saved_login);
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0].needs_login = true;
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        try testing.expect(r.flags[0].needs_login);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var tools_req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+        try r.handle(&tools_req);
+        try testing.expect(!r.flags[0].needs_login and r.flags[0].signed_in);
+        try testing.expect(r.statusOf(0).?.phase != .idle);
+        r.endToolWaiters(0, .failed);
+        r.flush();
+    }
+
+    // 3. Active browser sign-in (with needs_login false and true): prepare leaves the server idle.
+    for ([_]bool{ false, true }) |needs_login| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0].needs_login = needs_login;
+        var listener = try loopback.Listener.open(r.io, null);
+        const l = r.gpa.create(Login) catch |err| {
+            listener.close(r.io);
+            return err;
+        };
+        l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false };
+        r.logins.append(r.gpa, l) catch |err| {
+            l.listener.close(r.io);
+            r.gpa.destroy(l);
+            return err;
+        };
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        r.endLogin(0);
+    }
+
+    // 4. needs_login with unread store: prepare stays idle and does not clear unread.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0] = .{ .needs_login = true, .unread = true };
+        r.store_unread = error.CredentialStoreUnreadable;
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        try testing.expect(r.flags[0].unread);
+    }
+
+    // 4. Normal server (needs_login == false, no active sign-in): prepare still starts connecting.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expect(r.statusOf(0).?.phase != .idle);
+    }
+}
+
 test "a login another fx logged out of keeps what the server's connect attempts did" {
     var f: Fixture = undefined;
     try f.init();
@@ -5994,7 +6919,7 @@ test "a login another fx logged out of keeps what the server's connect attempts 
     try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
     defer r.deinit();
     // A stepped-up login whose server's connect attempts failed.
-    r.flags[0] = .{ .needs_login = true, .signed_in = true, .tried = credentials.digest(credential), .first_connect = .over, .attempts = .{ .failed = true } };
+    r.flags[0] = .{ .needs_login = true, .signed_in = true, .tried = credentials.digest(credential), .attempts = .{ .failed = true } };
     r.flags[0].login.set(.{ .kind = .more_scopes, .at_ms = 1_765_045_200_000 });
     // Another fx logs out of it, and this fx signs out too when it next asks for the tools.
     try testing.expect(try store.remove(testing.allocator, key));
@@ -6003,8 +6928,7 @@ test "a login another fx logged out of keeps what the server's connect attempts 
     var req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
     try r.handle(&req);
     try testing.expect(!r.flags[0].needs_login and !r.flags[0].signed_in);
-    // Its next try is no first attempt, and it still keeps failing until one makes it ready.
-    try testing.expectEqual(FirstConnect.over, r.flags[0].first_connect);
+    // It still keeps failing until an attempt makes it ready.
     try testing.expect(r.flags[0].attempts.failed and !r.flags[0].attempts.ready);
     r.endToolWaiters(0, .failed);
 }
@@ -6030,6 +6954,16 @@ test "a server that still holds its login signs out when the saved copy is gone,
     try testing.expect(!Runtime.lostHeldLogin(.unread, stepped_up));
     // A login this fx dropped itself is gone from it already; one it never saved isn't its own.
     try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .tried = digest }));
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
+}
+
+test "a server whose sign-in replaced a saved login it couldn't save over signs out when that login is gone" {
+    const digest: [32]u8 = @splat(7);
+    // A stepped-up login from a sign-in whose save failed: no saved login is its own, but it replaced one.
+    const replaced: Runtime.Flags = .{ .needs_login = true, .signed_in = true, .replaced = digest };
+    try testing.expect(Runtime.lostHeldLogin(.none_saved, replaced));
+    try testing.expect(!Runtime.lostHeldLogin(.kept_out, replaced));
+    // One that replaced nothing can't tell a logout from a store that was empty.
     try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
 }
 
@@ -6176,8 +7110,172 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectEqualStrings("the project server is waiting for approval", (try r.tools(a, "pending", null)).failed);
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
-    try testing.expectError(error.NotHttp, r.login("fake", false));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
+}
+
+test "a sign-out removes the tool names fx kept for the server, so the next login shows none of them" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ f.home, "mcp-tools" });
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "http://127.0.0.1:1/mcp" }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+
+    _ = try r.logout("web", .hold, null);
+    try testing.expect((try saved_tool_names.read(testing.allocator, dir, key)) == null);
+}
+
+/// Test only: runs the owner's steps until server `i` holds a list it accepted, then publishes.
+fn ownerStepsUntilListed(r: *Runtime, i: usize) !void {
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    while (true) {
+        const st = r.statusOf(i) orelse return error.TestUnexpectedResult;
+        if (st.phase == .ready and st.tools_known and !st.tools_pending) break;
+        if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+        if (try r.engine.next(100)) |e| try r.onEvent(e);
+    }
+    try r.publish();
+}
+
+/// Test only: the saved tool names folder under `home`, owned by `testing.allocator`.
+fn toolNamesDirForTest(home: []const u8) ![]u8 {
+    return std.Io.Dir.path.join(testing.allocator, &.{ home, "mcp-tools" });
+}
+
+fn savedNamesExist(dir: []const u8, key: saved_tool_names.Key) !bool {
+    const names = (try saved_tool_names.read(testing.allocator, dir, key)) orelse return false;
+    saved_tool_names.freeNames(testing.allocator, names);
+    return true;
+}
+
+test "a login that ends keeps the list the server still holds off disk" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try r.engine.needTools("fake");
+    try ownerStepsUntilListed(&r, 0);
+    r.keepToolNames();
+    try testing.expect(try savedNamesExist(dir, key));
+
+    // What a logout does: the names go, and the login flags start over, while the engine still holds the list it
+    // got for the login that ended.
+    r.forgetToolNames(0);
+    r.setLoginFlags(0, .{});
+    r.keepToolNames();
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+test "a login that another fx logged out of takes the tool names fx kept with it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    r.flags[0] = .{ .signed_in = true, .tried = @splat(7) };
+
+    try r.signOutAfterLoginGone(0);
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+test "a login the server drops takes the tool names fx kept with it, and a request for more scopes keeps them" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    r.flags[0] = .{ .signed_in = true };
+
+    try r.onServer(0, "web", .{ .auth_required = .{ .step_up = true } });
+    try testing.expect(try savedNamesExist(dir, key));
+    try r.onServer(0, "web", .{ .auth_required = .{ .step_up = false, .refused = .{ .status = 400, .code = "invalid_grant" } } });
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+test "a logout that can't read the saved logins keeps the tool names fx kept, as it keeps the login" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const url = "https://web.example.invalid/mcp";
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "web", .url = url }, "{\"access\":\"w1\"}");
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = url }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    // Others can read the store's file now, so fx refuses to read it.
+    var folder = try f.tmp.dir.openDir(testing.io, ".fx/mcp-credentials", .{ .iterate = true });
+    defer folder.close(testing.io);
+    var files = folder.iterate();
+    while (try files.next(testing.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+        var file = try folder.openFile(testing.io, entry.name, .{ .mode = .read_write });
+        defer file.close(testing.io);
+        try file.setPermissions(testing.io, .fromMode(0o644));
+    }
+
+    try testing.expectError(error.CredentialStoreUnreadable, r.logout("web", .hold, null));
+    try testing.expect(try savedNamesExist(dir, key));
+}
+
+test "the tool names of a list are on disk when the request that waited for the list returns" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // A program that exits once it has the list, as `fx mcp show` does, finds its names kept.
+    _ = (try r.tools(arena.allocator(), "fake", null)).tools;
+    try testing.expect(try savedNamesExist(dir, r.servers()[0].list_key.?));
 }
 
 /// The record of the sign-outs kept under `home` by a file store, or null
@@ -6257,6 +7355,56 @@ test "a logout cancelled while it is still queued ends with Cancelled and change
     const a = arena.allocator();
     try testing.expectEqualStrings("{\"access\":\"w1\"}", (try store.lookup(a, key)).?);
     try testing.expectEqual(@as(?[]u8, null), try keptSignOutsRecord(a, f.home));
+}
+
+test "keeping the held sign-out gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_held_sign_out";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    // No revocation endpoint, so nothing is kept: only the writer and the decode run.
+    try testing.expect(try r.keepHeldSignOut(0) == null);
+    try scan.expectWiped();
+}
+
+test "keeping a sign-out gives back no block of its decode that still holds a token" {
+    const needle = "SECRET_MARK_mcp_kept_sign_out";
+    // `\u0053` is `S`: an escaped token is decoded into the arena, and a plain one is not.
+    const saved = "{\"access\":\"\\u0053" ++ needle[1..] ++ "\",\"refresh\":\"\\u0053" ++ needle[1..] ++ "_refresh\",\"revocation_endpoint\":null,\"client_id\":\"c1\",\"client_secret\":\"\\u0053" ++ needle[1..] ++ "_client\",\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try testing.expect(r.keepSignOut(saved, "https://a.example.invalid/mcp") == null);
+    try scan.expectWiped();
 }
 
 test "a logout whose revocation wait is cancelled stays signed out, and its revocation stays kept to send again" {
@@ -7180,7 +8328,7 @@ test "a login on a shared stdio server is NotHttp, and a saved login passes it b
     // The owner runs it, so this session only routes to it: a shared server is
     // stdio, so a login is an answer (NotHttp), never a failed assert.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
-    try testing.expectError(error.NotHttp, r.login("fake", false));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
     // The saved-login path passes a shared stdio server by the same way.
     try r.pickUpLogins();
 }
@@ -7246,21 +8394,26 @@ test "a reload that changes a shared server's env ends this session's call on it
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var first: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &first });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server, .env = &two }};
     const done = try r.reload(&after, &f.inherited);
     caller.join();
+    caller_joined = true;
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     try testing.expect(!done.kept[0]);
@@ -7297,20 +8450,25 @@ test "a reload that removes a shared server ends this session's call on it, and 
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var first: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &first });
-    // The owner has the call: it went out after the listing. A fixed window is
-    // needed because nothing tells the session its call reached the owner.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &first });
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     const done = try r.reload(&.{}, &f.inherited);
     caller.join();
+    caller_joined = true;
     const ended = first orelse return error.NoCallResult;
     try testing.expect(ended == .ended and ended.ended.outcome == .cancelled);
     // A subagent's view from before must stop matching, so the catalog bumps.
@@ -7423,9 +8581,12 @@ test "two runtimes share one server through one owner, and one leaving keeps the
     var cancel = std.atomic.Value(bool).init(false);
     var outcome: ?engine.Outcome = null;
     const caller = try std.Thread.spawn(.{}, Caller.run, .{ &second, &cancel, &outcome });
-    // The second session's call must be in flight before the first leaves; a
-    // fixed window is needed because nothing tells the session that it is.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    var caller_joined = false;
+    defer if (!caller_joined) {
+        cancel.store(true, .release);
+        caller.join();
+    };
+    try waitForSlowCalls(&f, 1);
 
     // The second session hears where the server already is when it joins.
     try waitReady(&second, a);
@@ -7437,6 +8598,7 @@ test "two runtimes share one server through one owner, and one leaving keeps the
 
     cancel.store(true, .release);
     caller.join();
+    caller_joined = true;
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
     try testing.expect(try running(pid));
 }
@@ -7467,17 +8629,22 @@ test "an owner that dies ends a call in flight as lost, and the next call starts
     const first_pid = try pidOf(&r, a, "fake");
 
     const Caller = struct {
-        fn run(runtime: *Runtime, out: *?CallResult) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?CallResult) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch null;
+            out.* = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch null;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var in_flight: ?CallResult = null;
-    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &in_flight });
-    // The call must be in flight when the owner dies; a fixed window is needed
-    // because nothing tells the session that the owner took it.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const caller = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &in_flight });
+    {
+        errdefer {
+            cancel.store(true, .release);
+            caller.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     // The owner dies under the call: what it was running may have run.
     stop.store(true, .release);
@@ -7521,22 +8688,27 @@ test "deinit while a shared call waits ends it and returns" {
     _ = try pidOf(&r, arena.allocator(), "fake");
 
     const Waiter = struct {
-        fn run(runtime: *Runtime, err_out: *?Error, outcome: *?engine.Outcome) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), err_out: *?Error, outcome: *?engine.Outcome) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
-            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", null, null) catch |err| {
+            const result = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
                 err_out.* = err;
                 return;
             };
             if (result == .ended) outcome.* = result.ended.outcome;
         }
     };
+    var cancel: std.atomic.Value(bool) = .init(false);
     var err_out: ?Error = null;
     var outcome: ?engine.Outcome = null;
-    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &err_out, &outcome });
-    // The call must be waiting when the runtime is torn down; a fixed window
-    // is needed because nothing tells the session that the owner took it.
-    try testing.io.sleep(.fromMilliseconds(300), .awake);
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &r, &cancel, &err_out, &outcome });
+    {
+        errdefer {
+            cancel.store(true, .release);
+            waiter.join();
+        }
+        try waitForSlowCalls(&f, 1);
+    }
 
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     r.deinit();
@@ -7551,388 +8723,215 @@ test "deinit while a shared call waits ends it and returns" {
     } else return error.TheCallNeverEnded;
 }
 
-test "mod pin lifetime holds version across reload until retired server exits and counts per slot" {
-    if (comptime build_options.libfx) return;
+test "a cancel of a task that waits on the owner for its request stays requested once the request ends" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-
-    // Server script that sleeps 350ms on slow tool call before replying and exits on stdin EOF.
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(server_body);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = server_body, .flags = .{ .permissions = .executable_file } });
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"},\"s2\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_token = pins_v1.pins[0].token;
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
-    defer testing.allocator.free(v1_srv);
-
-    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-        .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
     var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
-    var up = true;
-    defer if (up) r.deinit();
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
 
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const Caller = struct {
+        /// Whether the task's cancel is still requested once its call ended.
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) bool {
+            var a: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer a.deinit();
+            // The fake server never answers a call that mentions "slow": only the call's own cancel ends it.
+            _ = runtime.call(a.allocator(), "fake", "echo", "{\"text\":\"slow\"}", flag, null) catch {};
+            testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    const Ender = struct {
+        /// Ends the call once the caller's wait caught the task's cancel, or after a limit so the test ends; whether
+        /// it caught one.
+        fn run(flag: *std.atomic.Value(bool), cancels: u32) bool {
+            const caught = submitCanceledSince(cancels, 10_000);
+            flag.store(true, .release);
+            return caught;
+        }
+    };
+    const cancels = submitCancels();
+    var calling = try testing.io.concurrent(Caller.run, .{ &r, &cancel });
+    var ending = testing.io.concurrent(Ender.run, .{ &cancel, cancels }) catch |err| {
+        cancel.store(true, .release);
+        _ = calling.cancel(testing.io);
+        return err;
+    };
+    const still_requested = calling.cancel(testing.io);
+    try testing.expect(ending.await(testing.io));
+    try testing.expect(still_requested);
+}
+
+test "toolsBatch cancels cleanly mid-flight when one server hangs" {
+    const hang_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+        \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"hang","version":"1"}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf x > "$1" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "hang", .data = hang_script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hang = try std.Io.Dir.path.join(a, &.{ f.home, "hang" });
+    const seen = try std.Io.Dir.path.join(a, &.{ f.home, "hang.seen" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fast1", .command = f.server },
+        .{ .name = "hang", .command = hang, .args = &.{seen} },
+        .{ .name = "fast2", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectEqual(@as(usize, 0), (try r.toolsBatch(a, &.{}, null)).len);
+    try testing.expectError(error.Cancelled, r.toolsBatch(a, &.{ "fast1", "hang" }, &cancel));
+
+    cancel.store(false, .release);
+    const Runner = struct {
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) Error!void {
+            var local: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local.deinit();
+            _ = try runtime.toolsBatch(local.allocator(), &.{ "fast1", "hang", "fast2" }, flag);
+        }
+    };
+    var task = try testing.io.concurrent(Runner.run, .{ &r, &cancel });
+    errdefer {
+        cancel.store(true, .release);
+        _ = task.cancel(testing.io) catch {};
+    }
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (true) {
+        if (f.tmp.dir.statFile(testing.io, "hang.seen", .{})) |_| break else |_| {}
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() >= deadline) return error.Timeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 20) catch 0;
+    }
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, task.await(testing.io));
+}
+
+test "toolsBatch holds active count across its r.gpa allocations and frees" {
+    const CheckActive = struct {
+        child: Allocator,
+        active: *const std.atomic.Value(u32),
+        allocs: usize = 0,
+        frees: usize = 0,
+        saw_zero: bool = false,
+
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            if (self.active.load(.acquire) == 0) self.saw_zero = true;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var r: Runtime = undefined;
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.active = .init(0);
+    var check: CheckActive = .{ .child = testing.allocator, .active = &r.active };
+    r.gpa = check.allocator();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.Stopped, r.toolsBatch(arena.allocator(), &.{"alpha"}, null));
+    try testing.expectEqual(@as(usize, 4), check.allocs);
+    try testing.expectEqual(@as(usize, 4), check.frees);
+    try testing.expect(!check.saw_zero);
+    try testing.expectEqual(@as(u32, 0), r.active.load(.acquire));
+}
+
+test "drain and toolsBatch resolve more than 56 idle-kept non-shared servers without dropping events" {
+    const server_count = 64;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Start both servers from v1 so both slots hold active child processes.
-    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s1", null)).tools.len);
-    try testing.expectEqual(@as(usize, 1), (try r.tools(a, "s2", null)).tools.len);
-
-    // Update alpha to v2 so v2 is available on disk while we test per-slot
-    // counting on v1.
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
-    defer testing.allocator.free(v2_path);
-    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
-    defer testing.allocator.free(v2_srv);
-
-    // Move only s1 to v2 while keeping s2 on v1 so v1 drops from `in_list`
-    // and its `s1` slot retires, leaving only `s2` on v1 (`slots == 1`).
-    const cfgs_mid = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-        .{ .name = "s2", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    _ = try r.reloadWithPins(&cfgs_mid, &f.inherited, &pins_v2, mods_root);
-
-    // Even after retired s1(v1) exits, s2(v1) still keeps v1 pinned (slots count > 0 -> release_on_first_exit prevented).
-    try testing.io.sleep(.fromMilliseconds(150), .awake);
-    var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
-    defer mods_dir.close(testing.io);
-    var pins_dir = try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io);
-    if (pins_dir) |*pd| {
-        defer pd.close(testing.io);
-        var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
-        const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
-        switch (try mods.pins.tryAcquireExclusive(testing.io, pd.*, folder_v1)) {
-            .busy => {},
-            .acquired => |lf| {
-                var f_mut = lf;
-                f_mut.unlock(testing.io);
-                f_mut.close(testing.io);
-                return error.TestUnexpectedResult;
-            },
-        }
+    var configs: [server_count]mcp_contract.McpServerConfig = undefined;
+    var names: [server_count][]const u8 = undefined;
+    for (0..server_count) |k| {
+        const name = try fmt_rt.allocPrint(a, "s{d}", .{k});
+        names[k] = name;
+        configs[k] = .{ .name = name, .command = f.server };
     }
-
-    // Now drop s2(v1) by reloading to v2 only -> once retired s2(v1) exits, v1 pin releases and v1 folder is collected.
-    var pins_v2b = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2b.deinit(testing.allocator);
-    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-    };
-    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2b, mods_root);
-
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
-
-    // Normal deinit stops s1(v2) before releasing v2's pin.
-    r.deinit();
-    up = false;
-}
-
-test "reload keeps old mod pin held while retired server is still exiting (ModServe release_on_reload)" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(server_body);
-    // Ignore TERM and sleep 350ms after stdin EOF so the retired process outlives `reloadWithPins`.
-    const slow_exit_body = try testing.allocator.print("#!/bin/sh\ntrap '' TERM\n{s}\nsleep 0.35\n", .{server_body});
-    defer testing.allocator.free(slow_exit_body);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = slow_exit_body, .flags = .{ .permissions = .executable_file } });
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_token = pins_v1.pins[0].token;
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
-    defer testing.allocator.free(v1_srv);
-
-    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
     var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
+    opts.share = null;
     var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, opts, false);
     defer r.deinit();
+    try testing.expectEqual(@as(usize, server_count), r.engine.slots.items.len);
+    for (r.engine.slots.items) |slot| slot.gate.kept = true;
+    for (r.flags) |*flag| flag.attempts.ready = true;
 
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
-
-    // Update to v2 and reload: v1 is completely absent from the new list, yet its retired slot is still running.
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
-    defer testing.allocator.free(v2_path);
-    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
-    defer testing.allocator.free(v2_srv);
-    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-    };
-
-    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
-
-    // Immediately after reloadWithPins returns, v1 MUST still be pinned while its retired server sleeps.
-    {
-        var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
-        defer mods_dir.close(testing.io);
-        var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
-        defer pins_dir.close(testing.io);
-        var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
-        const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
-        switch (try mods.pins.tryAcquireExclusive(testing.io, pins_dir, folder_v1)) {
-            .busy => {},
-            .acquired => |lf| {
-                var f_mut = lf;
-                f_mut.unlock(testing.io);
-                f_mut.close(testing.io);
-                return error.TestUnexpectedResult;
-            },
-        }
+    // Single `drain` pass with all 64 requests queued exceeds `Engine.events` (56).
+    var reqs: [server_count]Request = undefined;
+    for (names, &reqs) |name, *req| {
+        req.* = .{ .kind = .{ .tools = name }, .alloc = a };
+        try r.post(req);
+    }
+    try testing.expect(!r.drain());
+    r.flush();
+    try testing.expectEqual(@as(usize, 0), r.tool_waiters.items.len);
+    for (&reqs) |*req| {
+        try testing.expect(req.done.isSet());
+        try testing.expect(req.result == .tools);
     }
 
-    // Once the retired server finishes its 350ms sleep and exits, v1 is unpinned and collected.
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
-}
-
-test "HTTP mod server with same URL across versions does not pin old version across reload" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://127.0.0.1:1/mcp\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-
-    const cfgs_http = [_]mcp_contract.McpServerConfig{
-        .{ .name = "web", .source = .mod, .scope = .profile, .mod_name = "alpha", .transport = .http, .url = "https://127.0.0.1:1/mcp" },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_http, &f.inherited, opts);
-    defer r.deinit();
-
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"web\":{\"type\":\"http\",\"url\":\"https://127.0.0.1:1/mcp\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    _ = try r.reloadWithPins(&cfgs_http, &f.inherited, &pins_v2, mods_root);
-
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
-}
-
-test "reload releases old pin and runs store cleanup detached without waiting on store lock" {
-    if (comptime build_options.libfx) return;
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-
-    try f.tmp.dir.createDirPath(testing.io, "mods");
-    try f.tmp.dir.createDirPath(testing.io, "src");
-    const mods_root = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "mods");
-    defer testing.allocator.free(mods_root);
-    const src_dir = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, "src");
-    defer testing.allocator.free(src_dir);
-
-    const server_body = try f.tmp.dir.readFileAlloc(testing.io, "server", testing.allocator, .limited(64 * 1024));
-    defer testing.allocator.free(server_body);
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/srv", .data = server_body, .flags = .{ .permissions = .executable_file } });
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.add(testing.allocator, mods_root, "alpha", src_dir));
-
-    var pins_v1 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v1.deinit(testing.allocator);
-    const v1_token = pins_v1.pins[0].token;
-    const v1_path = try testing.allocator.dupe(u8, pins_v1.pins[0].path);
-    defer testing.allocator.free(v1_path);
-    const v1_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v1_path, "srv" });
-    defer testing.allocator.free(v1_srv);
-
-    const cfgs_v1 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v1_srv, .cwd = v1_path },
-    };
-    var opts = f.options();
-    opts.mod_pins = &pins_v1;
-    opts.mods_root = mods_root;
-    var r: Runtime = undefined;
-    try r.start(testing.allocator, testing.io, &cfgs_v1, &f.inherited, opts);
-    defer r.deinit();
-
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectEqual(@as(usize, 1), (try r.tools(arena.allocator(), "s1", null)).tools.len);
-
-    try f.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "src/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"2.0.0\",\"mcp\":{\"s1\":{\"command\":\"srv\"}}}",
-    });
-    try testing.expectEqual(mods.Outcome.ok, try mods.update(testing.allocator, mods_root, "alpha", src_dir));
-
-    // Hold alpha's store lock across the reload so synchronous collect would stall for `ops.lock_deadline_ms` (2s).
-    const ops = mods.realOps();
-    var store_lock = switch (try ops.acquire_lock(ops.ctx, ops.io, mods_root, "alpha", ops.lock_deadline_ms)) {
-        .acquired => |lock| lock,
-        .busy => return error.TestUnexpectedResult,
-    };
-    var store_lock_held = true;
-    defer if (store_lock_held) store_lock.release(ops.io);
-
-    var pins_v2 = try mods.loadModPins(testing.allocator, mods_root);
-    defer pins_v2.deinit(testing.allocator);
-    const v2_path = try testing.allocator.dupe(u8, pins_v2.pins[0].path);
-    defer testing.allocator.free(v2_path);
-    const v2_srv = try std.Io.Dir.path.join(testing.allocator, &.{ v2_path, "srv" });
-    defer testing.allocator.free(v2_srv);
-    const cfgs_v2 = [_]mcp_contract.McpServerConfig{
-        .{ .name = "s1", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = v2_srv, .cwd = v2_path },
-    };
-
-    const reload_started = io_mod.milliTimestamp();
-    _ = try r.reloadWithPins(&cfgs_v2, &f.inherited, &pins_v2, mods_root);
-
-    // Wait until the retired slot is destroyed (v1's pin lock becomes free).
-    var mods_dir = try std.Io.Dir.cwd().openDir(testing.io, mods_root, .{});
-    defer mods_dir.close(testing.io);
-    var pins_dir = (try mods.pins.openPrivatePinsDirIfPresent(mods_dir, testing.io)).?;
-    defer pins_dir.close(testing.io);
-    var folder_buf: [mods.manifest.max_name_bytes + 1 + mods.pins.token_hex_bytes]u8 = undefined;
-    const folder_v1 = mods.pins.formatVersionFolder(&folder_buf, "alpha", &v1_token);
-
-    var pin_free = false;
-    for (0..40) |_| {
-        switch (try mods.pins.tryAcquireExclusive(testing.io, pins_dir, folder_v1)) {
-            .acquired => |lf| {
-                var f_mut = lf;
-                f_mut.unlock(testing.io);
-                f_mut.close(testing.io);
-                pin_free = true;
-                break;
-            },
-            .busy => try testing.io.sleep(.fromMilliseconds(25), .awake),
-        }
-    }
-    try testing.expect(pin_free);
-
-    // Runtime answers well under the 2s store lock deadline because cleanup is detached.
-    _ = try r.statuses(arena.allocator());
-    const elapsed_ms = io_mod.milliTimestamp() - reload_started;
-    try testing.expect(elapsed_ms < @as(i64, @intCast(ops.lock_deadline_ms)));
-
-    // While the store lock is held, v1's folder remains on disk.
-    try std.Io.Dir.accessAbsolute(testing.io, v1_path, .{});
-
-    // Releasing the store lock before the deadline lets the detached cleanup delete v1.
-    store_lock_held = false;
-    store_lock.release(ops.io);
-    var cleaned = false;
-    for (0..40) |_| {
-        std.Io.Dir.accessAbsolute(testing.io, v1_path, .{}) catch {
-            cleaned = true;
-            break;
-        };
-        try testing.io.sleep(.fromMilliseconds(50), .awake);
-    }
-    try testing.expect(cleaned);
+    // End-to-end `toolsBatch` with the owner thread running resolves all 64.
+    r.thread = try std.Thread.spawn(.{}, Runtime.run, .{&r});
+    const results = try r.toolsBatch(a, &names, null);
+    try testing.expectEqual(@as(usize, server_count), results.len);
+    for (results) |result| try testing.expect(result == .tools);
 }

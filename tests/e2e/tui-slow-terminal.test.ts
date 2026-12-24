@@ -50,8 +50,10 @@ function emptyRowsBelowMarker(scrollback: string): number {
 
 type SlowTerminal = {
   delayMs?: number;
-  // Only the cursor answers are late; keys and pastes reach fx at once.
+  // Only the terminal's answers are late, in order; keys and pastes reach fx at once.
   answersOnly?: boolean;
+  // The terminal never answers the cursor query, but answers every other query.
+  dropCursorAnswers?: boolean;
   // Gets the line "answer" each time the terminal answers a cursor query, and "burst" when `burst` goes.
   log?: string;
   // Bytes, as hex, the terminal sends in one write with its answers to fx's
@@ -66,6 +68,7 @@ function slowLaunch(args: string, terminal: SlowTerminal = {}): string {
   const options = [
     `--delay-ms ${terminal.delayMs ?? ANSWER_DELAY_MS}`,
     ...(terminal.answersOnly ? ["--answers-only"] : []),
+    ...(terminal.dropCursorAnswers ? ["--drop-cursor-answers"] : []),
     ...(terminal.burst ? [`--burst ${terminal.burst}`] : []),
     ...(terminal.typeAfter ? [`--type-after ${terminal.typeAfter[0]} ${terminal.typeAfter[1]}`] : []),
     ...(terminal.log ? [`--log ${shellQuote(terminal.log)}`] : []),
@@ -114,6 +117,13 @@ function hexBytes(text: string): string[] {
 }
 
 const PASTE_SUFFIX_DROPPED = "Input that arrived right after the paste was ignored.";
+
+/** Fails unless `text` shows on the pane's last row, the status line, and on no row above it, where the transcript is. */
+function expectOnStatusLineOnly(pane: string, text: string): void {
+  const rows = pane.trimEnd().split("\n");
+  expect(rows.at(-1) ?? "").toContain(text);
+  expect(rows.slice(0, -1).join("\n")).not.toContain(text);
+}
 
 // Starts fx on a terminal that sends `burst`, a paste a person made while fx
 // started, in one write with its answers to fx's launch queries, so fx's theme
@@ -171,6 +181,49 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         await session.waitForComposer(TIMEOUT);
         await session.waitForText("Run /help for commands", TIMEOUT);
         expect(emptyRowsBelowMarker(await session.captureFullScrollback())).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "the first frame draws before a 600 ms delayed terminal reply arrives, then corrects the layout when the answer lands",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-no-wait-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([]);
+      let session: TmuxSession | null = null;
+      try {
+        const started = Date.now();
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", { delayMs: ANSWER_DELAY_MS }),
+          cwd: workspace,
+          env: gatewayEnv(home, gateway),
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForText("Run /help for commands", TIMEOUT);
+        const firstFrameMs = Date.now() - started;
+        expect(firstFrameMs).toBeLessThan(ANSWER_DELAY_MS);
+        const deadline = Date.now() + TIMEOUT;
+        let emptyRows = emptyRowsBelowMarker(await session.captureFullScrollback());
+        while (emptyRows !== 0 && Date.now() < deadline) {
+          await Bun.sleep(25);
+          emptyRows = emptyRowsBelowMarker(await session.captureFullScrollback());
+        }
+        expect(emptyRows).toBe(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         if (session) await session.kill();
@@ -268,6 +321,55 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
+  // A terminal answers its queries in order, so once it answered the theme probe's device attributes fence, which fx
+  // sends after its cursor query, the cursor answer can no longer come (`tests/tla/flow_ledger/FlowLedger.tla`
+  // WaitEndsAtFence). fx used to wait for it until cursor_reply_deadline_ms, a second on every launch.
+  test.skipIf(!tmuxAvailable())(
+    "a terminal that never answers the cursor query starts fx at the theme probe's fence",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-no-cursor-")));
+      const gateway = startFakeGateway([fakeGatewayFinalText("NO_CURSOR_ANSWER")]);
+      let session: TmuxSession | null = null;
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const tracePath = join(root, "trace.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace);
+        writeFileSync(stderrPath, "");
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", { delayMs: 0, dropCursorAnswers: true }),
+          cwd: workspace,
+          env: { ...gatewayEnv(home, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "render" },
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForText("Run /help", TIMEOUT);
+        const sawFence = await waitForCondition(
+          () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("launch_cursor_unknown reason=fence_first"),
+          TIMEOUT,
+        );
+        expect(sawFence).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("launch_cursor_unknown reason=fence_first");
+        expect(trace).not.toContain("reason=no_answer");
+        await session.sendLiteralText("hello");
+        await session.sendKeys("Enter");
+        await session.waitForText("NO_CURSOR_ANSWER", TIMEOUT);
+        expect(promptsSent(gateway)[0]!.startsWith("hello")).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "keys typed right after a paste while fx waits for the answer arrive",
     async () => {
@@ -315,6 +417,57 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
+  // "Input that arrived right after the paste was ignored." must not show when the person typed nothing more.
+  // A terminal can write a paste and its answer to fx's color scheme
+  // query in one write, so the report follows the paste's end marker in the same read. fx still drops it, as every
+  // byte after an end marker in that read, but a terminal report is no input the person typed, so only the trace
+  // says so, and names it a terminal report.
+  test.skipIf(!tmuxAvailable())(
+    "a paste in the same write as the terminal's color scheme report keeps the paste and shows no notice",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-paste-report-")));
+      const gateway = startFakeGateway([fakeGatewayFinalText("PASTE_REPORT_ANSWER")]);
+      let session: TmuxSession | null = null;
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const tracePath = join(root, "trace.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace);
+        writeFileSync(stderrPath, "");
+        const url = "https://example.com/tinyNeDO/";
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", {
+            delayMs: 0,
+            typeAfter: [hexBytes("\x1b[?996n").join(""), hexBytes(`\x1b[200~${url}\x1b[201~\x1b[?997;1n`).join("")],
+          }),
+          cwd: workspace,
+          env: { ...gatewayEnv(home, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input" },
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForPane((p) => p.includes(url), TIMEOUT);
+        const dropped = await waitForCondition(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("paste suffix dropped"), TIMEOUT);
+        expect(dropped).toBe(true);
+        expect(readFileSync(tracePath, "utf8")).toContain("terminal_reports=1 report_bytes=9 other_bytes=0");
+        const pane = await session.waitForStableScrollback(() => true, TIMEOUT, 300);
+        expect(pane).not.toContain(PASTE_SUFFIX_DROPPED);
+        await session.sendKeys("Enter");
+        await session.waitForText("PASTE_REPORT_ANSWER", TIMEOUT);
+        expect(promptsSent(gateway)[0]!.slice(0, url.length)).toBe(url);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "keys typed after a paste that came in one burst with the terminal's answers arrive",
     async () => {
@@ -341,7 +494,44 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
-  // vercel-labs/fx/28: a clipboard pasted while fx starts holds a paste end, then bytes shaped like one of the
+  // A paste made while fx starts, then the terminal's answers to fx's launch queries, in one write. A 600-byte paste
+  // fits the background probe's buffer, so the probe takes its answers out. A 6000-byte paste fills the probe's
+  // buffer and the launch hold, so the input loop reads the answers right after the paste's end: the terminal owed
+  // them, so they are no input the paste guard ignored.
+  for (const size of [600, 6000]) {
+    test.skipIf(!tmuxAvailable())(
+      `a ${size}-byte paste that came in one burst with the terminal's answers shows no notice, and keys typed after it arrive`,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-long-burst-paste-")));
+        const gateway = startFakeGateway([fakeGatewayFinalText("LONG_BURST_PASTE_ANSWER")]);
+        const body = "p".repeat(size);
+        let session: TmuxSession | null = null;
+        try {
+          const launched = await launchWithBurst(root, gateway, `\x1b[200~${body}\x1b[201~`);
+          session = launched.session;
+          // The paste and a notice would show in the same frame, once the paste's delivery settles.
+          const pane = await session.waitForPane((p) => p.includes("pppppppppp") || p.includes("[Pasted text") || p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
+          expect(pane).not.toContain(PASTE_SUFFIX_DROPPED);
+          await session.sendLiteralText("world");
+          await session.waitForPane((p) => p.includes("world"), TIMEOUT);
+          await session.sendKeys("Enter");
+          await session.waitForText("LONG_BURST_PASTE_ANSWER", TIMEOUT);
+          expect(await session.capturePane()).not.toContain(PASTE_SUFFIX_DROPPED);
+          const prompts = promptsSent(gateway);
+          expect(prompts).toHaveLength(1);
+          expect(prompts[0]!.slice(0, size + "world".length)).toBe(`${body}world`);
+          expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  // A clipboard pasted while fx starts holds a paste end, then bytes shaped like one of the
   // terminal's launch answers, then Enter. Only the terminal's reads end a delivery, so the Enter stays part of the
   // paste's write, which the paste guard drops, and nothing is sent.
   for (const [forged, bytes] of [
@@ -361,6 +551,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
           // The notice comes as the paste's delivery settles, after the Enter was handled.
           const pane = await session.waitForPane((p) => p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
           expect(pane).toMatch(/┃ SAFE\s*$/m);
+          expectOnStatusLineOnly(pane, PASTE_SUFFIX_DROPPED);
           expect(pane).not.toContain("EVIL");
           expect(promptsSent(gateway)).toEqual([]);
           expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
@@ -385,6 +576,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         session = launched.session;
         const pane = await session.waitForPane((p) => p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
         expect(pane).toMatch(/┃ SAFE\s*$/m);
+        expectOnStatusLineOnly(pane, PASTE_SUFFIX_DROPPED);
         expect(pane).not.toContain("SAFEEVIL");
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
       } finally {

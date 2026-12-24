@@ -4,7 +4,7 @@
 // checks after every step that the code is in a state the model allows.
 //
 //   bun tests/tla/drivers/drive.mjs [send|lookup|write|cutoff|leased|queue|handoff] [--walks N] [--seed S] [--backend native|wasm]
-//     [--durability local|world|vercel] [--hooks]
+//     [--durability local|world|vercel] [--hooks] [--lease-lag MS] [--release-lag MS]
 //
 // The lookup and cutoff graphs run a lookup, which starts before its intent
 // is stored: the driver holds that intent's record, so the call runs while
@@ -17,7 +17,8 @@
 // The leased graph is the send graph with Heartbeat: its agents keep the
 // session in a World that cannot tell whether a holder runs, so each renews
 // a 1 s lease. A freeze holds the worker's renewals until its lease runs
-// out, and a wake lets them land.
+// out, and a wake lets them land. With --lease-lag each lease write lands MS
+// ms after it goes out, as on a slow World.
 //
 // With --durability world each agent is given its own app-built World on the
 // directory through world(), as servers with their own instances would (see
@@ -84,12 +85,24 @@ if (leased !== (durabilityKind === "leased")) throw new Error("the leased graph 
 if ((graphName === "queue") !== (durabilityKind === "queue")) throw new Error("the queue graph runs on its own World, and only it does");
 // How long a leased worker's lease lasts after its last renewal.
 const leaseMs = 1000;
+const leaseLagMs = Number(option("lease-lag", 0));
+if (!Number.isFinite(leaseLagMs) || leaseLagMs < 0) throw new Error("--lease-lag is a number of milliseconds");
+const releaseLagMs = Number(option("release-lag", 0));
+if (!Number.isFinite(releaseLagMs) || releaseLagMs < 0) throw new Error("--release-lag is a number of milliseconds");
 // Vercel's World is a round trip away: settle, wait for streams, and give up
 // on a step later.
 const remote = durabilityKind === "vercel";
 const settleMs = remote ? 1500 : 60;
 const streamQuietMs = remote ? 2500 : 120;
 const stepTimeoutMs = remote ? 30_000 : 5000;
+// A woken leased worker settles once the renewals it queued while frozen
+// drain, which takes seconds on a World whose writes take near a third of
+// a lease.
+const wakeTimeoutMs = 3 * stepTimeoutMs;
+// A deadline hand-off tears down one native runtime, writes its release,
+// redelivers the message, claims the session again, and opens a fresh runtime,
+// which can exceed stepTimeoutMs on a loaded runner.
+const deadlineTimeoutMs = 3 * stepTimeoutMs;
 const queued = durabilityKind === "queue";
 const hooks = args.includes("--hooks") || process.env.LIBFX_TEST_HOOKS === "1";
 const verbose = args.includes("--verbose");
@@ -176,7 +189,7 @@ const pending = new Map();
 const servers = {};
 for (const w of Workers) {
   const server = new Worker(new URL("./session-process.mjs", import.meta.url), {
-    workerData: { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, streamQuietMs, backend, addon, wasm, hooks },
+    workerData: { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, leaseLagMs, releaseLagMs, streamQuietMs, backend, addon, wasm, hooks },
     // The hooks fixture turns on with the flag in its own process's argv.
     ...(hooks ? { argv: ["--hooks"] } : {}),
   });
@@ -416,10 +429,21 @@ async function harness() {
     } else if (name === "Wake") {
       frozen[w] = false;
       // On the leased World its held renewals land: they keep its lease, or
-      // fence it out, and a worker fenced out stops its turn.
+      // fence it out, and a worker fenced out stops its turn. Every renewal
+      // w queued while frozen was stamped then, so on a slow World each
+      // lands with little time left or none, and the lease can stand and
+      // lapse again until they have all landed. The next renewal lands at
+      // most one write later, a write takes well under half a lease, and
+      // renewals are stamped a third of a lease apart, so once the lease
+      // stands with half its time left, each renewal lands before the last
+      // one runs out, and the code has settled.
       if (await call(w, "wake", { leased })) {
         const head = await leaseHolder(w);
         if (claimed[w] && !holders[w].includes(head)) await until(() => stopped());
+        else if (claimed[w] && !stopped()) {
+          const settled = await until(async () => (await call(w, "leaseLeftMs", { sessionId })) >= leaseMs / 2, wakeTimeoutMs);
+          assert.ok(settled, `${w}'s lease stood with ${leaseMs / 2} ms left within ${wakeTimeoutMs} ms of its wake`);
+        }
       }
     } else if (name === "AskHandOff") {
       // The host asks w's process to stop; once w's turn has the request, it
@@ -432,15 +456,17 @@ async function harness() {
       const entry = calls.find((item) => item.w === w);
       assert.ok(entry, `${w} has a tool call to end`);
       end(entry);
-      await until(async () => !(await call(w, "leaseStands", { sessionId })) &&
-        (await streamLines()).some((line) => line.type === "turn_yield" && line.epoch === claimed[w].epoch));
+      const settled = await until(async () => !(await call(w, "leaseStands", { sessionId })) &&
+        (await streamLines()).some((line) => line.type === "turn_yield" && line.epoch === claimed[w].epoch), deadlineTimeoutMs);
+      assert.ok(settled, `${w} did not yield and release the session within ${deadlineTimeoutMs} ms`);
       claimed[w] = null;
     } else if (name === "Deadline" && asked[w]) {
       // The hand-off's bound cuts w's turn off. An asked worker never takes
       // the session back: it lets the session go, or, replaced, stops.
       const fencedBefore = fenced[w];
       await call(w, "stopAtDeadline", { sessionId });
-      await until(async () => fenced[w] > fencedBefore || !(await call(w, "leaseStands", { sessionId })));
+      const settled = await until(async () => fenced[w] > fencedBefore || !(await call(w, "leaseStands", { sessionId })), deadlineTimeoutMs);
+      assert.ok(settled, `${w} did not release the session after hand-off Deadline within ${deadlineTimeoutMs} ms`);
       if (fenced[w] === fencedBefore) claimed[w] = null;
     } else if (name === "Deadline") {
       // w's timer fires: it stops, and the same message comes back to it.
@@ -454,14 +480,20 @@ async function harness() {
       // when seen, and its end at the new epoch shows it too.
       const ended = async () => (await streamLines()).some((line) => line.type === "turn_end" && line.epoch === expectedEpoch);
       let took = false;
-      await until(async () => {
-        if (held[w].length > 0) await call(w, "releaseHeld", { settle: false });
+      let releasedLease = false;
+      const settled = await until(async () => {
+        if (held[w].length > 0) {
+          if (held[w].some((entry) => entry.k === "lease" && !entry.renewal)) releasedLease = true;
+          await call(w, "releaseHeld", { settle: false });
+        }
         if (reclaimed()) took = true;
         if (held[w].length > 0) return false;
         if (took && waiting(w)) return true;
-        if (await ended()) return (took = true);
-        return fenced[w] > fencedBefore;
-      });
+        if (fenced[w] > fencedBefore) return true;
+        if ((took || releasedLease) && (await ended())) return (took = true);
+        return false;
+      }, deadlineTimeoutMs);
+      assert.ok(settled, `${w} did not settle after Deadline within ${deadlineTimeoutMs} ms`);
       if (took) {
         claimed[w] = { fenced: fenced[w], epoch: expectedEpoch };
         holders[w] = [...liveHolders].filter((holder) => !before.has(holder));
@@ -619,6 +651,8 @@ for (let walk = 1; walk <= walks; walk += 1) {
     }
   } catch (error) {
     console.error(`FAIL walk ${walk} after ${path.join(" ")}: ${error.message}`);
+    const details = await code.describe().catch(() => "");
+    if (details) console.error(details);
     process.exitCode = 1;
   } finally {
     await code.close();

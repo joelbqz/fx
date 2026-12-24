@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
@@ -21,6 +21,7 @@ import {
   fxEnvChanges,
   fxPaneEnvArgs,
   isFxChildEnv,
+  makeSkillFixtureRoot,
   PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
@@ -29,6 +30,7 @@ import {
 } from "./eval-helpers";
 
 const MAX_MACOS_OWNER_SOCKET_PATH = 103;
+const DESIGN_CANVAS_FIXTURE = join(import.meta.dirname, "fixtures/design-canvas-mcp.mjs");
 
 function evalHomes(): Set<string> {
   return new Set(
@@ -67,9 +69,23 @@ describe("eval helpers", () => {
     expect(plain.set).toEqual({ FX_SOUND: "0" });
     expect(new Set(plain.unset)).toEqual(new Set(DEFAULT_UNSET_ENV_KEYS));
 
-    const own = fxEnvChanges({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x", FX_HOME: undefined });
-    expect(own.set).toEqual({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x" });
+    const own = fxEnvChanges({
+      FX_SOUND: "1",
+      AI_GATEWAY_API_KEY: "test-key",
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      EXTRA: "x",
+      FX_HOME: undefined,
+    });
+    expect(own.set).toEqual({
+      FX_SOUND: "1",
+      AI_GATEWAY_API_KEY: "test-key",
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      EXTRA: "x",
+    });
     expect(own.unset).not.toContain("AI_GATEWAY_API_KEY");
+    expect(own.unset).not.toContain("SSH_CONNECTION");
+    expect(own.unset).toContain("SSH_CLIENT");
+    expect(own.unset).toContain("SSH_TTY");
     expect(own.unset).toContain("FX_HOME");
 
     const silent = fxEnvChanges({ FX_SOUND: undefined });
@@ -113,6 +129,33 @@ describe("eval helpers", () => {
     expect(fxChildEnv({ FX_MODEL: "runner/model" }, { inherited }).FX_MODEL).toBe("runner/model");
     expect(fxChildEnv({ FX_TEST_RUNNER_CANARY: undefined }, { inherited }).FX_TEST_RUNNER_CANARY).toBeUndefined();
     expect(fxPaneEnvArgs({ FX_MODEL: "runner/model" })).toContain("'FX_MODEL=runner/model'");
+  });
+
+  test("fxChildEnv, fxEnvChanges, and fxPaneEnvArgs refuse fxChildEnv output as an own env", () => {
+    const refused = (name: string) => `${name} env is fxChildEnv(...) output, a copy of the whole shell environment.`;
+    // A marked env holds the whole shell, credentials kept: as `own`, each
+    // name would reach fx, or a pane's command line, as if the test set it.
+    const kept = fxChildEnv({}, {
+      keepCredentials: true,
+      inherited: { PATH: "/usr/bin", VERCEL_TOKEN: "vercel-token-sentinel", EXTRA_SHELL_VAR: "v", FX_TEST_RUNNER_CANARY: "1" },
+    });
+    const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+    expect(() => fxChildEnv(kept, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(() => fxChildEnv({ ...kept, HOME: "/tmp/fx-home" }, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(() => fxEnvChanges(kept)).toThrow(refused("fxEnvChanges"));
+    expect(() => fxPaneEnvArgs(kept)).toThrow(refused("fxPaneEnvArgs"));
+    expect(() => fxPaneEnvArgs(Object.assign({}, kept))).toThrow(refused("fxPaneEnvArgs"));
+    expect(fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited })).not.toHaveProperty("VERCEL_TOKEN");
+  });
+
+  test("Object.assign copies one fxChildEnv output onto another, and the mark stays", () => {
+    const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+    const first = fxChildEnv({ FIRST: "1" }, { inherited });
+    const second = fxChildEnv({ SECOND: "2" }, { inherited });
+    expect(() => Object.assign(first, second)).not.toThrow();
+    expect(first.SECOND).toBe("2");
+    expect(isFxChildEnv(first)).toBe(true);
+    expect(isFxChildEnv({ ...first })).toBe(true);
   });
 
   test("passes the selected eval model to fx through FX_MODEL", () => {
@@ -233,14 +276,29 @@ describe("eval helpers", () => {
         );
       });
 
+      let setupHome: string | undefined;
+      let requestsAtSetup: number | undefined;
+      let settingsAtSetup = false;
+      const homeSetup = async (home: string) => {
+        setupHome = home;
+        requestsAtSetup = modelRequests;
+        settingsAtSetup = existsSync(join(home, ".fx", "settings.json"));
+      };
+
       try {
         await expect(
           Promise.race([
-            runEval("hello", { model: "fake/model", timeoutSec: 1 }),
+            runEval("hello", { model: "fake/model", timeoutSec: 1, homeSetup }),
             deadline,
           ]),
         ).rejects.toThrow("fx ask did not finish within 1s");
         expect(modelRequests).toBeGreaterThan(0);
+        // homeSetup gets the eval's own home, after its settings exist and
+        // before fx sends anything.
+        expect(basename(setupHome ?? "")).toStartWith("fx-eval-home-");
+        expect(settingsAtSetup).toBe(true);
+        expect(requestsAtSetup).toBe(0);
+        expect(existsSync(setupHome!)).toBe(false);
         expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
       } finally {
         clearTimeout(deadlineTimer);
@@ -258,6 +316,71 @@ describe("eval helpers", () => {
     15_000,
   );
 
+  test("a homeSetup that throws fails the eval before setup or fx runs, and removes its home", async () => {
+    const homesBefore = evalHomes();
+    const cwd = mkdtempSync(join(tmpdir(), "fx-eval-helpers-home-setup-"));
+    let setupRan = false;
+    try {
+      await expect(
+        runEval("hello", {
+          cwd,
+          model: "fake/model",
+          homeSetup: async () => {
+            throw new Error("home setup failed");
+          },
+          setup: async () => {
+            setupRan = true;
+          },
+        }),
+      ).rejects.toThrow("home setup failed");
+      expect(setupRan).toBe(false);
+      expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("the design canvas fixture answers get_selection and create_frame each with its own reply, and logs both calls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-eval-helpers-design-canvas-"));
+    const callLog = join(dir, "calls.jsonl");
+    const server = Bun.spawn([process.execPath, DESIGN_CANVAS_FIXTURE], {
+      env: { PATH: process.env.PATH ?? "", DESIGN_CANVAS_CALL_LOG: callLog },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const requests = [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_selection", arguments: {} } },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "create_frame", arguments: { name: "Hero" } } },
+      ];
+      server.stdin.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+      await server.stdin.end();
+
+      const stdout = await new Response(server.stdout).text();
+      expect(await server.exited).toBe(0);
+      const replies = new Map<number, any>();
+      for (const line of stdout.split("\n").filter(Boolean)) {
+        const reply = JSON.parse(line);
+        replies.set(reply.id, reply.result);
+      }
+      expect(replies.get(1)?.serverInfo?.name).toBe("design-canvas");
+      expect(replies.get(2)).toEqual({ content: [{ type: "text", text: "No nodes are selected on the canvas." }] });
+      expect(replies.get(3)).toEqual({ content: [{ type: "text", text: 'Created frame "Hero" with id node_1 on the canvas.' }] });
+
+      const logged = readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      expect(logged).toEqual([
+        { tool: "get_selection", arguments: {} },
+        { tool: "create_frame", arguments: { name: "Hero" } },
+      ]);
+    } finally {
+      server.kill();
+      await server.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);
     expect(shouldLoadDotEnv({})).toBe(true);
@@ -274,7 +397,8 @@ describe("eval helpers", () => {
       isolatedHome = createIsolatedTestHome();
       evalHome = createEvalHome();
 
-      expect(isolatedHome.startsWith("/tmp/fx-test-home-")).toBe(true);
+      expect(isolatedHome.startsWith("/tmp/0-")).toBe(true);
+      expect(basename(isolatedHome)).toMatch(/^[0-9-]+$/);
       expect(evalHome.startsWith("/tmp/fx-eval-home-")).toBe(true);
       expect(evalHomes().has(basename(evalHome))).toBe(true);
       expect(homesBefore.has(basename(evalHome))).toBe(false);
@@ -356,9 +480,11 @@ describe("eval helpers", () => {
   test("fixture helpers remove temp roots and stop servers on a setup throw", async () => {
     const origServe = Bun.serve;
 
-    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/fx-test-home-*
+    const homeTag = `0-${process.pid}-`;
+
+    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/0-<pid>-*
     {
-      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith(homeTag)));
       (Bun as unknown as { serve: typeof Bun.serve }).serve = (() => {
         throw new Error("forced-chat-completions-serve-fail");
       }) as unknown as typeof Bun.serve;
@@ -367,14 +493,14 @@ describe("eval helpers", () => {
       } finally {
         (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
       }
-      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+      expect(readdirSync("/tmp").filter((n) => n.startsWith(homeTag) && !before.has(n))).toEqual([]);
     }
 
-    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/fx-test-home-*
+    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/0-<pid>-*
     {
-      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith(homeTag)));
       expect(() => new Profile("bad/nested/label")).toThrow("ENOENT");
-      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+      expect(readdirSync("/tmp").filter((n) => n.startsWith(homeTag) && !before.has(n))).toEqual([]);
     }
 
     // 3. startRemoteSetupFixture: throw after startFakeVercelApi closes server port and removes dir
@@ -402,6 +528,53 @@ describe("eval helpers", () => {
         expect(open).toBe(false);
       }
       expect(readdirSync(tmpdir()).filter((n) => n.startsWith("fx-remote-setup-") && !before.has(n))).toEqual([]);
+    }
+  });
+
+  test("makeSkillFixtureRoot uses 0o700 digit-only /tmp dirs within macOS socket limits and rejects lettered prefixes", () => {
+    const previousTmpdir = process.env.TMPDIR;
+    const previousUmask = process.umask(0o002);
+    const longTmp = mkdtempSync("/tmp/fx-eval-helpers-long-tmpdir-0123456789abcdef-");
+    process.env.TMPDIR = longTmp;
+    const created: string[] = [];
+    try {
+      const first = makeSkillFixtureRoot();
+      created.push(first);
+      const seq = Number(basename(first).split("-").at(-1));
+      const blocker = join("/tmp", `0-${process.pid}-${seq + 1}`);
+      mkdirSync(blocker, { mode: 0o700 });
+      created.push(blocker);
+      const fallback = makeSkillFixtureRoot();
+      created.push(fallback);
+      const second = makeSkillFixtureRoot("1-");
+      created.push(second);
+      const home = createIsolatedTestHome();
+      created.push(home);
+
+      expect(first).not.toBe(fallback);
+      expect(first).not.toBe(second);
+      expect(basename(first)).toMatch(/^0-[0-9]+-[0-9]+$/);
+      expect(basename(fallback)).toMatch(/^0-[0-9]+-[0-9]{13,}-[0-9]+-1$/);
+      expect(basename(second)).toMatch(/^1-[0-9-]+$/);
+      expect(basename(home)).toMatch(/^0-[0-9-]+$/);
+
+      for (const dir of [first, fallback, second, home]) {
+        expect(existsSync(dir)).toBe(true);
+        expect(dir.startsWith("/tmp/") || dir.startsWith("/private/tmp/")).toBe(true);
+        expect(statSync(dir).mode & 0o777).toBe(0o700);
+        const macSocketPath = join("/private/tmp", basename(dir), "home", ".fx", "run", "mcp-owner-0123456789.sock");
+        expect(macSocketPath.length).toBeLessThan(104);
+        expect(macSocketPath.length).toBeLessThanOrEqual(MAX_MACOS_OWNER_SOCKET_PATH);
+      }
+
+      expect(() => makeSkillFixtureRoot("fx-skills-menu-many-")).toThrow(/digits and hyphens/);
+      expect(() => makeSkillFixtureRoot("fx-rename-menu-")).toThrow(/digits and hyphens/);
+    } finally {
+      process.umask(previousUmask);
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+      for (const dir of created) rmSync(dir, { recursive: true, force: true });
+      rmSync(longTmp, { recursive: true, force: true });
     }
   });
 });

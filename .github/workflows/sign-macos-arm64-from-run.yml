@@ -1,7 +1,7 @@
 name: Sign macOS arm64 from run
 
 # Signs and notarizes the macOS arm64 PGSO candidate that an earlier Release
-# run built, when that run's own sign-macos-arm64 job cannot run. It uploads
+# run built, when that run's own sign-macos job cannot run. It uploads
 # fx-macos-aarch64 the same way Release does, for a release published by hand.
 # It never publishes. The job holds the Apple signing secrets, so it accepts
 # only a Release push run on main at the commit the maintainer names, signs
@@ -97,6 +97,15 @@ jobs:
             echo "::error::candidate SHA-256 $actual is not the expected $EXPECTED_SHA256"
             exit 1
           fi
+
+      - name: Guard arm64 PGSO binary
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          python3 -m scripts.release_guard check-binary \
+            --binary "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" \
+            --target aarch64-macos \
+            --expected-sha256 "$EXPECTED_SHA256"
 
       # Release's validate-only path also signs a 4096-byte page control and
       # its "Verify notarized arm64 binaries" step runs both binaries with

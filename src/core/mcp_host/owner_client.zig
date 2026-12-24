@@ -23,6 +23,7 @@ const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
+const secret = @import("../auth/secret.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
 const share_key = @import("share_key.zig");
@@ -31,13 +32,13 @@ const Allocator = std.mem.Allocator;
 
 /// The longest socket path a Unix address takes on macOS. With the owner's
 /// 25-byte names under `run/`, an fx home of up to 73 bytes can share.
-pub const max_socket_path = 103;
+const max_socket_path = 103;
 /// Initial pause between reconnect probes without a fresh owner ready pipe.
-pub const initial_retry_ms: u64 = 5;
+const initial_retry_ms: u64 = 5;
 /// Maximum pause between reconnect probes without a fresh owner ready pipe.
-pub const max_retry_ms: u64 = 100;
+const max_retry_ms: u64 = 100;
 /// An owner is started at most this often while a session waits for one.
-pub const spawn_retry_ms = 1000;
+const spawn_retry_ms = 1000;
 /// The longest a wait for an owner's ready byte goes without looking for a
 /// cancel of the connect task.
 const cancel_check_ms: i64 = 100;
@@ -442,11 +443,15 @@ pub const Client = struct {
     /// lands in the write, its hello, stays a cancel, so the task ends at
     /// once; a write that failed otherwise closes the connection.
     fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
-        const frame = wire.encode(c.gpa, message) catch |err| switch (err) {
+        // A registration's frame holds the server's environment and client
+        // secret: each block its encoding grows through, and the frame once
+        // written, goes back wiped (`RULES.md` R4.8).
+        var wiping: secret.Wiping = .init(c.gpa);
+        const frame = wire.encode(wiping.allocator(), message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TooLarge => return error.SharingUnavailable,
         };
-        defer c.gpa.free(frame);
+        defer secret.zeroAndFree(c.gpa, frame);
         writeFrame(c.io, stream, frame) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Closed => {
@@ -808,8 +813,9 @@ fn floodFrames(io: std.Io, path: []const u8, size: usize) void {
     }
 }
 
-/// Answers one connection with a welcome from another wire version.
-fn staleWelcome(io: std.Io, path: []const u8) void {
+/// Answers one connection with a welcome from another wire version, then holds
+/// it open until `stop` is set (or the fallback cap elapses).
+fn staleWelcome(io: std.Io, path: []const u8, stop: *std.Io.Event) void {
     const address = std.Io.net.UnixAddress.init(path) catch return;
     var server = address.listen(io, .{}) catch return;
     defer server.deinit(io);
@@ -828,12 +834,12 @@ fn staleWelcome(io: std.Io, path: []const u8) void {
     writeRaw(io, stream.socket.handle, framed[0 .. 4 + json.len]);
     // Keeps this connection open while the client reads the welcome; closing
     // under it would make the read a close instead of a version answer.
-    io.sleep(.fromMilliseconds(500), .awake) catch {};
+    stop.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
 }
 
 /// A peer that accepts a client and never writes the welcome it waits for.
-/// Holds the connection open past the client's deadline, then goes.
-fn silentPeer(io: std.Io, path: []const u8) void {
+/// Holds the connection open until `stop` is set (or the fallback cap elapses).
+fn silentPeer(io: std.Io, path: []const u8, stop: *std.Io.Event) void {
     const address = std.Io.net.UnixAddress.init(path) catch return;
     var server = address.listen(io, .{}) catch return;
     defer server.deinit(io);
@@ -843,10 +849,29 @@ fn silentPeer(io: std.Io, path: []const u8) void {
     probe.close(io);
     const stream = server.accept(io) catch return;
     defer stream.close(io);
-    io.sleep(.fromMilliseconds(2_000), .awake) catch {};
+    stop.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
 }
 
 fn wakeNothing(_: *anyopaque) void {}
+
+fn wakeEvent(context: *anyopaque) void {
+    const event: *std.Io.Event = @ptrCast(@alignCast(context));
+    event.set(testing.io);
+}
+
+/// Waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
+/// `closed` under `client.mutex` before calling `wake`, and we reset `woken`
+/// before calling `isClosed`, so a wake can never be lost (RULES.md R7.3).
+fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
+    while (true) {
+        woken.reset();
+        if (client.isClosed()) return;
+        const left = deadline - std.Io.Clock.awake.now(testing.io).toMilliseconds();
+        if (left <= 0) return err;
+        woken.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(left) } }) catch {};
+    }
+}
 
 test "closing a client whose reader waits for a frame returns at once" {
     const alloc = testing.allocator;
@@ -902,23 +927,15 @@ test "a close's pass ends every connection to the owner, and each client still c
     defer alloc.free(path);
     try waitForSocket(path);
 
-    var woken: u8 = 0;
-    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var woken: std.Io.Event = .unset;
+    const wake: Wake = .{ .context = &woken, .wake = wakeEvent };
     var client = try Client.init(testing.io, alloc, home, false, wake);
     try client.ensureReady(5_000);
     try testing.expect(!client.isClosed());
     // The pass closes the door too; later tests start children again.
     defer process_group.resetStopForTest();
     _ = process_group.stopEvery(0);
-    // The reader sees the end of its connection and marks the client closed.
-    // It gives no other sign, so this looks again every 5 ms, as the cap test
-    // above does.
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (!client.isClosed()) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.TestUnexpectedResult;
-        // A pause cut short only looks again sooner.
-        testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
-    }
+    try waitClosed(&client, &woken, 10_000, error.TestUnexpectedResult);
     client.deinit();
     // A closed client is off the list, so a second pass touches nothing.
     _ = process_group.stopEvery(0);
@@ -990,8 +1007,10 @@ test "a welcome from another wire version is sharing unavailable" {
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
-    const thread = try std.Thread.spawn(.{}, staleWelcome, .{ testing.io, path });
+    var stop_peer: std.Io.Event = .unset;
+    const thread = try std.Thread.spawn(.{}, staleWelcome, .{ testing.io, path, &stop_peer });
     defer thread.join();
+    defer stop_peer.set(testing.io);
     try waitForSocket(path);
 
     var woken: u8 = 0;
@@ -1018,17 +1037,12 @@ test "a session that stops taking frames caps its queue and stops sharing" {
     defer thread.join();
     try waitForSocket(path);
 
-    var woken: u8 = 0;
-    const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
+    var woken: std.Io.Event = .unset;
+    const wake: Wake = .{ .context = &woken, .wake = wakeEvent };
     var client = try Client.init(testing.io, alloc, home, false, wake);
     defer client.deinit();
     try client.ensureReady(1_000);
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (!client.isClosed()) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.ClientNeverClosed;
-        // Polls for the reader to take the frame that trips the cap.
-        testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
-    }
+    try waitClosed(&client, &woken, 10_000, error.ClientNeverClosed);
     // What it did take is under the cap, and the rest was dropped: a session
     // that cannot keep up runs every server itself instead.
     var frames: std.ArrayList([]u8) = .empty;
@@ -1054,8 +1068,10 @@ test "a peer that never welcomes the client makes it give up by its deadline" {
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
     const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
-    const peer = try std.Thread.spawn(.{}, silentPeer, .{ testing.io, path });
+    var stop_peer: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, silentPeer, .{ testing.io, path, &stop_peer });
     defer peer.join();
+    defer stop_peer.set(testing.io);
     try waitForSocket(path);
 
     var woken: u8 = 0;
@@ -1068,21 +1084,18 @@ test "a peer that never welcomes the client makes it give up by its deadline" {
     // the deadline fails this test instead of hanging it.
     const Attempt = struct {
         client: *Client,
-        ready: *std.atomic.Value(bool),
+        ready: *std.Io.Event,
         fn attempt(a: @This()) void {
             a.client.ensureReady(300) catch {};
-            a.ready.store(true, .release);
+            a.ready.set(testing.io);
         }
     };
-    var ready = std.atomic.Value(bool).init(false);
+    var ready: std.Io.Event = .unset;
     const attempt = try std.Thread.spawn(.{}, Attempt.attempt, .{Attempt{ .client = &client, .ready = &ready }});
     defer attempt.join();
-    const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    while (!ready.load(.acquire)) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() - started > 1_000) return error.WelcomeWaitNeverEnded;
-        // Polls for the attempt to hit its deadline, a bounded wait.
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
+    // On timeout, release the silent peer first so `attempt.join()` cannot block.
+    errdefer stop_peer.set(testing.io);
+    ready.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(1_000) } }) catch return error.WelcomeWaitNeverEnded;
     // It gave up rather than talking to a peer that said nothing.
     try testing.expect(client.stream == null);
 }
@@ -1484,6 +1497,44 @@ test "a cancel that lands in a write to the owner stays a cancel, so the connect
     };
     // A cancel is the task's end, not the connection's.
     try testing.expect(!client.isClosed());
+}
+
+test "a registration's frame gives back wiped every block that held the server's environment or client secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const ReleaseScan = @import("../shared/testing_allocator.zig").ReleaseScan;
+    const alloc = testing.allocator;
+    const home = try homeWithRunDir(alloc, "wipe");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var listening: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, deafPeer, .{ testing.io, path, &listening });
+    defer peer.join();
+    listening.waitUncancelable(testing.io);
+    var scan: ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        var woken = std.atomic.Value(u32).init(0);
+        var client = try Client.init(testing.io, scan.allocator(), home, false, .{ .context = &woken, .wake = countWake });
+        defer client.deinit();
+        const address = try std.Io.net.UnixAddress.init(path);
+        const stream = try address.connect(testing.io);
+        defer stream.close(testing.io);
+        try client.sendOn(stream, .{ .register = .{
+            .key = "00112233445566778899aabbccddeeff".*,
+            .config = .{
+                .argv = &.{"server"},
+                .env = &.{.{ .name = "API_KEY", .value = "SECRET_MARK-env" }},
+                .auth = .{ .client_id = "c1", .client_secret = "SECRET_MARK-secret" },
+            },
+            .ask_form = true,
+            .ask_url = true,
+        } });
+    }
+    try scan.expectWiped();
 }
 
 /// Welcomes the first client and holds its connection until the client

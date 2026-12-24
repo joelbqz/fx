@@ -14,6 +14,10 @@ inputs:
     description: Install Bun and tmux
     required: false
     default: "false"
+  tmux:
+    description: Install tmux
+    required: false
+    default: "false"
   hyperfine:
     description: Install pinned Hyperfine
     required: false
@@ -33,19 +37,21 @@ outputs:
 runs:
   using: composite
   steps:
+    # No Zig cache: these jobs build and qualify release candidates, so a
+    # cache from an earlier run must not reach them.
     - name: Setup Zig
       if: runner.os == 'macOS' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: "0.17.1"
-        cache-key: pgso-macos-arm64
+        use-cache: false
 
     - name: Setup Zig
       if: runner.os == 'Linux' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: "0.17.1"
-        cache-key: ${{ runner.arch == 'ARM64' && 'pgso-linux-arm64' || 'pgso-linux-x86_64' }}
+        use-cache: false
 
     - name: Install pinned LLVM
       id: llvm
@@ -79,6 +85,21 @@ runs:
         test "$(bun --version)" = "1.3.14"
         tmux -V
         echo "bun=$(which bun)" >> "$GITHUB_OUTPUT"
+
+    - name: Install tmux
+      if: runner.os == 'macOS' && inputs.tmux == 'true' && inputs.bun != 'true'
+      shell: bash
+      run: |
+        brew install tmux
+        tmux -V
+
+    - name: Install tmux
+      if: runner.os == 'Linux' && inputs.tmux == 'true' && inputs.bun != 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends tmux
+        tmux -V
 
     - name: Install pinned Hyperfine
       id: hyperfine

@@ -10,6 +10,7 @@ const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const agent_stream_provider = @import("../stream_provider.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
@@ -133,7 +134,7 @@ fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCa
     return len;
 }
 
-pub const GroupKind = enum { none, read_only, subagent, host };
+const GroupKind = enum { none, read_only, subagent, host };
 
 pub const LeadingGroup = struct {
     kind: GroupKind = .none,
@@ -154,7 +155,7 @@ pub fn leadingParallelGroup(
     return .{};
 }
 
-pub const ParallelToolResult = struct {
+const ParallelToolResult = struct {
     call_id: []const u8,
     tool_name: []const u8,
     execution: ToolExecutionResult,
@@ -180,7 +181,12 @@ pub const ParallelHookExecContext = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     hooks: *const AgentRuntimeDeps,
     turn_id: u64,
+    /// The trace step whose model reply asked for these calls; 0 when unknown.
+    step_id: u64 = 0,
+    credential: types.CredentialLease = .{ .direct = .{} },
     root_user_intent_context: []const u8,
+    root_user_evidence_complete: bool = false,
+    authorized_image_catalog: []const types.ImageAttachment = &.{},
     current_turn_messages: []const ChatMessage,
     session_grants: []const PermissionGrant,
     permission_mode: types.PermissionMode,
@@ -201,12 +207,15 @@ pub const ParallelAttemptObserver = struct {
     notify: ParallelAttemptObserverFn,
 };
 
-pub const ParallelRunOptions = struct {
+const ParallelRunOptions = struct {
     exec_ctx: *anyopaque,
     execute: ParallelExecuteFn,
     format_ctx: *anyopaque,
     format_error: ParallelFormatErrorFn,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    /// A one-thread host's pulse, which `runSequentialCalls` runs before each
+    /// call: such a host learns of a cancel that came during a call only there.
+    cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     attempt_observer: ?ParallelAttemptObserver = null,
 };
 
@@ -229,7 +238,7 @@ pub fn runSequentialCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     options: ParallelRunOptions,
-) Allocator.Error!ParallelRunResult {
+) anyerror!ParallelRunResult {
     const attempts = try alloc.alloc(ParallelToolAttempt, calls.len);
     var initialized: usize = 0;
     errdefer {
@@ -239,14 +248,26 @@ pub fn runSequentialCalls(
 
     var first_cancelled_index: ?usize = null;
     for (calls, 0..) |call, index| {
-        const attempt: ParallelToolAttempt = if (cancelRequested(options.cancel_flag)) cancelled: {
+        // Once a call is cancelled, every later one is too, with no pulse:
+        // a pulse error then would fail a run that is already cancelled.
+        const attempt: ParallelToolAttempt = if (first_cancelled_index != null or try turnCancelled(options)) cancelled: {
             if (first_cancelled_index == null) first_cancelled_index = index;
             break :cancelled .cancelled;
         } else completed: {
+            // Freed only after the result below copies it.
+            var failure_output: ?[]const u8 = null;
+            defer if (failure_output) |output| alloc.free(output);
             const execution = options.execute(options.exec_ctx, alloc, call, index) catch |err| blk: {
+                // A call the turn's cancel ended is cancelled, as in
+                // `runParallelCalls`; a host's tool can end before its pulse
+                // has read that cancel.
+                if (err == error.Cancelled and try turnCancelled(options)) {
+                    first_cancelled_index = index;
+                    break :completed .cancelled;
+                }
                 const output = options.format_error(options.format_ctx, alloc, call.name, err) catch
                     try fmt_rt.allocPrint(alloc, "Tool execution failed: {s}", .{@errorName(err)});
-                defer alloc.free(output);
+                failure_output = output;
                 break :blk ToolExecutionResult{
                     .status = .failure,
                     .model_output = output,
@@ -420,6 +441,12 @@ fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
     return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
 }
 
+/// Whether the turn was cancelled, read after the one-thread host's pulse.
+fn turnCancelled(options: ParallelRunOptions) anyerror!bool {
+    const flag = options.cancel_flag orelse return false;
+    return agent_stream_provider.cancelledAfterPulse(flag, options.cooperative_pulse);
+}
+
 pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
     const exec_ctx: *ParallelHookExecContext = @ptrCast(@alignCast(ctx));
     return exec_ctx.hooks.executeToolCall(.{
@@ -428,8 +455,11 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .result_allocator = alloc,
         .call = call,
         .authority = .ordinary,
+        .credential = exec_ctx.credential,
         .permission_mode = exec_ctx.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
+        .root_user_evidence_complete = exec_ctx.root_user_evidence_complete,
+        .authorized_image_catalog = exec_ctx.authorized_image_catalog,
         .current_turn_messages = exec_ctx.current_turn_messages,
         .session_grants = exec_ctx.session_grants,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
@@ -438,8 +468,10 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and
             exec_ctx.classification_complete[index],
-        .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .call_id = call.id },
+        .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .step_id = exec_ctx.step_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
+        .trace_turn_id = exec_ctx.turn_id,
+        .trace_step_id = exec_ctx.step_id,
     });
 }
 
@@ -592,8 +624,10 @@ fn freeContextNotices(alloc: Allocator, notices: []const []const u8) void {
 const ParallelTestPlan = struct {
     output: []const u8 = "",
     err: ?anyerror = null,
-    delay_ms: u64 = 0,
+    entered: ?*std.Io.Event = null,
     gate: ?*std.Io.Event = null,
+    second_gate: ?*std.Io.Event = null,
+    signal_on_exit: ?*std.Io.Event = null,
     cancel: bool = false,
 };
 
@@ -621,17 +655,20 @@ fn runParallelCallsForTest(
 fn parallelTestExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
     _ = call;
     const fixture: *ParallelTestFixture = @ptrCast(@alignCast(ctx));
+    const plan = fixture.plans[index];
+    defer if (plan.signal_on_exit) |event| event.set(io_mod.getIo());
     const in_flight = fixture.in_flight.fetchAdd(1, .seq_cst) + 1;
     updateMaxInFlight(&fixture.max_in_flight, in_flight);
     defer _ = fixture.in_flight.fetchSub(1, .seq_cst);
 
-    const plan = fixture.plans[index];
-    if (plan.delay_ms > 0) io_mod.sleep(plan.delay_ms * std.time.ns_per_ms);
-    if (plan.gate) |gate| {
-        try gate.waitTimeout(io_mod.getIo(), .{ .duration = .{
-            .clock = .awake,
-            .raw = .fromSeconds(5),
-        } });
+    if (plan.entered) |entered| entered.set(io_mod.getIo());
+    for ([_]?*std.Io.Event{ plan.gate, plan.second_gate }) |maybe_gate| {
+        if (maybe_gate) |gate| {
+            try gate.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromSeconds(5),
+            } });
+        }
     }
     if (plan.cancel) fixture.cancel_flag.store(true, .seq_cst);
     if (plan.err) |err| return err;
@@ -869,10 +906,13 @@ test "parallel read-only execution preserves order and failure fan-in" {
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
         toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
     };
+    var first_entered: std.Io.Event = .unset;
+    var release_second: std.Io.Event = .unset;
+    var release_first: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .output = "first output", .delay_ms = 20 },
-        .{ .err = error.TestExpectedEqual, .delay_ms = 5 },
-        .{ .output = "third output", .delay_ms = 1 },
+        .{ .output = "first output", .entered = &first_entered, .gate = &release_first },
+        .{ .err = error.TestExpectedEqual, .gate = &release_second, .signal_on_exit = &release_first },
+        .{ .output = "third output", .gate = &first_entered, .signal_on_exit = &release_second },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
 
@@ -942,10 +982,14 @@ test "parallel read-only execution preserves exact cancelled identity and comple
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
         toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
     };
+    var first_entered: std.Io.Event = .unset;
+    var third_entered: std.Io.Event = .unset;
+    var second_done: std.Io.Event = .unset;
+    var first_done: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .output = "first output", .delay_ms = 10 },
-        .{ .err = error.Cancelled, .delay_ms = 5, .cancel = true },
-        .{ .output = "third output", .delay_ms = 20 },
+        .{ .output = "first output", .entered = &first_entered, .gate = &second_done, .signal_on_exit = &first_done },
+        .{ .err = error.Cancelled, .gate = &first_entered, .second_gate = &third_entered, .signal_on_exit = &second_done, .cancel = true },
+        .{ .output = "third output", .entered = &third_entered, .gate = &first_done },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
 
@@ -989,14 +1033,31 @@ test "parallel read-only execution does not relabel earlier ordinary cancellatio
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
         toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
     };
+    var first_observed: std.Io.Event = .unset;
+    var third_entered: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .err = error.Cancelled, .delay_ms = 1 },
-        .{ .output = "second output", .delay_ms = 50, .cancel = true },
-        .{ .output = "third output", .delay_ms = 10 },
+        .{ .err = error.Cancelled },
+        .{ .output = "second output", .gate = &first_observed, .second_gate = &third_entered, .cancel = true },
+        .{ .output = "third output", .entered = &third_entered, .gate = &first_observed },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
+    const Observer = struct {
+        fn notify(raw: *anyopaque, _: Allocator, _: ToolCall, _: ParallelToolAttempt, index: usize) void {
+            if (index == 0) {
+                const event: *std.Io.Event = @ptrCast(@alignCast(raw));
+                event.set(io_mod.getIo());
+            }
+        }
+    };
 
-    var run = try runParallelCallsForTest(alloc, &calls, &fixture);
+    var run = try runParallelCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .attempt_observer = .{ .ctx = &first_observed, .notify = Observer.notify },
+    });
     defer run.deinit(alloc);
 
     try std.testing.expect(fixture.cancel_flag.load(.seq_cst));
@@ -1023,9 +1084,11 @@ test "parallel read-only execution reports no active call when cancellation foll
         toolCall("first", "read_file", "{\"path\":\"a\"}"),
         toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
     };
+    var second_entered: std.Io.Event = .unset;
+    var first_done: std.Io.Event = .unset;
     const plans = [_]ParallelTestPlan{
-        .{ .output = "first output", .delay_ms = 5, .cancel = true },
-        .{ .output = "second output", .delay_ms = 10 },
+        .{ .output = "first output", .gate = &second_entered, .signal_on_exit = &first_done, .cancel = true },
+        .{ .output = "second output", .entered = &second_entered, .gate = &first_done },
     };
     var fixture = ParallelTestFixture{ .plans = &plans };
 
@@ -1036,6 +1099,143 @@ test "parallel read-only execution reports no active call when cancellation foll
     try std.testing.expect(run.first_cancelled_index == null);
     try std.testing.expect(run.attempts[0] == .completed);
     try std.testing.expect(run.attempts[1] == .completed);
+}
+
+/// Sets the cancel flag in the first pulse after a call ran, as a one-thread
+/// host's pulse does once it reads a cancel that came during that call.
+const CancelAfterCallPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelAfterCallPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
+    // The turn's arena, as the orchestrator passes: it also holds each call's
+    // own result after the run copies it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: CancelAfterCallPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = CancelAfterCallPulse.run },
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+/// Sets the cancel flag in the first pulse after a call ran, and fails every
+/// pulse after the cancel, as a host whose pulse breaks once it was cancelled.
+const FailingAfterCancelPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingAfterCancelPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.cancel_flag.load(.seq_cst)) return error.TestPulseAfterCancel;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: FailingAfterCancelPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = FailingAfterCancelPulse.run },
+    });
+
+    // One pulse before the first call and one that learns of the cancel.
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expect(run.attempts[2] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+test "a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
+    for ([_]bool{ true, false }) |turn_cancelled| {
+        errdefer std.debug.print("failed case: turn_cancelled={}\n", .{turn_cancelled});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        const calls = [_]ToolCall{
+            toolCall("first", "read_file", "{\"path\":\"a\"}"),
+            toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        };
+        // The host ends the first call with error.Cancelled; only the pulse
+        // after it reads the turn's cancel, when there is one.
+        const plans = [_]ParallelTestPlan{
+            .{ .err = error.Cancelled },
+            .{ .output = "second output" },
+        };
+        var fixture = ParallelTestFixture{ .plans = &plans };
+        var pulse: CancelAfterCallPulse = .{ .fixture = &fixture };
+
+        const run = try runSequentialCalls(alloc, &calls, .{
+            .exec_ctx = &fixture,
+            .execute = parallelTestExecute,
+            .format_ctx = &fixture,
+            .format_error = parallelTestFormatError,
+            .cancel_flag = &fixture.cancel_flag,
+            .cooperative_pulse = if (turn_cancelled) .{ .ctx = &pulse, .run = CancelAfterCallPulse.run } else null,
+        });
+
+        if (turn_cancelled) {
+            // One pulse before the first call and one after its error.
+            try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+            try std.testing.expect(run.attempts[0] == .cancelled);
+            try std.testing.expect(run.attempts[1] == .cancelled);
+            try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
+        } else {
+            try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
+            // The error text lives until the result copies it.
+            try std.testing.expectEqualStrings("read_file failed with Cancelled", run.attempts[0].completed.execution.model_output);
+            try std.testing.expectEqualStrings("second output", run.attempts[1].completed.execution.model_output);
+            try std.testing.expect(run.first_cancelled_index == null);
+        }
+    }
 }
 
 fn checkParallelRunAllocationFailures(alloc: Allocator) !void {

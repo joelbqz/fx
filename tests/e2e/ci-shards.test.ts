@@ -306,12 +306,17 @@ describe("macOS platform E2E list", () => {
 
   test("includes every E2E file that branches on the platform", () => {
     const platformBranch = /\bplatform(\(\))?\s*[!=]==\s*["'](darwin|linux)["']/;
-    const missing = rootTests.filter((name) =>
-      platformBranch.test(readFileSync(join(import.meta.dir, name), "utf8")) &&
-      !(listed as string[]).includes(name)
-    );
+    // A listed file needs no read, and a search of the raw bytes skips a file
+    // that never names platform before any decoding.
+    const missing = rootTests.filter((name) => {
+      if ((listed as string[]).includes(name)) return false;
+      const bytes = readFileSync(join(import.meta.dir, name));
+      return bytes.indexOf("platform") >= 0 && platformBranch.test(bytes.toString("utf8"));
+    });
     expect(missing).toEqual([]);
-  });
+    // It reads every root test file, which on a loaded runner can pass Bun's
+    // 5 s default.
+  }, 30_000);
 
   test("plans the listed files with their checked-in weights", () => {
     const manifest = [
@@ -338,14 +343,17 @@ describe("macOS platform E2E list", () => {
     expect(() => restrictToFiles(files, manifest, ["a.test.ts", "a.test.ts"])).toThrow("duplicate");
   });
 
-  test("macos-shard-weights.json lists exactly the macOS platform tests with positive integer weights", () => {
+  // The scheduled full macOS run plans every root file from it, and the pull
+  // request run narrows it to the platform list.
+  test("macos-shard-weights.json lists every root E2E file once, in sorted order, with positive integer weights", () => {
     const weights: unknown = JSON.parse(
       readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
     );
     expect(Array.isArray(weights)).toBe(true);
     const entries = weights as Array<{ file: string; weight: number }>;
     const weightFiles = entries.map((entry) => entry.file);
-    expect(weightFiles).toEqual([...(listed as string[])].sort());
+    expect(weightFiles).toEqual([...rootTests].sort());
+    for (const file of listed as string[]) expect(weightFiles).toContain(file);
     for (const entry of entries) {
       expect(Number.isSafeInteger(entry.weight)).toBe(true);
       expect(entry.weight).toBeGreaterThan(0);
@@ -355,69 +363,84 @@ describe("macOS platform E2E list", () => {
   // ci-run-files.sh runs a failed file or part a second time, so each macOS
   // shard must fit its job's time limit with one more run of its biggest one.
   // On macOS CI the steps before the tests took 51 to 105 s and the native SDK
-  // addon step 232 to 303 s.
-  test("every macOS shard fits its time limit with one retry of its biggest file", () => {
-    const setupSeconds = 150;
-    const nativeSdkSeconds = 360;
-    const spareSeconds = 600;
-    const workflow = Bun.YAML.parse(
-      readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", "macos.yml"), "utf8"),
-    ) as {
-      jobs: {
-        e2e: {
+  // addon step 232 to 303 s. The pull request run plans the platform list;
+  // the scheduled full run plans every root file.
+  for (const { workflowFile, jobName, onlyList } of [
+    { workflowFile: "pr.yml", jobName: "macos-e2e", onlyList: ["--only", "macos-platform-tests.json"] },
+    { workflowFile: "nightly.yml", jobName: "macos-e2e", onlyList: [] as string[] },
+  ]) {
+    test(`every macOS shard in ${workflowFile} fits its time limit with one retry of its biggest file`, () => {
+      const setupSeconds = 150;
+      const nativeSdkSeconds = 360;
+      const spareSeconds = 600;
+      const workflow = Bun.YAML.parse(
+        readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", workflowFile), "utf8"),
+      ) as {
+        jobs: Record<string, {
+          "runs-on": string;
           "timeout-minutes": number;
           steps: Array<{ name?: string; run?: string }>;
           strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
-        };
+        }>;
       };
-    };
-    const job = workflow.jobs.e2e;
-    const shards = job.strategy.matrix.shard;
-    expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
-    const runStep = job.steps.find((step) => plannerShardCounts(step.run ?? "").length > 0);
-    expect(plannerShardCounts(runStep?.run ?? "")).toEqual([JOB_TOTAL]);
-    const limitSeconds = job["timeout-minutes"] * 60;
+      const job = workflow.jobs[jobName]!;
+      expect(job["runs-on"]).toBe("macos-15");
+      const shards = job.strategy.matrix.shard;
+      expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
+      expect(shards.map((shard) => shard.label)).toEqual(shards.map((_, index) => `${index + 1}/${shards.length}`));
+      const runSteps = job.steps.filter((step) => plannerShardCounts(step.run ?? "").length > 0);
+      expect(runSteps).toHaveLength(1);
+      const runStep = runSteps[0]!.run!;
+      expect(plannerShardCounts(runStep)).toEqual([JOB_TOTAL]);
+      expect(runStep).toContain("--weights macos-shard-weights.json");
+      expect(runStep.includes("--only macos-platform-tests.json")).toBe(onlyList.length > 0);
+      expect(runStep).toContain('./ci-run-files.sh "${files[@]}"');
+      const limitSeconds = job["timeout-minutes"] * 60;
 
-    const weights = JSON.parse(
-      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
-    ) as Array<{ file: string; weight: number; parts?: number }>;
-    const weightByUnit = new Map(
-      weights.flatMap((entry) => shardUnits({ parts: 1, ...entry })).map((unit) => [unit.unit, unit.weight]),
-    );
+      const weights = JSON.parse(
+        readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
+      ) as Array<{ file: string; weight: number; parts?: number }>;
+      const weightByUnit = new Map(
+        weights.flatMap((entry) => shardUnits({ parts: 1, ...entry })).map((unit) => [unit.unit, unit.weight]),
+      );
 
-    const overLimit: Array<{ shard: string; neededSeconds: number; limitSeconds: number }> = [];
-    for (const shard of shards) {
-      const result = Bun.spawnSync({
-        cmd: [
-          process.execPath,
-          "ci-shards.ts",
-          "--shard-count",
-          String(shards.length),
-          "--shard-index",
-          String(shard.index),
-          "--only",
-          "macos-platform-tests.json",
-          "--weights",
-          "macos-shard-weights.json",
-        ],
-        cwd: import.meta.dir,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      expect(result.exitCode).toBe(0);
-      const units = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
-      expect(units.filter((unit) => !weightByUnit.has(unit))).toEqual([]);
-      const fileWeights = units.map((unit) => weightByUnit.get(unit)!);
-      const neededSeconds = setupSeconds +
-        fileWeights.reduce((sum, weight) => sum + weight, 0) +
-        Math.max(...fileWeights) +
-        (shard.native_sdk ? nativeSdkSeconds : 0) +
-        spareSeconds;
-      if (neededSeconds > limitSeconds) overLimit.push({ shard: shard.label, neededSeconds, limitSeconds });
-    }
+      const planned: string[] = [];
+      const overLimit: Array<{ shard: string; neededSeconds: number; limitSeconds: number }> = [];
+      for (const shard of shards) {
+        const result = Bun.spawnSync({
+          cmd: [
+            process.execPath,
+            "ci-shards.ts",
+            "--shard-count",
+            String(shards.length),
+            "--shard-index",
+            String(shard.index),
+            ...onlyList,
+            "--weights",
+            "macos-shard-weights.json",
+          ],
+          cwd: import.meta.dir,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(result.exitCode).toBe(0);
+        const units = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
+        planned.push(...units);
+        expect(units.filter((unit) => !weightByUnit.has(unit))).toEqual([]);
+        const fileWeights = units.map((unit) => weightByUnit.get(unit)!);
+        const neededSeconds = setupSeconds +
+          fileWeights.reduce((sum, weight) => sum + weight, 0) +
+          Math.max(...fileWeights) +
+          (shard.native_sdk ? nativeSdkSeconds : 0) +
+          spareSeconds;
+        if (neededSeconds > limitSeconds) overLimit.push({ shard: shard.label, neededSeconds, limitSeconds });
+      }
 
-    expect(overLimit).toEqual([]);
-  });
+      expect(overLimit).toEqual([]);
+      // The full run runs every unit of every root file exactly once.
+      if (onlyList.length === 0) expect(planned.sort()).toEqual([...weightByUnit.keys()].sort());
+    });
+  }
 
   // Tests build fx's environment from process.env, so the part's names must
   // not stay in it.
@@ -505,7 +528,7 @@ describe("macOS platform E2E list", () => {
       const extraPath = join(root, "extra.json");
       writeFileSync(
         extraPath,
-        JSON.stringify([...baseWeights, { file: "acp.test.ts", weight: 1 }]),
+        JSON.stringify([...baseWeights, { file: "no-such-file.test.ts", weight: 1 }]),
       );
       const extraRun = Bun.spawnSync({
         cmd: [
@@ -525,7 +548,7 @@ describe("macOS platform E2E list", () => {
         stderr: "pipe",
       });
       expect(extraRun.exitCode).toBe(1);
-      expect(extraRun.stderr.toString("utf8")).toContain("stale manifest entry: acp.test.ts");
+      expect(extraRun.stderr.toString("utf8")).toContain("stale manifest entry: no-such-file.test.ts");
 
       const missingPath = join(root, "missing.json");
       writeFileSync(missingPath, JSON.stringify(baseWeights.slice(1)));
@@ -677,7 +700,7 @@ describe("parts of a split E2E file", () => {
   // its FX_E2E_PART is FAIL_ALWAYS, or is FAIL_ONCE on its first run.
   function runFiles(
     args: string[],
-    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string },
+    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string; FX_E2E_NO_RETRY?: string },
   ) {
     const root = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
     try {
@@ -706,6 +729,7 @@ describe("parts of a split E2E file", () => {
           `}`,
           `appendFileSync(${JSON.stringify(seenPath)}, JSON.stringify(part) + "\\n");`,
           `appendFileSync(${JSON.stringify(tmuxSeenPath)}, JSON.stringify(process.env.TMUX ?? null) + "\\n");`,
+          `if (process.env.FX_E2E_NO_RETRY !== undefined) throw new Error("the retry choice reached the test");`,
           `test("probe", () => {`,
           `  if (part !== null && part === process.env.FAIL_ALWAYS) throw new Error("fails every run");`,
           `  if (part !== null && part === process.env.FAIL_ONCE && !existsSync(${JSON.stringify(failedOnce)})) {`,
@@ -727,6 +751,7 @@ describe("parts of a split E2E file", () => {
         TMUX_PANE: env.TMUX_PANE,
         LINK_TO: env.LINK_TO,
         LINK_DIR: env.LINK_DIR,
+        FX_E2E_NO_RETRY: env.FX_E2E_NO_RETRY,
       };
       for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
       const result = Bun.spawnSync({
@@ -772,9 +797,17 @@ describe("parts of a split E2E file", () => {
     expect(broken.seen).toEqual(["1/2", "2/2", "2/2", null]);
   }, 60_000);
 
+  test("ci-run-files.sh with FX_E2E_NO_RETRY=1 fails a unit that fails once, with no retry", () => {
+    const run = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2"], { FAIL_ONCE: "1/2", FX_E2E_NO_RETRY: "1" });
+    expect(run.exitCode).toBe(1);
+    expect(run.seen).toEqual(["1/2", "2/2"]);
+    expect(run.stdout).toContain("E2E unit failed, and FX_E2E_NO_RETRY=1 allows no retry: probe.test.ts#1/2\n");
+    expect(run.stdout).not.toContain("Retrying");
+  }, 60_000);
+
   // Run from a developer's tmux pane, ci-run-files.sh inherits TMUX, which
-  // makes tmux find the developer's server in place of the script's own: its
-  // kill-server stopped it (FXC-3256). A private server, under a TMUX_TMPDIR
+  // makes tmux find the developer's server in place of the script's own, and
+  // its kill-server would stop it. A private server, under a TMUX_TMPDIR
   // of its own, stands in for the developer's here.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never reaches the tmux server that TMUX names", () => {
     const outer = mkdtempSync(join(tmpdir(), "fx-outer-tmux-"));
@@ -804,7 +837,7 @@ describe("parts of a split E2E file", () => {
   }, 60_000);
 
   // A link among the unit's sockets could lead to a server outside the unit;
-  // ci-run-files.sh stops only real sockets (#4499 deep review).
+  // ci-run-files.sh stops only real sockets.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server that a link among its sockets leads to", () => {
     const outer = mkdtempSync(join("/tmp", "fx-link-tmux-"));
     const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
@@ -825,8 +858,8 @@ describe("parts of a split E2E file", () => {
     }
   }, 60_000);
 
-  // A linked tmux-* folder led reset_tmux to the sockets of a server outside
-  // the unit (#4557 deep review): it stops only sockets in real folders.
+  // A linked tmux-* folder could lead reset_tmux to the sockets of a server
+  // outside the unit: it stops only sockets in real folders.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server in a folder that a link among its socket folders leads to", () => {
     const outer = mkdtempSync(join("/tmp", "fx-link-dir-tmux-"));
     const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
@@ -906,16 +939,25 @@ describe("TLA+ driver binary", () => {
     let reads = 0;
     const found: string[] = [];
     for (const path of sources) {
-      const source = readFileSync(path, "utf8");
+      // Each pattern names FX_TLA_BIN or FX_BIN: a search of the raw bytes
+      // skips a file, or a pattern, without its word before any decoding.
+      const bytes = readFileSync(path);
+      const namesTlaBin = bytes.indexOf("FX_TLA_BIN") >= 0;
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      if (!namesTlaBin && !namesBin) continue;
+      const source = bytes.toString("utf8");
+      if (namesTlaBin) reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
+      if (!namesBin) continue;
       const uses = path.endsWith(".sh") ? scriptUses : driverUses;
-      reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
       source.split("\n").forEach((line, index) => {
         if (uses.test(line)) found.push(`${relative(repo, path)}:${index + 1}`);
       });
     }
     expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
-  });
+    // It reads every driver and checker under tests/tla, which on a loaded
+    // runner can pass Bun's 5 s default.
+  }, 30_000);
 });
 
 describe("CI E2E file runner (ci-run-files.sh)", () => {
@@ -1013,6 +1055,70 @@ test("always fails", () => {
       expect(out).not.toContain("::warning title=E2E passed only on retry::");
       const runs = readFileSync(logPath, "utf8").trim().split("\n");
       expect(runs).toEqual(["passing sibling", "always fails", "always fails"]);
+    });
+  });
+
+  // The scheduled full macOS run names the failed files in its issue from
+  // this list (.github/workflows/nightly.yml).
+  test("FX_E2E_FAILED_UNITS lists each unit that still fails after its retry, and the tests never see it", () => {
+    withFixtureDir((dir) => {
+      const seenPath = join(dir, "seen.log");
+      const markerPath = join(dir, "failed-once");
+      const failedList = join(dir, "failed-units.txt");
+      const record = `appendFileSync(${JSON.stringify(seenPath)}, (process.env.FX_E2E_FAILED_UNITS ?? "unset") + "\\n");`;
+      writeFileSync(
+        join(dir, "passes.test.ts"),
+        `import { test } from "bun:test";\nimport { appendFileSync } from "node:fs";\n${record}\ntest("passes", () => {});\n`,
+      );
+      writeFileSync(
+        join(dir, "flaky.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+${record}
+test("fails once", () => {
+  if (!existsSync(${JSON.stringify(markerPath)})) {
+    writeFileSync(${JSON.stringify(markerPath)}, "1");
+    expect(1).toBe(2);
+  }
+});
+`,
+      );
+      writeFileSync(
+        join(dir, "always-fail.test.ts"),
+        `import { test, expect } from "bun:test";\nimport { appendFileSync } from "node:fs";\n${record}\ntest("always fails", () => { expect(1).toBe(2); });\n`,
+      );
+      writeFileSync(
+        join(dir, "crash.test.ts"),
+        `import { appendFileSync } from "node:fs";\n${record}\nthrow new Error("load failure");\n`,
+      );
+
+      const res = Bun.spawnSync(
+        ["bash", join(dir, "ci-run-files.sh"), "passes.test.ts", "flaky.test.ts", "always-fail.test.ts", "crash.test.ts"],
+        {
+          cwd: dir,
+          env: { ...process.env, RUNNER_TEMP: join(dir, "tmp"), FX_SOUND: "0", FX_E2E_FAILED_UNITS: failedList },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect(res.exitCode).not.toBe(0);
+      expect(readFileSync(failedList, "utf8")).toBe("always-fail.test.ts\ncrash.test.ts\n");
+      const seen = readFileSync(seenPath, "utf8").trim().split("\n");
+      expect(seen.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(seen)).toEqual(new Set(["unset"]));
+    });
+  });
+
+  test("without FX_E2E_FAILED_UNITS a failing run writes no list", () => {
+    withFixtureDir((dir, runScript) => {
+      writeFileSync(
+        join(dir, "always-fail.test.ts"),
+        `import { test, expect } from "bun:test";\ntest("always fails", () => { expect(1).toBe(2); });\n`,
+      );
+      const before = readdirSync(dir).sort();
+      const res = runScript(["always-fail.test.ts"]);
+      expect(res.exitCode).not.toBe(0);
+      expect(readdirSync(dir).filter((name) => name !== "tmp").sort()).toEqual(before);
     });
   });
 
@@ -1832,8 +1938,18 @@ function directFxStarts(root: string): string[] {
         continue;
       }
       if (!/\.(ts|mjs|js)$/.test(entry.name) || doors.has(name)) continue;
-      const text = readFileSync(path, "utf8");
-      const matches = [...text.matchAll(programStart), ...text.matchAll(binPath)].sort((a, b) => a.index - b.index);
+      // Each pattern names its own word: a search of the raw bytes skips a
+      // file, or a pattern, without it before any decoding. Most of the time
+      // is the patterns' own, so binPath runs only where zig-out is.
+      const bytes = readFileSync(path);
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      const namesZigOut = bytes.indexOf("zig-out") >= 0;
+      if (!namesBin && !namesZigOut) continue;
+      const text = bytes.toString("utf8");
+      const matches = [
+        ...(namesBin ? text.matchAll(programStart) : []),
+        ...(namesZigOut ? text.matchAll(binPath) : []),
+      ].sort((a, b) => a.index - b.index);
       for (const match of matches) {
         const line = text.slice(0, match.index).split("\n").length;
         starts.push(`${name}:${line}: ${match[0].replace(/\s+/g, " ")}`);
@@ -1847,7 +1963,9 @@ function directFxStarts(root: string): string[] {
 describe("fx process door", () => {
   test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
     expect(directFxStarts(import.meta.dir)).toEqual([]);
-  });
+    // It reads every source file under tests/e2e, which on a loaded runner
+    // can pass Bun's 5 s default.
+  }, 30_000);
 
   test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
     // Each "@" keeps this file's own text out of the scan; the files get the
@@ -1881,6 +1999,11 @@ describe("fx process door", () => {
         'const fake = join(repo, "zig-out", "bin", "fx");',
         "spawnSync(FX_BIN_DIR, []);",
       ]);
+      // A file that names only one of the two words, or neither, so each
+      // branch of the scan's search of the raw bytes runs.
+      write(join(dir, "only-bin.ts"), ['execFileSync(@FX_BIN, ["--version"]);']);
+      write(join(dir, "only-zig-out.ts"), ['const fx = join(@__dirname, "zig-out/bin/fx");']);
+      write(join(dir, "neither.ts"), ['spawn("sh", ["-c", "exit 0"]);']);
       expect(directFxStarts(dir)).toEqual([
         "a.test.ts:1: spawn(@FX_BIN",
         "a.test.ts:2: nodeSpawn(@FX_BIN",
@@ -1889,7 +2012,385 @@ describe("fx process door", () => {
         "a.test.ts:7: execFileSync( @FX_BIN",
         'a.test.ts:11: resolve(@import.meta.dir, "../../zig-out/bin/fx',
         'a.test.ts:12: join(@REPO_ROOT, "zig-out", "bin", "fx"',
+        "only-bin.ts:1: execFileSync(@FX_BIN",
+        'only-zig-out.ts:1: join(@__dirname, "zig-out/bin/fx',
       ].map((start) => start.replaceAll("@", "")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Scans `text` starting at `{` (at `openBrace`) and returns the index of its
+// matching `}`, skipping comments and quoted strings so braces inside strings
+// or regexes do not throw off nesting.
+function matchingCloseBrace(text: string, openBrace: number): number {
+  let depth = 0;
+  for (let i = openBrace; i < text.length; i += 1) {
+    const c = text[i]!;
+    const next = text[i + 1];
+    if (c === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i += 1;
+      continue;
+    }
+    if (c === "{") {
+      depth += 1;
+    } else if (c === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function matchingStatementEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const c = text[i]!;
+    const next = text[i + 1];
+    if (c === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (depth === 0) return i;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i += 1;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") {
+      depth += 1;
+    } else if (c === ")" || c === "]" || c === "}") {
+      depth = Math.max(0, depth - 1);
+    } else if ((c === ";" || c === "\n") && depth === 0) {
+      return i;
+    }
+  }
+  return text.length;
+}
+
+function lineNumberAt(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+function callsIdentifier(body: string, name: string): boolean {
+  const pattern = new RegExp(`(?<![\\w$.])${name}\\s*\\(`);
+  return pattern.test(body);
+}
+
+// Each test, `beforeEach`, or helper block in a `tests/e2e/*.test.ts` file that
+// both installs a `SKILL.md` file and creates a fixture directory with raw
+// `mkdtempSync` / `mkdtemp` (directly, via `fs.mkdtempSync` / `fs.promises.mkdtemp`,
+// or through a local function or arrow helper in the same file). Skill search
+// matches `Skill.path`, so raw `mkdtemp` suffixes can match alphabetic skill
+// queries; skill fixtures must use `makeSkillFixtureRoot()` or
+// `createIsolatedTestHome()` from `tests/evals/eval-helpers.ts`.
+function rawSkillFixtureRoots(root: string): string[] {
+  const skillFile = ["SKILL", "md"].join(".");
+  const mkdtempWord = ["mkd", "temp"].join("");
+  const skillWrite = new RegExp(
+    `(?:\\bwriteFile(?:Sync)?\\s*\\([^)]*${skillFile.replace(".", "\\.")}\\b|\\bjoin\\s*\\([^)]*["'\`][^"'\`]*${skillFile.replace(".", "\\.")}["'\`]|["'\`][^"'\`]*/${skillFile.replace(".", "\\.")}["'\`]\\s*:)`,
+  );
+  const mkdtempCall = new RegExp(`(?<![\\w$])(?:${mkdtempWord}Sync|${mkdtempWord})\\s*\\(`);
+  const fnHeader = /^[ \t]*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\(/gm;
+  const arrowHeader = /^[ \t]*(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+)?\s*=>/gm;
+  const testHeader = /(?<![\w$.])(?:test(?:\.(?:skipIf|if|only|todo|concurrent)\([^)]*\))?|tmuxTest)\s*\(/g;
+  const hookHeader = /(?<![\w$.])(?:beforeEach|beforeAll)\s*\(/g;
+  const describeHeader = /(?<![\w$.])describe(?:\.(?:skipIf|if|only|skip)\([^)]*\))?\s*\(/g;
+  const findings: string[] = [];
+
+  const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".test.ts")) continue;
+    const path = join(root, entry.name);
+    const bytes = readFileSync(path);
+    if (bytes.indexOf(skillFile) < 0 || bytes.indexOf(mkdtempWord) < 0) continue;
+    const text = bytes.toString("utf8");
+
+    const functions = new Map<string, { line: number; body: string }>();
+    for (const match of text.matchAll(fnHeader)) {
+      const name = match[1]!;
+      const openBrace = text.indexOf("{", match.index + match[0].length);
+      if (openBrace < 0) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      functions.set(name, {
+        line: lineNumberAt(text, match.index),
+        body: text.slice(openBrace, closeBrace + 1),
+      });
+    }
+    for (const match of text.matchAll(arrowHeader)) {
+      const name = match[1]!;
+      let bodyStart = match.index + match[0].length;
+      while (bodyStart < text.length && /\s/.test(text[bodyStart]!)) bodyStart += 1;
+      let body = "";
+      if (text[bodyStart] === "{") {
+        const closeBrace = matchingCloseBrace(text, bodyStart);
+        if (closeBrace < 0) continue;
+        body = text.slice(bodyStart, closeBrace + 1);
+      } else {
+        const stmtEnd = matchingStatementEnd(text, bodyStart);
+        body = text.slice(bodyStart, stmtEnd);
+      }
+      functions.set(name, {
+        line: lineNumberAt(text, match.index),
+        body,
+      });
+    }
+
+    const mkdtempFns = new Set<string>();
+    const skillFns = new Set<string>();
+    for (const [name, fn] of functions) {
+      if (mkdtempCall.test(fn.body)) mkdtempFns.add(name);
+      if (skillWrite.test(fn.body)) skillFns.add(name);
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [name, fn] of functions) {
+        if (!mkdtempFns.has(name)) {
+          for (const target of mkdtempFns) {
+            if (callsIdentifier(fn.body, target)) {
+              mkdtempFns.add(name);
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (!skillFns.has(name)) {
+          for (const target of skillFns) {
+            if (callsIdentifier(fn.body, target)) {
+              skillFns.add(name);
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const usesRawMkdtemp = (body: string): { direct: boolean; viaHelper?: string } => {
+      if (mkdtempCall.test(body)) return { direct: true };
+      const viaHelper = [...mkdtempFns].find((fn) => callsIdentifier(body, fn));
+      return { direct: false, viaHelper };
+    };
+
+    const writesSkillIn = (body: string): boolean =>
+      skillWrite.test(body) || [...skillFns].some((fn) => callsIdentifier(body, fn));
+
+    const checkBlock = (label: string, line: number, body: string) => {
+      if (!writesSkillIn(body)) return;
+      const raw = usesRawMkdtemp(body);
+      if (raw.direct) {
+        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md under raw mkdtemp`);
+      } else if (raw.viaHelper) {
+        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md using ${raw.viaHelper}() which calls raw mkdtemp`);
+      }
+    };
+
+    const describeRanges: Array<{ start: number; end: number }> = [];
+    for (const match of text.matchAll(describeHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 300) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      describeRanges.push({ start: openBrace, end: closeBrace });
+    }
+    const enclosingScope = (offset: number): { start: number; end: number } => {
+      let best = { start: 0, end: text.length };
+      for (const range of describeRanges) {
+        if (range.start <= offset && offset <= range.end && (range.end - range.start) < (best.end - best.start)) {
+          best = range;
+        }
+      }
+      return best;
+    };
+
+    const mkdtempHookScopes: Array<{ line: number; scope: { start: number; end: number }; viaHelper?: string }> = [];
+    for (const match of text.matchAll(hookHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 100) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      const line = lineNumberAt(text, match.index);
+      const body = text.slice(openBrace, closeBrace + 1);
+      checkBlock("beforeEach", line, body);
+      const raw = usesRawMkdtemp(body);
+      if (raw.direct || raw.viaHelper) {
+        mkdtempHookScopes.push({ line, scope: enclosingScope(match.index), viaHelper: raw.viaHelper });
+      }
+    }
+
+    for (const [name, fn] of functions) {
+      checkBlock(`function ${name}`, fn.line, fn.body);
+    }
+
+    for (const match of text.matchAll(testHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 300) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      const line = lineNumberAt(text, match.index);
+      const body = text.slice(openBrace, closeBrace + 1);
+      const before = findings.length;
+      checkBlock("test", line, body);
+      if (findings.length === before && writesSkillIn(body)) {
+        const hook = mkdtempHookScopes.find((h) => h.scope.start <= match.index && match.index <= h.scope.end);
+        if (hook) {
+          findings.push(
+            hook.viaHelper
+              ? `${entry.name}:${line}: test installs SKILL.md under beforeEach (line ${hook.line}) using ${hook.viaHelper}() which calls raw mkdtemp`
+              : `${entry.name}:${line}: test installs SKILL.md under beforeEach (line ${hook.line}) which calls raw mkdtemp`,
+          );
+        }
+      }
+    }
+  }
+  return findings;
+}
+
+describe("skill fixture roots", () => {
+  test("no e2e test file installs SKILL.md under a raw mkdtempSync folder", () => {
+    expect(rawSkillFixtureRoots(import.meta.dir)).toEqual([]);
+  }, 30_000);
+
+  test("the scan catches direct, helper, arrow, fs.mkdtempSync, async mkdtemp, and beforeEach skill fixtures and allows makeSkillFixtureRoot", () => {
+    // Each "@" keeps this file's own text out of the scan; the synthetic files
+    // get the text without it.
+    const write = (path: string, lines: string[]) => writeFileSync(path, lines.join("\n").replaceAll("@", ""));
+    const dir = mkdtempSync(join(tmpdir(), "fx-skill-root-scan-"));
+    try {
+      write(join(dir, "direct.test.ts"), [
+        'test("bad direct", () => {',
+        '  const root = mkd@tempSync(join(tmpdir(), "fx-bad-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "helper.test.ts"), [
+        "function makeRoot() {",
+        '  return mkd@tempSync(join(tmpdir(), "fx-bad-helper-"));',
+        "}",
+        "function installSkill(home: string) {",
+        '  writeFileSync(join(home, "SK@ILL.md"), "body");',
+        "}",
+        'test("bad helper", () => {',
+        "  const root = makeRoot();",
+        "  installSkill(root);",
+        "});",
+      ]);
+      write(join(dir, "arrow-helper.test.ts"), [
+        'const makeExprRoot = () => mkd@tempSync(join(tmpdir(), "fx-bad-arrow-"));',
+        "const makeBlockRoot = async (): Promise<string> => {",
+        '  return await fs.promises.mkd@temp(join(tmpdir(), "fx-bad-async-"));',
+        "};",
+        'test("bad expr arrow", () => {',
+        "  const root = makeExprRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("bad block arrow", async () => {',
+        "  const root = await makeBlockRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "fs-and-async.test.ts"), [
+        'test("bad fs.mkd@tempSync", () => {',
+        '  const root = fs.mkd@tempSync(join(tmpdir(), "fx-bad-fs-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("bad async mkd@temp", async () => {',
+        '  const root = await mkd@temp(join(tmpdir(), "fx-bad-async-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "before-each.test.ts"), [
+        "let root = \"\";",
+        "beforeEach(() => {",
+        '  root = mkd@tempSync(join(tmpdir(), "fx-bad-hook-"));',
+        "});",
+        'test("skill after beforeEach", () => {',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'describe("self-contained beforeEach", () => {',
+        "  beforeEach(() => {",
+        '    const r = fs.mkd@tempSync(join(tmpdir(), "fx-bad-hook2-"));',
+        '    writeFileSync(join(r, "SK@ILL.md"), "body");',
+        "  });",
+        "});",
+      ]);
+      write(join(dir, "clean.test.ts"), [
+        "const makeRoot = () => makeSkillFixtureRoot();",
+        'test("good skill", () => {',
+        "  const root = makeRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("unrelated non-skill test", () => {',
+        '  const root = mkd@tempSync(join(tmpdir(), "fx-non-skill-"));',
+        '  writeFileSync(join(root, "notes.txt"), "ok");',
+        "});",
+      ]);
+      expect(rawSkillFixtureRoots(dir)).toEqual([
+        "arrow-helper.test.ts:5: test installs SKILL.md using makeExprRoot() which calls raw mkdtemp",
+        "arrow-helper.test.ts:9: test installs SKILL.md using makeBlockRoot() which calls raw mkdtemp",
+        "before-each.test.ts:9: beforeEach installs SKILL.md under raw mkdtemp",
+        "before-each.test.ts:5: test installs SKILL.md under beforeEach (line 2) which calls raw mkdtemp",
+        "direct.test.ts:1: test installs SKILL.md under raw mkdtemp",
+        "fs-and-async.test.ts:1: test installs SKILL.md under raw mkdtemp",
+        "fs-and-async.test.ts:5: test installs SKILL.md under raw mkdtemp",
+        "helper.test.ts:7: test installs SKILL.md using makeRoot() which calls raw mkdtemp",
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

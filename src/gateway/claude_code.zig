@@ -45,10 +45,12 @@ const Model = struct { id: []const u8, name: []const u8 };
 /// The models Claude Code offers a subscription. Claude Code resolves each
 /// id itself, so this list only names them.
 const models = [_]Model{
-    .{ .id = "claude-opus-5-5", .name = "Claude Opus 5.5" },
-    .{ .id = "claude-sonnet-5-5", .name = "Claude Sonnet 5.5" },
+    .{ .id = "claude-opus-5-6", .name = "Claude Opus 5.6" },
+    .{ .id = "claude-sonnet-5-6", .name = "Claude Sonnet 5.6" },
     .{ .id = "claude-haiku-5-5", .name = "Claude Haiku 5.5" },
     .{ .id = "claude-fable-5-2", .name = "Claude Fable 5.2" },
+    .{ .id = "claude-opus-5-5", .name = "Claude Opus 5.5" },
+    .{ .id = "claude-sonnet-5-5", .name = "Claude Sonnet 5.5" },
 };
 
 /// `claude --effort` levels.
@@ -251,7 +253,7 @@ fn fetchCliModelCatalog(_: ?*anyopaque, alloc: Allocator, input: gateway_provide
 // Permission reviews in auto mode
 
 pub const permission_reviewer = classifier.Provider{ .review_fn = review };
-const reviewer_model = "claude-sonnet-5-5";
+const reviewer_model = "claude-sonnet-5-6";
 
 fn review(_: ?*anyopaque, alloc: Allocator, input: classifier.ProviderInput, request: classifier.ReviewRequest) anyerror!classifier.ParseOutcome {
     var context: u8 = 0;

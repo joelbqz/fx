@@ -36,7 +36,7 @@ test "a route key tells providers that name the same model apart" {
 
 /// The model the Claude Code provider uses until one is chosen. Claude Code
 /// resolves the id itself.
-pub const claude_code_default_model = "claude-opus-5-5";
+pub const claude_code_default_model = "claude-opus-5-6";
 
 pub const ProviderId = union(enum) {
     gateway,
